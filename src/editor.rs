@@ -12,6 +12,8 @@ use crate::{
 
 const TAB: usize = 4;
 const MAX_UNDO: usize = 1000;
+/// Bigger files are shown without colours.
+const MAX_HIGHLIGHT: usize = 2 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub struct Pos {
@@ -29,10 +31,11 @@ fn style_for(kind: Kind) -> HighlightStyle {
     let color = match kind {
         Kind::Keyword => SYN_KEYWORD,
         Kind::String => SYN_STRING,
-        Kind::Function => SYN_FUNCTION,
+        Kind::Function | Kind::Type => SYN_FUNCTION,
         Kind::Number => SYN_NUMBER,
         Kind::SelfKw => SYN_SELF,
         Kind::Comment => SYN_COMMENT,
+        Kind::Tag => SYN_KEYWORD,
     };
     HighlightStyle {
         color: Some(rgba(color).into()),
@@ -74,7 +77,7 @@ pub struct Line {
 }
 
 impl Line {
-    fn new(text: SharedString, rust: bool) -> Self {
+    fn new(text: SharedString) -> Self {
         let display: SharedString = if text.contains('\t') {
             let mut s = String::new();
             for c in text.chars() {
@@ -89,20 +92,12 @@ impl Line {
         } else {
             text.clone()
         };
-        let highlights = if rust {
-            syntax::highlight_rust(&display)
-                .into_iter()
-                .map(|(r, k)| (r, style_for(k)))
-                .collect()
-        } else {
-            vec![]
-        };
         Self {
             width: display.chars().count(),
             measured: Default::default(),
             text,
             display,
-            highlights,
+            highlights: vec![],
         }
     }
 
@@ -163,7 +158,7 @@ pub struct Buffer {
     pub readonly: bool,
     /// Text an input method is still composing (underlined until committed).
     pub marked: Option<(Pos, Pos)>,
-    rust: bool,
+    pub lang: Option<&'static syntax::Lang>,
     crlf: bool,
     final_newline: bool,
     /// Display column kept while moving up and down.
@@ -178,7 +173,7 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    pub fn from_text(text: &str, rust: bool) -> Self {
+    pub fn from_text(text: &str, lang: Option<&'static syntax::Lang>) -> Self {
         let crlf = text.contains("\r\n");
         let final_newline = text.ends_with('\n');
         let mut raw: Vec<&str> = text.split('\n').collect();
@@ -193,7 +188,7 @@ impl Buffer {
                 } else {
                     l
                 };
-                Line::new(l.to_string().into(), rust)
+                Line::new(l.to_string().into())
             })
             .collect();
         let mut b = Self {
@@ -202,7 +197,7 @@ impl Buffer {
             anchor: Pos::default(),
             readonly: false,
             marked: None,
-            rust,
+            lang,
             crlf,
             final_newline,
             goal: None,
@@ -214,23 +209,24 @@ impl Buffer {
             saved_id: 0,
         };
         if b.lines.is_empty() {
-            b.lines.push(Line::new("".into(), rust));
+            b.lines.push(Line::new("".into()));
         }
+        b.rehighlight();
         b
     }
 
     fn note(msg: String) -> Self {
-        let mut b = Self::from_text(&msg, false);
+        let mut b = Self::from_text(&msg, None);
         b.readonly = true;
         b
     }
 
     pub fn load(path: &Path) -> Self {
-        let rust = path.extension().is_some_and(|e| e == "rs");
+        let lang = syntax::for_path(path);
         match std::fs::read(path) {
             Ok(bytes) if bytes.contains(&0) => Self::note("(binary file)".into()),
             Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(t) => Self::from_text(&t, rust),
+                Ok(t) => Self::from_text(&t, lang),
                 Err(_) => Self::note("(not UTF-8 text; KI opens UTF-8 files only for now)".into()),
             },
             Err(e) => Self::note(format!("(cannot read: {e})")),
@@ -272,6 +268,43 @@ impl Buffer {
         self.anchor = self.clamp(anchor);
         self.saved_id = self.id;
         true
+    }
+
+    /// Colours every line from a parse of the whole text.
+    // ponytail: parses the whole file on every edit; switch to incremental parsing if big files lag.
+    fn rehighlight(&mut self) {
+        let Some(lang) = self.lang else { return };
+        let mut src = String::new();
+        let mut starts = vec![];
+        for l in &self.lines {
+            starts.push(src.len());
+            src += &l.text;
+            src.push('\n');
+        }
+        if src.len() > MAX_HIGHLIGHT {
+            return;
+        }
+        for l in &mut self.lines {
+            l.highlights.clear();
+        }
+        for (r, kind) in syntax::highlight(lang, &src) {
+            let style = style_for(kind);
+            // the line holding r.start, then every line the range runs into
+            let mut row = starts.partition_point(|&s| s <= r.start) - 1;
+            while row < self.lines.len() && starts[row] < r.end {
+                let l = &mut self.lines[row];
+                let a = r.start.saturating_sub(starts[row]).min(l.text.len());
+                let b = (r.end - starts[row]).min(l.text.len());
+                if a < b {
+                    let (da, db) = (
+                        l.dbyte(l.text[..a].chars().count()),
+                        l.dbyte(l.text[..b].chars().count()),
+                    );
+                    l.highlights.push((da..db, style));
+                }
+                row += 1;
+            }
+        }
     }
 
     pub fn dirty(&self) -> bool {
@@ -483,11 +516,8 @@ impl Buffer {
     }
 
     fn restore(&mut self, s: Snap) {
-        self.lines = s
-            .lines
-            .into_iter()
-            .map(|t| Line::new(t, self.rust))
-            .collect();
+        self.lines = s.lines.into_iter().map(Line::new).collect();
+        self.rehighlight();
         self.cur = s.cur;
         self.anchor = s.anchor;
         self.id = s.id;
@@ -519,11 +549,11 @@ impl Buffer {
         let last = parts.len() - 1;
         let end = Pos::new(a.row + last, parts[last].chars().count());
         parts[last].push_str(&tail);
-        let rust = self.rust;
         self.lines.splice(
             a.row..=b.row,
-            parts.into_iter().map(|p| Line::new(p.into(), rust)),
+            parts.into_iter().map(|p| Line::new(p.into())),
         );
+        self.rehighlight();
         self.cur = end;
         self.anchor = end;
         self.goal = None;
@@ -781,7 +811,7 @@ mod tests {
     use super::*;
 
     fn buf(t: &str) -> Buffer {
-        Buffer::from_text(t, false)
+        Buffer::from_text(t, None)
     }
 
     #[test]

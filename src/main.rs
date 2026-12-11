@@ -1,3 +1,4 @@
+#![allow(linker_messages)] // tree-sitter grammars make the MSVC linker chatty
 mod caret;
 mod editor;
 mod fuzzy;
@@ -842,7 +843,9 @@ impl Ki {
             return git;
         }
         self.entries = reread_tree(&self.root, &self.entries);
-        self.files.clear();
+        if !self.files.is_empty() {
+            self.files = walk(&self.root); // Go to file reads this list while open
+        }
         for t in &mut self.tabs {
             let Doc::File { path, buf } = &mut t.doc else {
                 continue;
