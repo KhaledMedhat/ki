@@ -117,6 +117,20 @@ impl Line {
         )
     }
 
+    /// Byte offset in `display` where char `col` starts.
+    pub fn dbyte(&self, col: usize) -> usize {
+        let v = self.vcol(col);
+        self.display
+            .char_indices()
+            .nth(v)
+            .map_or(self.display.len(), |(i, _)| i)
+    }
+
+    /// Char column for a byte offset in `display` (inside a tab: the nearer side).
+    pub fn col_at_dbyte(&self, b: usize) -> usize {
+        self.col_at(self.display[..b.min(self.display.len())].chars().count() as f32)
+    }
+
     /// Char column closest to display column `v` (fractional, from a mouse x).
     pub fn col_at(&self, v: f32) -> usize {
         let mut x = 0;
@@ -748,6 +762,9 @@ mod tests {
         assert_eq!(b.lines[1].display.as_ref(), "    z");
         assert_eq!(b.lines[1].vcol(1), 4);
         assert_eq!(b.lines[1].col_at(4.2), 1);
+        assert_eq!(b.lines[1].dbyte(1), 4);
+        assert_eq!(b.lines[1].col_at_dbyte(4), 1);
+        assert_eq!(b.lines[1].col_at_dbyte(1), 0);
         b.move_to(Pos::new(0, 5), false);
         b.vertical(1, false);
         assert_eq!(b.cur, Pos::new(1, 2));

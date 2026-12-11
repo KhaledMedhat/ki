@@ -18,8 +18,8 @@ use gpui::{
     AnyElement, App, AssetSource, Bounds, ClipboardItem, Context, Div, ElementId,
     ElementInputHandler, EntityInputHandler, FocusHandle, FontWeight, HighlightStyle, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, Point, PromptLevel,
-    ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful, StyledText, Svg,
-    TitlebarOptions, UTF16Selection, UniformListScrollHandle, Window, WindowBounds,
+    ScrollEvent, ScrollHandle, ScrollStrategy, ShapedLine, SharedString, Stateful, StyledText, Svg,
+    TextRun, TitlebarOptions, UTF16Selection, UniformListScrollHandle, Window, WindowBounds,
     WindowControlArea, WindowOptions, canvas, div, font, point, prelude::*, px, rgba, size, svg,
     uniform_list,
 };
@@ -123,6 +123,22 @@ fn clip(text: impl IntoElement) -> Div {
 /// Like `clip`, but cuts the start, so a path keeps its last folders.
 fn clip_path(text: impl IntoElement) -> Div {
     clip(text).text_ellipsis_start()
+}
+
+/// Lays out a code line so positions come from real glyph widths: wide (CJK, emoji)
+/// and joined (Arabic) text does not take one cell per character.
+fn shape(window: &Window, l: &editor::Line) -> ShapedLine {
+    let run = TextRun {
+        len: l.display.len(),
+        font: font(CODE_FONT),
+        color: rgba(CODE).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(l.display.clone(), u(CODE_SIZE), &[run], None)
 }
 
 /// The unsaved-changes dot.
@@ -238,6 +254,8 @@ struct Ki {
     /// Bounds of the code list, written while painting, read by mouse and IME handlers.
     code_bounds: Rc<Cell<Bounds<Pixels>>>,
     dragging: bool,
+    /// The cursor moved; scroll sideways to it on the next render.
+    reveal_h: bool,
     /// First press of a chord, waiting for the second.
     pending_chord: Option<String>,
 }
@@ -380,6 +398,7 @@ impl Ki {
             code_bounds: Rc::default(),
             dragging: false,
             pending_chord: None,
+            reveal_h: false,
         }
     }
 
@@ -460,12 +479,21 @@ impl Ki {
         let Some(t) = self.active_tab() else { return };
         let Some(b) = t.buf() else { return };
         t.scroll.scroll_to_item(b.cur.row, ScrollStrategy::Nearest);
-        let x = self.cw * b.lines[b.cur.row].vcol(b.cur.col) as f32;
-        let (h, margin, view) = (t.hscroll, self.cw * 4., self.code_view_w());
-        if x < h + margin {
-            self.set_hscroll(x - margin);
-        } else if x > h + view - margin {
-            self.set_hscroll(x - view + margin);
+        self.reveal_h = true; // sideways needs text layout, so it happens in render
+    }
+
+    fn reveal_cursor_h(&mut self, window: &Window) {
+        let (margin, view) = (self.cw * 4., self.code_view_w());
+        let Some(t) = self.active.map(|i| &mut self.tabs[i]) else {
+            return;
+        };
+        let Some(b) = t.buf() else { return };
+        let l = &b.lines[b.cur.row];
+        let x = shape(window, l).x_for_index(l.dbyte(b.cur.col));
+        if x < t.hscroll + margin {
+            t.hscroll = (x - margin).max(px(0.));
+        } else if x > t.hscroll + view - margin {
+            t.hscroll = x - view + margin;
         }
     }
 
@@ -931,15 +959,18 @@ impl Ki {
 
     // ---------- mouse and scrolling in the editor ----------
 
-    fn code_pos(&self, row: usize, x: Pixels) -> Option<Pos> {
+    fn code_pos(&self, row: usize, x: Pixels, window: &Window) -> Option<Pos> {
         let t = self.active_tab()?;
-        let b = t.buf()?;
-        let v = ((x - self.code_bounds.get().origin.x - u(GUTTER_W) + t.hscroll) / self.cw).max(0.);
-        Some(Pos::new(row, b.lines.get(row)?.col_at(v)))
+        let l = t.buf()?.lines.get(row)?;
+        let x = (x - self.code_bounds.get().origin.x - u(GUTTER_W) + t.hscroll).max(px(0.));
+        Some(Pos::new(
+            row,
+            l.col_at_dbyte(shape(window, l).closest_index_for_x(x)),
+        ))
     }
 
-    fn code_mouse_down(&mut self, row: usize, ev: &MouseDownEvent) {
-        let Some(p) = self.code_pos(row, ev.position.x) else {
+    fn code_mouse_down(&mut self, row: usize, ev: &MouseDownEvent, window: &Window) {
+        let Some(p) = self.code_pos(row, ev.position.x, window) else {
             return;
         };
         let b = self.buf_mut().unwrap();
@@ -957,11 +988,11 @@ impl Ki {
         self.dragging = ev.click_count == 1;
     }
 
-    fn code_mouse_drag(&mut self, row: usize, ev: &MouseMoveEvent) {
+    fn code_mouse_drag(&mut self, row: usize, ev: &MouseMoveEvent, window: &Window) {
         if !self.dragging || ev.pressed_button != Some(MouseButton::Left) {
             return;
         }
-        if let Some(p) = self.code_pos(row, ev.position.x) {
+        if let Some(p) = self.code_pos(row, ev.position.x, window) {
             self.buf_mut().unwrap().move_to(p, true);
             self.reveal_cursor();
         }
@@ -979,7 +1010,10 @@ impl Ki {
             return;
         };
         let Some(b) = t.buf() else { return };
-        let max = (cw * (b.max_width() + 4) as f32 - view).max(px(0.));
+        // ponytail: estimated from columns, so wide (CJK) text can need End to reach its end.
+        let max = (cw * (b.max_width() + 4) as f32 - view)
+            .max(t.hscroll)
+            .max(px(0.));
         t.hscroll = x.clamp(px(0.), max);
     }
 
@@ -1465,22 +1499,27 @@ impl Ki {
                 uniform_list(
                     "lines",
                     len,
-                    cx.processor(|this, range: Range<usize>, _window, cx| {
+                    cx.processor(|this, range: Range<usize>, window, cx| {
                         let t = this.active_tab().unwrap();
                         let b = t.buf().unwrap();
                         let (cw, gw, h) = (this.cw, u(GUTTER_W), t.hscroll);
                         let sel = b.sel();
-                        // Display columns of a.col..z.col on `row`, for ranges over several
-                        // lines; a whole line also covers one cell for its newline.
+                        // x range of a.col..z.col on `row`, for ranges over several lines;
+                        // a whole line also covers one cell for its newline.
                         let span = |row: usize, l: &editor::Line, (a, z): (Pos, Pos)| {
                             (a.row..=z.row)
                                 .contains(&row)
                                 .then(|| {
-                                    let s = if row == a.row { l.vcol(a.col) } else { 0 };
-                                    let e = if row == z.row {
-                                        l.vcol(z.col)
+                                    let line = shape(window, l);
+                                    let s = if row == a.row {
+                                        line.x_for_index(l.dbyte(a.col))
                                     } else {
-                                        l.width + 1
+                                        px(0.)
+                                    };
+                                    let e = if row == z.row {
+                                        line.x_for_index(l.dbyte(z.col))
+                                    } else {
+                                        line.width + cw
                                     };
                                     (s, e)
                                 })
@@ -1490,9 +1529,8 @@ impl Ki {
                             .map(|ix| {
                                 let l = &b.lines[ix];
                                 let on = ix == b.cur.row;
-                                let band = |(s, e): (usize, usize)| {
-                                    div().absolute().left(cw * s as f32).w(cw * (e - s) as f32)
-                                };
+                                let band =
+                                    |(s, e): (Pixels, Pixels)| div().absolute().left(s).w(e - s);
                                 let text = div()
                                     .absolute()
                                     .top_0()
@@ -1518,7 +1556,11 @@ impl Ki {
                                                 .absolute()
                                                 .top(u(2.))
                                                 .bottom(u(2.))
-                                                .left(cw * l.vcol(b.cur.col) as f32 - px(1.))
+                                                .left(
+                                                    shape(window, l)
+                                                        .x_for_index(l.dbyte(b.cur.col))
+                                                        - px(1.),
+                                                )
                                                 .w(px(2.))
                                                 .bg(rgba(TEXT_STRONG)),
                                         )
@@ -1545,15 +1587,17 @@ impl Ki {
                                     .child(div().relative().flex_1().overflow_hidden().child(text))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                            this.code_mouse_down(ix, ev);
-                                            cx.notify();
-                                        }),
+                                        cx.listener(
+                                            move |this, ev: &MouseDownEvent, window, cx| {
+                                                this.code_mouse_down(ix, ev, window);
+                                                cx.notify();
+                                            },
+                                        ),
                                     )
                                     .on_mouse_move(cx.listener(
-                                        move |this, ev: &MouseMoveEvent, _, cx| {
+                                        move |this, ev: &MouseMoveEvent, window, cx| {
                                             if this.dragging {
-                                                this.code_mouse_drag(ix, ev);
+                                                this.code_mouse_drag(ix, ev, window);
                                                 cx.notify();
                                             }
                                         },
@@ -2411,7 +2455,7 @@ impl EntityInputHandler for Ki {
         &mut self,
         range: Range<usize>,
         _: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let t = self.active_tab()?;
@@ -2419,7 +2463,8 @@ impl EntityInputHandler for Ki {
         let p = b.pos16(range.start);
         let origin = self.code_bounds.get().origin;
         let scrolled = t.scroll.0.borrow().base_handle.offset().y;
-        let x = origin.x + u(GUTTER_W) + self.cw * b.lines[p.row].vcol(p.col) as f32 - t.hscroll;
+        let l = &b.lines[p.row];
+        let x = origin.x + u(GUTTER_W) + shape(window, l).x_for_index(l.dbyte(p.col)) - t.hscroll;
         let y = origin.y + u(10.) + u(CODE_LINE) * p.row as f32 + scrolled;
         Some(Bounds::new(point(x, y), size(self.cw, u(CODE_LINE))))
     }
@@ -2441,6 +2486,9 @@ impl Render for Ki {
         self.cw = ts
             .advance(code_font, u(CODE_SIZE), 'm')
             .map_or(u(8.4), |s| s.width);
+        if std::mem::take(&mut self.reveal_h) {
+            self.reveal_cursor_h(window);
+        }
         div()
             .track_focus(&self.focus)
             .key_context("Ki")
