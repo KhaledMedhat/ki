@@ -41,11 +41,11 @@ Rows 30px, popover items 36px, tabs 32px, bars 40px, status 28px. Radius: rows 8
 
 ## Keys
 
-Every command has a shortcut the user can change in the **Keyboard shortcuts** tab (Ctrl , or the project popover). Click a row (or arrow to it and press Enter), press the new keys, Esc cancels, Backspace removes. A shortcut needs Ctrl, Alt or Win, or an F key, so typing is never stolen. Taking keys another command uses moves them and says so. Commands without a default (Run cargo run, Reveal in File Explorer) can be given one. Saved as `command = keys` lines in `%APPDATA%\ki\keybindings.txt`. Every key hint in the UI reads from this keymap.
+Every command has a shortcut the user can change in the **Keyboard shortcuts** tab (Ctrl , or the project popover). A command can have several shortcuts, and a shortcut can be a chord of two presses (Ctrl K then Ctrl S). Click a row (or arrow to it and press Enter) to add one: press the keys, Enter saves, a second press makes a chord, Esc cancels. x removes one shortcut, Backspace removes the last, Reset restores the defaults. The first press needs Ctrl, Alt or Win, or an F key, so typing is never stolen. Keys that clash with another command (the same keys, or the first press of its chord) are moved and the tab says so. After a chord's first press the status bar says it is waiting for the next key. Commands without a default (Run cargo run, Reveal in File Explorer) can be given one. Saved as `command = keys` lines in `%APPDATA%\ki\keybindings.txt`. Every key hint in the UI reads from this keymap.
 
-Defaults: Ctrl P go to file · Ctrl , shortcuts · Ctrl B sidebar · Ctrl L agent · Ctrl S save · Ctrl W close tab · Ctrl Z / Ctrl Y undo, redo · Ctrl C / X / V / A · Ctrl = / - / 0 zoom · Ctrl O open folder · Ctrl ` terminal.
+Defaults: Ctrl P go to file · Ctrl , or Ctrl K Ctrl S shortcuts · Ctrl B sidebar · Ctrl L agent · Ctrl S save · Ctrl W close tab · Ctrl Z undo · Ctrl Y or Ctrl Shift Z redo · Ctrl C / X / V / A · Ctrl = (or +) / - / 0 zoom · Ctrl O open folder · Ctrl ` terminal.
 
-Editor keys (fixed): arrows, Ctrl+arrows by word, Shift extends, Home (first non-blank, then column 0), End, Ctrl Home/End, Page Up/Down, Enter keeps indentation, Tab inserts spaces to the next stop of 4, Ctrl Backspace/Delete by word. Mouse: click, Shift click, drag, double click word, triple click line.
+Editor keys (fixed): arrows, Ctrl+arrows by word, Shift extends, Home (first non-blank, then column 0), End, Ctrl Home/End, Page Up/Down, Enter keeps indentation, Tab inserts spaces to the next stop of 4, Ctrl Backspace/Delete by word. Mouse: click, Shift click, drag, double click word, triple click line. Long lines scroll sideways with Shift + wheel or a trackpad, and the view follows the cursor. Text arrives through GPUI's input handler, so IMEs (Chinese, Japanese, Korean) and dead keys work; text still being composed is underlined.
 
 ## Logo
 

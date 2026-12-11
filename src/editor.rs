@@ -67,6 +67,8 @@ pub struct Line {
     /// Tabs expanded; this is what is drawn and highlighted.
     pub display: SharedString,
     pub highlights: Vec<(Range<usize>, HighlightStyle)>,
+    /// Display columns.
+    pub width: usize,
 }
 
 impl Line {
@@ -94,6 +96,7 @@ impl Line {
             vec![]
         };
         Self {
+            width: display.chars().count(),
             text,
             display,
             highlights,
@@ -141,6 +144,8 @@ pub struct Buffer {
     pub anchor: Pos,
     /// Binary, unreadable or non-UTF-8 files are shown but never edited or saved.
     pub readonly: bool,
+    /// Text an input method is still composing (underlined until committed).
+    pub marked: Option<(Pos, Pos)>,
     rust: bool,
     crlf: bool,
     final_newline: bool,
@@ -179,6 +184,7 @@ impl Buffer {
             cur: Pos::default(),
             anchor: Pos::default(),
             readonly: false,
+            marked: None,
             rust,
             crlf,
             final_newline,
@@ -278,6 +284,7 @@ impl Buffer {
         }
         self.goal = None;
         self.typing = false;
+        self.marked = None;
     }
 
     pub fn left(&mut self, extend: bool) {
@@ -446,6 +453,7 @@ impl Buffer {
         self.id = s.id;
         self.goal = None;
         self.typing = false;
+        self.marked = None;
     }
 
     /// Replaces `a..b` with `s`, leaving the cursor after the new text.
@@ -480,6 +488,7 @@ impl Buffer {
         self.anchor = end;
         self.goal = None;
         self.typing = typing;
+        self.marked = None;
         self.id = self.next_id;
         self.next_id += 1;
     }
@@ -489,9 +498,83 @@ impl Buffer {
         self.replace(a, b, s, typing);
     }
 
-    /// Typed text.
-    pub fn type_text(&mut self, s: &str) {
-        self.replace_sel(s, true);
+    // ---------- input methods (offsets are UTF-16, over the whole text, newline = 1) ----------
+
+    pub fn offset16(&self, p: Pos) -> usize {
+        let p = self.clamp(p);
+        let before: usize = self.lines[..p.row]
+            .iter()
+            .map(|l| l.text.encode_utf16().count() + 1)
+            .sum();
+        before
+            + self.lines[p.row]
+                .text
+                .chars()
+                .take(p.col)
+                .map(char::len_utf16)
+                .sum::<usize>()
+    }
+
+    pub fn pos16(&self, mut off: usize) -> Pos {
+        for (row, l) in self.lines.iter().enumerate() {
+            let mut col = 0;
+            for c in l.text.chars() {
+                if off < c.len_utf16() {
+                    return Pos::new(row, col);
+                }
+                off -= c.len_utf16();
+                col += 1;
+            }
+            if off == 0 || row + 1 == self.lines.len() {
+                return Pos::new(row, col);
+            }
+            off -= 1; // the newline
+        }
+        unreachable!()
+    }
+
+    pub fn text16(&self, r: Range<usize>) -> String {
+        let (a, b) = (self.pos16(r.start), self.pos16(r.end));
+        if a < b {
+            self.slice(a, b)
+        } else {
+            String::new()
+        }
+    }
+
+    /// Text from the keyboard or an input method. Replaces `range` (UTF-16), else the
+    /// text being composed, else the selection. With `mark`, the new text stays marked
+    /// as still composing and `select` (UTF-16, inside the new text) places the cursor.
+    pub fn input(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        mark: bool,
+        select: Option<Range<usize>>,
+    ) {
+        if self.readonly {
+            return;
+        }
+        let (a, b) = match (range, self.marked) {
+            (Some(r), _) => (self.pos16(r.start), self.pos16(r.end)),
+            (None, Some(m)) => m,
+            (None, None) => self.sel().unwrap_or((self.cur, self.cur)),
+        };
+        let (a, b) = (a.min(b), a.max(b));
+        self.replace(a, b, text, true);
+        if mark && !text.is_empty() {
+            self.marked = Some((a, self.cur));
+            if let Some(r) = select {
+                let base = self.offset16(a);
+                self.cur = self.pos16(base + r.end);
+                self.anchor = self.pos16(base + r.start);
+            }
+        }
+    }
+
+    /// Widest line in display columns.
+    pub fn max_width(&self) -> usize {
+        self.lines.iter().map(|l| l.width).max().unwrap_or(0)
     }
 
     pub fn paste(&mut self, s: &str) {
@@ -615,7 +698,7 @@ mod tests {
         b.newline();
         assert_eq!(b.text(), "    fn x() {\n    }\n");
         assert_eq!(b.cur, Pos::new(1, 4));
-        b.type_text("ok");
+        b.input(None, "ok", false, None);
         assert_eq!(b.lines[1].text.as_ref(), "    ok}");
         b.move_to(Pos::new(1, 0), false);
         b.backspace(false);
@@ -638,8 +721,8 @@ mod tests {
     fn undo_groups_typing_and_tracks_saved_state() {
         let mut b = buf("x");
         b.move_to(Pos::new(0, 1), false);
-        b.type_text("a");
-        b.type_text("b");
+        b.input(None, "a", false, None);
+        b.input(None, "b", false, None);
         b.mark_saved();
         b.newline();
         assert!(b.dirty());
@@ -671,6 +754,39 @@ mod tests {
     }
 
     #[test]
+    fn utf16_offsets_and_composing() {
+        let mut b = buf("aé😀
+xy");
+        assert_eq!(b.offset16(Pos::new(0, 3)), 4); // the emoji is two UTF-16 units
+        assert_eq!(b.offset16(Pos::new(1, 1)), 6);
+        assert_eq!(b.pos16(6), Pos::new(1, 1));
+        assert_eq!(b.pos16(99), Pos::new(1, 2));
+        assert_eq!(
+            b.text16(1..5),
+            "é😀
+"
+        );
+        b.move_to(Pos::new(1, 2), false);
+        b.input(None, "ni", true, Some(2..2));
+        assert_eq!(b.marked, Some((Pos::new(1, 2), Pos::new(1, 4))));
+        b.input(None, "你", true, None);
+        assert_eq!(b.lines[1].text.as_ref(), "xy你");
+        b.input(None, "你好", false, None);
+        assert_eq!(
+            b.text(),
+            "aé😀
+xy你好"
+        );
+        assert_eq!(b.marked, None);
+        b.undo();
+        assert_eq!(
+            b.text(),
+            "aé😀
+xy"
+        );
+    }
+
+    #[test]
     fn cut_line_without_selection_and_readonly() {
         let mut b = buf("a\nb\nc");
         b.move_to(Pos::new(1, 0), false);
@@ -678,7 +794,7 @@ mod tests {
         b.cut();
         assert_eq!(b.text(), "a\nc");
         let mut r = Buffer::note("(binary file)".into());
-        r.type_text("x");
+        r.input(None, "x", false, None);
         assert!(!r.dirty());
     }
 }

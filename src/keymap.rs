@@ -1,5 +1,8 @@
 //! Commands and their user-editable shortcuts.
-//! Saved as plain `command = keys` lines in %APPDATA%\ki\keybindings.txt.
+//!
+//! A binding is one or two key presses: "ctrl-s", or a chord like "ctrl-k ctrl-s".
+//! A command can have any number of bindings. Saved as `command = keys` lines in
+//! %APPDATA%\ki\keybindings.txt, one line per binding; `command =` means none.
 
 use std::path::PathBuf;
 
@@ -28,37 +31,28 @@ pub enum Cmd {
     Reveal,
 }
 
-/// (command, id in the file, label, default keys; "" means no default).
-pub const COMMANDS: &[(Cmd, &str, &str, &str)] = &[
-    (Cmd::QuickOpen, "quick_open", "Go to file", "ctrl-p"),
-    (Cmd::Shortcuts, "shortcuts", "Keyboard shortcuts", "ctrl-,"),
-    (
-        Cmd::ToggleSidebar,
-        "toggle_sidebar",
-        "Toggle sidebar",
-        "ctrl-b",
-    ),
-    (
-        Cmd::ToggleAgent,
-        "toggle_agent",
-        "Toggle agent panel",
-        "ctrl-l",
-    ),
-    (Cmd::Save, "save", "Save file", "ctrl-s"),
-    (Cmd::CloseTab, "close_tab", "Close tab", "ctrl-w"),
-    (Cmd::Undo, "undo", "Undo", "ctrl-z"),
-    (Cmd::Redo, "redo", "Redo", "ctrl-y"),
-    (Cmd::Copy, "copy", "Copy", "ctrl-c"),
-    (Cmd::Cut, "cut", "Cut", "ctrl-x"),
-    (Cmd::Paste, "paste", "Paste", "ctrl-v"),
-    (Cmd::SelectAll, "select_all", "Select all", "ctrl-a"),
-    (Cmd::ZoomIn, "zoom_in", "Zoom in", "ctrl-="),
-    (Cmd::ZoomOut, "zoom_out", "Zoom out", "ctrl--"),
-    (Cmd::ZoomReset, "zoom_reset", "Reset zoom", "ctrl-0"),
-    (Cmd::OpenFolder, "open_folder", "Open folder", "ctrl-o"),
-    (Cmd::Terminal, "terminal", "Open terminal", "ctrl-`"),
-    (Cmd::CargoRun, "cargo_run", "Run cargo run", ""),
-    (Cmd::Reveal, "reveal", "Reveal in File Explorer", ""),
+/// (command, id in the file, label, default bindings).
+#[rustfmt::skip]
+pub const COMMANDS: &[(Cmd, &str, &str, &[&str])] = &[
+    (Cmd::QuickOpen, "quick_open", "Go to file", &["ctrl-p"]),
+    (Cmd::Shortcuts, "shortcuts", "Keyboard shortcuts", &["ctrl-,", "ctrl-k ctrl-s"]),
+    (Cmd::ToggleSidebar, "toggle_sidebar", "Toggle sidebar", &["ctrl-b"]),
+    (Cmd::ToggleAgent, "toggle_agent", "Toggle agent panel", &["ctrl-l"]),
+    (Cmd::Save, "save", "Save file", &["ctrl-s"]),
+    (Cmd::CloseTab, "close_tab", "Close tab", &["ctrl-w"]),
+    (Cmd::Undo, "undo", "Undo", &["ctrl-z"]),
+    (Cmd::Redo, "redo", "Redo", &["ctrl-y", "ctrl-shift-z"]),
+    (Cmd::Copy, "copy", "Copy", &["ctrl-c"]),
+    (Cmd::Cut, "cut", "Cut", &["ctrl-x"]),
+    (Cmd::Paste, "paste", "Paste", &["ctrl-v"]),
+    (Cmd::SelectAll, "select_all", "Select all", &["ctrl-a"]),
+    (Cmd::ZoomIn, "zoom_in", "Zoom in", &["ctrl-=", "ctrl-+"]),
+    (Cmd::ZoomOut, "zoom_out", "Zoom out", &["ctrl--"]),
+    (Cmd::ZoomReset, "zoom_reset", "Reset zoom", &["ctrl-0"]),
+    (Cmd::OpenFolder, "open_folder", "Open folder", &["ctrl-o"]),
+    (Cmd::Terminal, "terminal", "Open terminal", &["ctrl-`"]),
+    (Cmd::CargoRun, "cargo_run", "Run cargo run", &[]),
+    (Cmd::Reveal, "reveal", "Reveal in File Explorer", &[]),
 ];
 
 const MODS: &[(&str, &str)] = &[
@@ -68,19 +62,28 @@ const MODS: &[(&str, &str)] = &[
     ("win-", "Win"),
 ];
 
-/// One shortcut per command, indexed like COMMANDS.
-// ponytail: one binding per command and no chords; make `keys` a Vec<String> if people want both.
+/// Bindings per command, indexed like COMMANDS.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Keymap {
-    keys: Vec<String>,
+    keys: Vec<Vec<String>>,
 }
 
 impl Default for Keymap {
     fn default() -> Self {
         Self {
-            keys: COMMANDS.iter().map(|c| c.3.to_string()).collect(),
+            keys: COMMANDS
+                .iter()
+                .map(|c| c.3.iter().map(|k| k.to_string()).collect())
+                .collect(),
         }
     }
+}
+
+/// True when one binding would shadow the other: equal, or one is the
+/// first press of the other's chord.
+fn clash(a: &str, b: &str) -> bool {
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    long == short || long.starts_with(&format!("{short} "))
 }
 
 impl Keymap {
@@ -104,15 +107,27 @@ impl Keymap {
         std::fs::write(f, self.to_text())
     }
 
-    /// Defaults, overridden by `id = keys` lines (empty keys = no shortcut).
+    /// Defaults, replaced per command by its `id = keys` lines.
     pub fn parse(text: &str) -> Self {
         let mut m = Self::default();
+        let mut seen = vec![false; COMMANDS.len()];
         for line in text.lines() {
             let Some((id, keys)) = line.split_once('=') else {
                 continue;
             };
-            if let Some(i) = COMMANDS.iter().position(|c| c.1 == id.trim()) {
-                m.keys[i] = keys.trim().to_lowercase();
+            let Some(i) = COMMANDS.iter().position(|c| c.1 == id.trim()) else {
+                continue;
+            };
+            if !std::mem::replace(&mut seen[i], true) {
+                m.keys[i].clear();
+            }
+            let keys = keys
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            if !keys.is_empty() {
+                m.keys[i].push(keys);
             }
         }
         m
@@ -120,10 +135,16 @@ impl Keymap {
 
     pub fn to_text(&self) -> String {
         let mut s = String::from(
-            "# KI keyboard shortcuts. Edit in the app (Keyboard shortcuts) or here.\n",
+            "# KI keyboard shortcuts. Edit in the app (Keyboard shortcuts) or here.\n\
+             # One line per shortcut; a chord is two presses: ctrl-k ctrl-s\n",
         );
-        for (c, k) in COMMANDS.iter().zip(&self.keys) {
-            s += &format!("{} = {}\n", c.1, k);
+        for (c, keys) in COMMANDS.iter().zip(&self.keys) {
+            if keys.is_empty() {
+                s += &format!("{} =\n", c.1);
+            }
+            for k in keys {
+                s += &format!("{} = {}\n", c.1, k);
+            }
         }
         s
     }
@@ -132,32 +153,57 @@ impl Keymap {
         COMMANDS.iter().position(|c| c.0 == cmd).unwrap()
     }
 
-    pub fn get(&self, cmd: Cmd) -> &str {
+    pub fn get(&self, cmd: Cmd) -> &[String] {
         &self.keys[Self::ix(cmd)]
     }
 
     pub fn is_default(&self, cmd: Cmd) -> bool {
-        self.get(cmd) == COMMANDS[Self::ix(cmd)].3
+        self.get(cmd)
+            .iter()
+            .map(String::as_str)
+            .eq(COMMANDS[Self::ix(cmd)].3.iter().copied())
     }
 
-    /// Sets `cmd`'s keys. If another command used them, it loses them; returns that command.
-    pub fn set(&mut self, cmd: Cmd, keys: &str) -> Option<Cmd> {
-        let stolen = (!keys.is_empty())
-            .then(|| self.lookup(keys))
-            .flatten()
-            .filter(|&c| c != cmd);
-        if let Some(c) = stolen {
-            self.keys[Self::ix(c)].clear();
+    /// Adds `keys` to `cmd`, taking them from any command they clash with.
+    /// Returns the other commands that lost a binding.
+    pub fn add(&mut self, cmd: Cmd, keys: &str) -> Vec<Cmd> {
+        let mut lost = vec![];
+        for (i, list) in self.keys.iter_mut().enumerate() {
+            let before = list.len();
+            list.retain(|k| !clash(k, keys));
+            if list.len() < before && COMMANDS[i].0 != cmd {
+                lost.push(COMMANDS[i].0);
+            }
         }
-        self.keys[Self::ix(cmd)] = keys.to_string();
-        stolen
+        self.keys[Self::ix(cmd)].push(keys.to_string());
+        lost
+    }
+
+    pub fn remove(&mut self, cmd: Cmd, keys: &str) {
+        self.keys[Self::ix(cmd)].retain(|k| k != keys);
+    }
+
+    pub fn reset(&mut self, cmd: Cmd) -> Vec<Cmd> {
+        let i = Self::ix(cmd);
+        self.keys[i].clear();
+        COMMANDS[i]
+            .3
+            .iter()
+            .flat_map(|k| self.add(cmd, k))
+            .collect()
     }
 
     pub fn lookup(&self, keys: &str) -> Option<Cmd> {
         self.keys
             .iter()
-            .position(|k| !k.is_empty() && k == keys)
+            .position(|list| list.iter().any(|k| k == keys))
             .map(|i| COMMANDS[i].0)
+    }
+
+    /// True when `keys` is the first press of some chord.
+    pub fn is_prefix(&self, keys: &str) -> bool {
+        let p = format!("{keys} ");
+        self.keys.iter().flatten().any(|k| k.starts_with(&p))
     }
 }
 
@@ -184,9 +230,9 @@ pub fn stroke(k: &Keystroke) -> Option<String> {
     Some(s + &k.key)
 }
 
-/// True when the keys can be a shortcut without stealing normal typing.
-pub fn bindable(keys: &str) -> bool {
-    let (mods, key) = split(keys);
+/// True when a press can start a shortcut without stealing normal typing.
+pub fn bindable(stroke: &str) -> bool {
+    let (mods, key) = split(stroke);
     let fkey = key.len() > 1 && key.starts_with('f') && key[1..].parse::<u8>().is_ok();
     fkey || mods
         .iter()
@@ -209,7 +255,7 @@ fn split(keys: &str) -> (Vec<&'static str>, &str) {
 }
 
 /// "ctrl-shift-p" -> ["Ctrl", "Shift", "P"].
-pub fn pretty(keys: &str) -> Vec<String> {
+pub fn pretty_stroke(keys: &str) -> Vec<String> {
     let (mods, key) = split(keys);
     let mut v: Vec<String> = mods
         .iter()
@@ -231,6 +277,15 @@ pub fn pretty(keys: &str) -> Vec<String> {
     v
 }
 
+/// "ctrl-k ctrl-s" -> "Ctrl K, Ctrl S".
+pub fn pretty(binding: &str) -> String {
+    binding
+        .split(' ')
+        .map(|s| pretty_stroke(s).join(" "))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,31 +293,48 @@ mod tests {
     #[test]
     fn file_round_trips_and_overrides_defaults() {
         let mut m = Keymap::default();
-        m.set(Cmd::CargoRun, "f5");
-        m.set(Cmd::Undo, "");
+        m.add(Cmd::CargoRun, "f5");
+        m.add(Cmd::CargoRun, "ctrl-k r");
+        m.remove(Cmd::Undo, "ctrl-z");
         let back = Keymap::parse(&m.to_text());
         assert_eq!(back, m);
-        assert_eq!(back.get(Cmd::CargoRun), "f5");
+        assert_eq!(back.get(Cmd::CargoRun), ["f5", "ctrl-k r"]);
         assert_eq!(back.lookup("ctrl-z"), None);
-        assert_eq!(
-            Keymap::parse("save = ctrl-shift-s\n").get(Cmd::Save),
-            "ctrl-shift-s"
-        );
+        let one = Keymap::parse("save = ctrl-shift-s\nsave = f2\n");
+        assert_eq!(one.get(Cmd::Save), ["ctrl-shift-s", "f2"]);
+        assert_eq!(one.get(Cmd::Redo), ["ctrl-y", "ctrl-shift-z"]);
     }
 
     #[test]
-    fn taking_keys_unbinds_the_old_owner() {
+    fn adding_takes_clashing_keys_from_others() {
         let mut m = Keymap::default();
-        assert_eq!(m.set(Cmd::CargoRun, "ctrl-p"), Some(Cmd::QuickOpen));
-        assert_eq!(m.get(Cmd::QuickOpen), "");
+        assert_eq!(m.add(Cmd::CargoRun, "ctrl-p"), [Cmd::QuickOpen]);
+        assert!(m.get(Cmd::QuickOpen).is_empty());
         assert_eq!(m.lookup("ctrl-p"), Some(Cmd::CargoRun));
+        // A plain ctrl-k would make the ctrl-k ctrl-s chord unreachable.
+        assert_eq!(m.add(Cmd::Reveal, "ctrl-k"), [Cmd::Shortcuts]);
+        assert_eq!(m.get(Cmd::Shortcuts), ["ctrl-,"]);
+        assert!(m.reset(Cmd::Shortcuts).contains(&Cmd::Reveal));
+        assert!(m.is_default(Cmd::Shortcuts));
+    }
+
+    #[test]
+    fn chords() {
+        let m = Keymap::default();
+        assert!(m.is_prefix("ctrl-k"));
+        assert!(!m.is_prefix("ctrl-p"));
+        assert_eq!(m.lookup("ctrl-k ctrl-s"), Some(Cmd::Shortcuts));
+        assert_eq!(pretty("ctrl-k ctrl-s"), "Ctrl K, Ctrl S");
     }
 
     #[test]
     fn names_and_rules() {
-        assert_eq!(pretty("ctrl--"), ["Ctrl", "-"]);
-        assert_eq!(pretty("ctrl-shift-pageup"), ["Ctrl", "Shift", "Page Up"]);
-        assert_eq!(pretty("f5"), ["F5"]);
+        assert_eq!(pretty_stroke("ctrl--"), ["Ctrl", "-"]);
+        assert_eq!(
+            pretty_stroke("ctrl-shift-pageup"),
+            ["Ctrl", "Shift", "Page Up"]
+        );
+        assert_eq!(pretty_stroke("f5"), ["F5"]);
         assert!(bindable("ctrl-k") && bindable("f12") && bindable("alt-left"));
         assert!(!bindable("k") && !bindable("shift-k") && !bindable("f"));
     }
