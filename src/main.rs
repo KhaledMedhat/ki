@@ -2575,28 +2575,6 @@ impl Ki {
                         cx.notify();
                     })),
             )
-            // search
-            .child(
-                div()
-                    .id("search-files")
-                    .h(u(36.))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(u(10.))
-                    .px(u(10.))
-                    .rounded(u(R_ROW))
-                    .cursor_pointer()
-                    .text_color(rgba(TEXT_2))
-                    .hover(|s| s.bg(rgba(HOVER)))
-                    .child(icon("search", TEXT_2))
-                    .child(div().flex_1().child("Search files"))
-                    .children(self.hint(Cmd::QuickOpen))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_quick_open("");
-                        cx.notify();
-                    })),
-            )
             // open editors
             .when(!self.tabs.is_empty(), |d| {
                 d.child(section(
@@ -2821,6 +2799,14 @@ impl Ki {
                         cx.notify();
                     }))
             })
+            .child(
+                icon_button("top-settings", "settings")
+                    .tooltip(tip("Keyboard shortcuts", self.keys(Cmd::Shortcuts)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_shortcuts();
+                        cx.notify();
+                    })),
+            )
             .child(div().w(u(8.)))
             .child(control("win-min", "minus", WindowControlArea::Min, false))
             .child(control("win-max", "square", WindowControlArea::Max, false))
@@ -3385,7 +3371,7 @@ impl Ki {
             } else {
                 changes.to_string()
             });
-        div().flex_none().p(u(8.)).child(
+        div().flex_none().pt(u(8.)).px(u(2.)).child(
             div()
                 .h(u(44.))
                 .flex()
