@@ -364,6 +364,8 @@ pub struct Diag {
     /// 1 error, 2 warning, 3 information, 4 hint.
     pub severity: u8,
     pub message: String,
+    /// Unused code (the server's "unnecessary" tag): drawn greyed out.
+    pub faded: bool,
 }
 
 /// The file and problems of a publishDiagnostics notification.
@@ -378,6 +380,9 @@ pub fn diagnostics(params: &Value) -> Option<(PathBuf, Vec<Diag>)> {
             end: pos(&d["range"]["end"]),
             severity: d["severity"].as_u64().unwrap_or(1) as u8,
             message: d["message"].as_str().unwrap_or("").to_string(),
+            faded: d["tags"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|x| x.as_u64() == Some(1))),
         })
         .collect();
     Some((p, d))

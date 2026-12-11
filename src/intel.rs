@@ -584,8 +584,9 @@ impl Ki {
 
     // ---------- drawing ----------
 
-    /// Problems of the open file on screen rows `range`: (from, to, severity) in char columns.
-    pub(crate) fn row_diags(&self, range: &Range<usize>) -> Vec<(Pos, Pos, u8)> {
+    /// Problems of the open file on screen rows `range`: (from, to, severity, unused) in
+    /// char columns.
+    pub(crate) fn row_diags(&self, range: &Range<usize>) -> Vec<(Pos, Pos, u8, bool)> {
         let Some((path, b)) = self.active_tab().and_then(|t| Some((t.path()?, t.buf()?))) else {
             return vec![];
         };
@@ -597,13 +598,15 @@ impl Ki {
             .get(&key(path))
             .into_iter()
             .flatten()
-            .filter(|d| d.severity <= 2 && d.start.0 < range.end && d.end.0 >= range.start)
+            .filter(|d| {
+                (d.severity <= 2 || d.faded) && d.start.0 < range.end && d.end.0 >= range.start
+            })
             .map(|d| {
                 let (a, mut z) = (col(d.start), col(d.end));
                 if a == z {
                     z.col += 1; // a point still gets a mark
                 }
-                (a, z, d.severity)
+                (a, z, d.severity, d.faded)
             })
             .collect()
     }

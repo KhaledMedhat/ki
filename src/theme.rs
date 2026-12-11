@@ -26,18 +26,20 @@ pub const GUTTER: u32 = 0x6e6e6eff;
 pub const CODE_ROW: u32 = 0xffffff08;
 pub const FIND_MATCH: u32 = 0x9e6a0359; // other matches of Find
 pub const FIND_CURRENT: u32 = 0xe2c08d80; // the match the cursor is on
-pub const CODE_SELECT: u32 = 0x264f78ff;
+pub const CODE_SELECT: u32 = 0x8fa3c440;
 pub const CODE: u32 = 0xd6d6ddff;
 
 // Accent and states
-pub const FOCUS: u32 = 0x4c9df3ff; // focus ring, fuzzy-match letters
+pub const FOCUS: u32 = 0x8fa3c4ff; // Steel: KI's accent // focus ring, fuzzy-match letters
 pub const CLOSE_HOVER: u32 = 0xe81123ff;
 // Source control letters (VS Code's)
 pub const GIT_ADDED: u32 = 0x81b88bff;
 pub const GIT_MODIFIED: u32 = 0xe2c08dff;
 pub const GIT_DELETED: u32 = 0xe5756bff;
 pub const DIAG_ERROR: u32 = 0xf14c4cff;
-pub const DIAG_WARN: u32 = 0xcca700ff;
+pub const DIAG_WARN: u32 = 0xb8aa6cff;
+/// Laid over unused code to grey it out.
+pub const DIAG_FADE: u32 = 0x1a1a1a8c;
 
 // Syntax (Cursor Dark)
 pub const SYN_KEYWORD: u32 = 0x83d6c5ff;
@@ -60,17 +62,18 @@ pub const TERM_LINE: f32 = 19.;
 pub const TERM_H: f32 = 300.;
 
 // Layout
-pub const BAR_H: f32 = 40.;
+pub const BAR_H: f32 = 32.;
 pub const ROW_H: f32 = 30.; // tree, open editors, menu rows: big enough to hit
 pub const ITEM_H: f32 = 36.; // popover items
 pub const TAB_H: f32 = 32.;
-pub const STATUS_H: f32 = 28.;
+pub const STATUS_H: f32 = 32.;
 pub const AGENT_W: f32 = 380.;
 pub const SIDEBAR_W: f32 = 280.;
 pub const GUTTER_W: f32 = 64.;
 pub const ICON: f32 = 18.;
 pub const ICON_SM: f32 = 15.;
 pub const BUTTON: f32 = 32.;
+pub const BAR_BUTTON: f32 = 28.; // top bar: smaller, quieter
 pub const R_ROW: f32 = 8.;
 pub const R_CARD: f32 = 12.;
 pub const R_POP: f32 = 14.;

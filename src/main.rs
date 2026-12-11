@@ -124,6 +124,21 @@ fn icon_button(id: impl Into<ElementId>, name: &str) -> Stateful<Div> {
         .child(icon(name, TEXT_2))
 }
 
+/// A top-bar button: smaller than the rest so the bar stays quiet.
+fn bar_button(id: impl Into<ElementId>, name: &str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(u(BAR_BUTTON))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(u(R_ROW))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(HOVER)))
+        .child(icon_sized(name, TEXT_2, ICON_SM))
+}
+
 /// VS Code's colour for a git status letter.
 fn letter_colour(l: char) -> u32 {
     match l {
@@ -2234,7 +2249,7 @@ impl Ki {
                                 .left(cw * col as f32)
                                 .w(cw)
                                 .h(u(term_line()) - u(2.))
-                                .bg(rgba(0x4c9df3aa)),
+                                .bg(rgba(0x8fa3c466)),
                         )
                     }),
             )
@@ -2941,16 +2956,14 @@ impl Ki {
             .h_full()
             .flex()
             .flex_col()
-            .pt(u(8.))
             .pl(u(8.))
             .pr(u(8.))
-            .pb(u(STATUS_H))
             // Drag the right edge to resize; double-click puts the width back.
             .child(
                 div()
                     .id("sidebar-resize")
                     .absolute()
-                    .top(u(BAR_H + 8.))
+                    .top(u(BAR_H))
                     .bottom(u(STATUS_H)) // ends with the editor card
                     .right_0()
                     .w(u(8.))
@@ -2992,7 +3005,7 @@ impl Ki {
                     .gap(u(2.))
                     .child(self.menu_button(cx))
                     .child(
-                        icon_button("toggle-sidebar", "panel-left")
+                        bar_button("toggle-sidebar", "panel-left")
                             .tooltip(tip("Hide sidebar", self.keys(Cmd::ToggleSidebar)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_sidebar = false;
@@ -3020,7 +3033,6 @@ impl Ki {
                             .flex()
                             .flex_col()
                             .px(u(2.))
-                            .pt(u(4.))
                             .gap(u(2.))
                             .map(|d| match self.panel {
                                 Panel::Files => self.files_panel(d, cx),
@@ -3032,6 +3044,44 @@ impl Ki {
                     )
                     .child(self.sidebar_dock(cx)),
             )
+            .child(self.git_footer(cx))
+    }
+
+    /// Under the dock: the branch and what git has to say about it.
+    fn git_footer(&self, cx: &mut Context<Self>) -> Div {
+        let changes = self.git.changes.len();
+        div()
+            .h(u(STATUS_H))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(u(12.))
+            .px(u(6.))
+            .text_size(u(TINY_SIZE))
+            .text_color(rgba(TEXT_3))
+            .when_some(self.branch.clone(), |d, b| {
+                d.child(
+                    div()
+                        .id("footer-branch")
+                        .flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap(u(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(rgba(TEXT)))
+                        .child(icon_sized("git-branch", TEXT_3, 14.))
+                        .child(clip(b))
+                        .tooltip(tip("Source control", self.keys(Cmd::ShowGit)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_panel(Panel::Git);
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(changes > 0, |d| d.child(format!("{changes} changed")))
+            .when_some(self.git.ahead.filter(|&a| a > 0), |d, a| {
+                d.child(format!("↑ {a} to push"))
+            })
     }
 
     fn files_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
@@ -3079,7 +3129,7 @@ impl Ki {
                     .items_center()
                     .gap(u(10.))
                     .p(u(8.))
-                    .my(u(4.))
+                    .mb(u(4.))
                     .rounded(u(R_CARD))
                     .cursor_pointer()
                     .bg(rgba(if project_open { SELECT } else { HOVER }))
@@ -3114,10 +3164,6 @@ impl Ki {
                                     .text_size(u(TINY_SIZE))
                                     .text_color(rgba(TEXT_2))
                                     .whitespace_nowrap()
-                                    .when_some(self.branch.clone(), |d, b| {
-                                        d.child(icon_sized("git-branch", TEXT_2, 13.))
-                                            .child(format!("{b} ·"))
-                                    })
                                     .child(clip_path(self.root.display().to_string())),
                             ),
                     )
@@ -3234,14 +3280,14 @@ impl Ki {
         let control = |id: &'static str, name: &str, area: WindowControlArea, danger: bool| {
             div()
                 .id(id)
-                .size(u(BUTTON))
+                .size(u(BAR_BUTTON))
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(u(R_ROW))
                 .window_control_area(area)
                 .hover(move |s| s.bg(rgba(if danger { CLOSE_HOVER } else { HOVER })))
-                .child(icon(name, TEXT_2))
+                .child(icon_sized(name, TEXT_2, ICON_SM))
         };
         let crumbs: Vec<String> = match self.active_tab() {
             Some(t) => match t.path() {
@@ -3268,7 +3314,7 @@ impl Ki {
             .pr(u(6.))
             .when(!self.show_sidebar, |d| {
                 d.child(self.menu_button(cx)).child(
-                    icon_button("show-sidebar", "panel-left")
+                    bar_button("show-sidebar", "panel-left")
                         .tooltip(tip("Show sidebar", self.keys(Cmd::ToggleSidebar)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_sidebar = true;
@@ -3299,7 +3345,7 @@ impl Ki {
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(
-                icon_button("top-search", "search")
+                bar_button("top-search", "search")
                     .tooltip(tip("Go to file", self.keys(Cmd::QuickOpen)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_quick_open("");
@@ -3307,7 +3353,7 @@ impl Ki {
                     })),
             )
             .child(
-                icon_button("top-agent", "sparkles")
+                bar_button("top-agent", "sparkles")
                     .tooltip(tip("Agent", self.keys(Cmd::ToggleAgent)))
                     .when(self.show_agent, |d| d.bg(rgba(SELECT)))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -3316,7 +3362,7 @@ impl Ki {
                     })),
             )
             .child(
-                icon_button("top-terminal", "terminal")
+                bar_button("top-terminal", "terminal")
                     .tooltip(tip("Terminal", self.keys(Cmd::Terminal)))
                     .when(self.show_term, |d| d.bg(rgba(SELECT)))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -3333,7 +3379,7 @@ impl Ki {
                     .unwrap_or_else(|| "Profile".into());
                 div()
                     .id("top-profile")
-                    .size(u(BUTTON))
+                    .size(u(BAR_BUTTON))
                     .flex()
                     .flex_none()
                     .items_center()
@@ -3365,7 +3411,7 @@ impl Ki {
                     }))
             })
             .child(
-                icon_button("top-settings", "settings")
+                bar_button("top-settings", "settings")
                     .tooltip(tip("Settings", self.keys(Cmd::Settings)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_settings(None);
@@ -3862,7 +3908,7 @@ impl Ki {
             .relative()
             .flex_none()
             .child(
-                icon_button("menu", "menu")
+                bar_button("menu", "menu")
                     .map(|d| match menu {
                         Some(_) => d.bg(rgba(SELECT)),
                         None => d.tooltip(tip("Menu", None)),
@@ -4311,7 +4357,16 @@ impl Ki {
                                     .children(
                                         diags
                                             .iter()
-                                            .flat_map(|&(a, z, sev)| {
+                                            .filter(|d| d.3)
+                                            .flat_map(|&(a, z, ..)| span(ix, l, (a, z)))
+                                            .map(|r| band(r).top_0().bottom_0().bg(rgba(DIAG_FADE)))
+                                            .collect::<Vec<_>>(),
+                                    )
+                                    .children(
+                                        diags
+                                            .iter()
+                                            .filter(|d| d.2 <= 2)
+                                            .flat_map(|&(a, z, sev, _)| {
                                                 span(ix, l, (a, z)).into_iter().map(move |r| {
                                                     band(r).bottom(u(1.)).h(px(2.)).bg(rgba(
                                                         if sev == 1 {
@@ -4389,21 +4444,25 @@ impl Ki {
                                             .flex_none()
                                             .children(marks.iter().filter(|m| m.0 == ix).map(
                                                 |&(_, m)| {
-                                                    let d = div().absolute().right(u(8.));
+                                                    let d = div().absolute();
                                                     match m {
                                                         git::Mark::Deleted => d
+                                                            .right(u(5.5))
                                                             .bottom(u(-3.))
                                                             .h(u(6.))
                                                             .w(u(8.))
                                                             .rounded(u(3.))
                                                             .bg(rgba(GIT_DELETED)),
-                                                        _ => d.top_0().bottom_0().w(u(3.)).bg(
-                                                            rgba(if m == git::Mark::Added {
+                                                        _ => d
+                                                            .right(u(8.))
+                                                            .top_0()
+                                                            .bottom_0()
+                                                            .w(u(3.))
+                                                            .bg(rgba(if m == git::Mark::Added {
                                                                 GIT_ADDED
                                                             } else {
                                                                 GIT_MODIFIED
-                                                            }),
-                                                        ),
+                                                            })),
                                                     }
                                                 },
                                             ))
@@ -4870,9 +4929,10 @@ impl Ki {
             .px(u(8.))
             .text_size(u(TINY_SIZE))
             .text_color(rgba(TEXT_3))
-            .when_some(self.branch.clone(), |d, b| {
-                d.child(item().child(icon_sized("git-branch", TEXT_3, 14.)).child(b))
-            })
+            .when_some(
+                self.branch.clone().filter(|_| !self.show_sidebar),
+                |d, b| d.child(item().child(icon_sized("git-branch", TEXT_3, 14.)).child(b)),
+            )
             .child(div().flex_1())
             .map(|d| {
                 let (errors, warnings, busy) = self.intel_status();
@@ -4918,9 +4978,7 @@ impl Ki {
             .min_w_0()
             .flex()
             .flex_col()
-            .pt(u(8.))
             .pr(u(8.))
-            .pb(u(0.))
             .when(!self.show_sidebar, |d| d.pl(u(8.)))
             .child(self.top_bar(cx))
             .child(
