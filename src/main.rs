@@ -4,6 +4,7 @@ mod fuzzy;
 mod git;
 mod keymap;
 mod syntax;
+mod terminal;
 mod theme;
 
 use std::{
@@ -13,18 +14,19 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
+    time::Duration,
 };
 
 use caret::Caret;
 use editor::{Buffer, Pos};
 use gpui::{
-    AnyElement, App, AssetSource, Bounds, ClipboardItem, Context, Div, ElementId,
-    ElementInputHandler, EntityInputHandler, FocusHandle, FontWeight, HighlightStyle, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, Point, PromptLevel,
-    ScrollEvent, ScrollHandle, ScrollStrategy, ShapedLine, SharedString, Stateful, StyledText, Svg,
-    TextRun, TitlebarOptions, UTF16Selection, UniformListScrollHandle, Window, WindowBounds,
-    WindowControlArea, WindowOptions, anchored, canvas, deferred, div, font, point, prelude::*, px,
-    rgba, size, svg, uniform_list,
+    AnyElement, App, AssetSource, Bounds, ClipboardItem, Context, CursorStyle, Div, ElementId,
+    ElementInputHandler, EntityInputHandler, FocusHandle, Font, FontWeight, HighlightStyle,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, Point,
+    PromptLevel, ScrollEvent, ScrollHandle, ScrollStrategy, ShapedLine, SharedString, Stateful,
+    StyledText, Svg, TextRun, TitlebarOptions, UTF16Selection, UniformListScrollHandle, Window,
+    WindowBounds, WindowControlArea, WindowOptions, anchored, canvas, deferred, div, font, point,
+    prelude::*, px, rgba, size, svg, uniform_list,
 };
 use gpui_platform::application;
 use keymap::{COMMANDS, Cmd, Keymap};
@@ -54,6 +56,7 @@ const ASSETS: &[(&str, &[u8])] = embed!(
     "icons/at-sign.svg",
     "icons/sparkles.svg",
     "icons/terminal.svg",
+    "icons/folder.svg",
     "icons/folder-search.svg",
     "icons/folder-open.svg",
     "icons/file-code.svg",
@@ -134,6 +137,19 @@ fn clip(text: impl IntoElement) -> Div {
 }
 
 /// Like `clip`, but cuts the start, so a path keeps its last folders.
+/// The home folder as `~`, as shells and Warp show it.
+fn tilde(path: &str) -> String {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default();
+    match path.get(..home.len()) {
+        Some(head) if !home.is_empty() && head.eq_ignore_ascii_case(&home) => {
+            format!("~{}", &path[home.len()..])
+        }
+        _ => path.to_string(),
+    }
+}
+
 fn clip_path(text: impl IntoElement) -> Div {
     clip(text).text_ellipsis_start()
 }
@@ -334,7 +350,7 @@ const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("File", &[Some(Cmd::OpenFolder), Some(Cmd::QuickOpen), None, Some(Cmd::Save), Some(Cmd::CloseTab), None, Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
     ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll)]),
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
-    ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::CargoRun)]),
+    ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::CargoRun), None, Some(Cmd::ExternalTerminal)]),
     ("Help", &[Some(Cmd::Shortcuts), Some(Cmd::Palette)]),
 ];
 
@@ -382,6 +398,33 @@ struct Ki {
     git: git::Status,
     commit_msg: String,
     profile: git::Profile,
+    shell: Option<terminal::Shell>,
+    shell_err: Option<String>,
+    show_term: bool,
+    /// The terminal panel's height, in design pixels.
+    term_h: f32,
+    term_focus: bool,
+    term_input: String,
+    /// Caret in `term_input`, a byte offset.
+    term_cur: usize,
+    term_hist: Vec<String>,
+    hist_ix: Option<usize>,
+    term_scroll: UniformListScrollHandle,
+    term_bounds: Rc<Cell<Bounds<Pixels>>>,
+    term_cw: Pixels,
+    /// The block clicked last.
+    term_pick: Option<usize>,
+    /// Dragging the terminal's top edge: (mouse y, height) when it started.
+    term_drag: Option<(Pixels, f32)>,
+}
+
+fn took(d: Duration) -> String {
+    let s = d.as_secs_f32();
+    if s < 60. {
+        format!("{s:.1}s")
+    } else {
+        format!("{}m {}s", s as u32 / 60, s as u32 % 60)
+    }
 }
 
 const MAX_HITS: usize = 1000;
@@ -564,6 +607,20 @@ impl Ki {
             git,
             commit_msg: String::new(),
             profile: git::Profile::default(),
+            shell: None,
+            shell_err: None,
+            show_term: false,
+            term_h: TERM_H,
+            term_focus: false,
+            term_input: String::new(),
+            term_cur: 0,
+            term_hist: vec![],
+            hist_ix: None,
+            term_scroll: UniformListScrollHandle::new(),
+            term_bounds: Rc::default(),
+            term_cw: px(8.),
+            term_pick: None,
+            term_drag: None,
         }
     }
 
@@ -786,8 +843,9 @@ impl Ki {
             Cmd::ZoomIn => set_zoom(zoom() + 10),
             Cmd::ZoomOut => set_zoom(zoom().saturating_sub(10)),
             Cmd::ZoomReset => set_zoom(100),
-            Cmd::Terminal => open_terminal(&self.root, None),
-            Cmd::CargoRun => open_terminal(&self.root, Some("cargo run")),
+            Cmd::Terminal => self.toggle_terminal(cx),
+            Cmd::ExternalTerminal => open_terminal(&self.root, None),
+            Cmd::CargoRun => self.term_run("cargo run", cx),
             Cmd::Reveal => {
                 let _ = Command::new("explorer").arg(&self.root).spawn();
             }
@@ -893,6 +951,580 @@ impl Ki {
             menu,
             sel: Some(first),
         };
+    }
+
+    // ---------- terminal ----------
+
+    fn term_active(&self) -> bool {
+        self.show_term && self.term_focus
+    }
+
+    /// Starts the shell if needed, and a loop that takes in its output.
+    fn ensure_shell(&mut self, cx: &mut Context<Self>) {
+        if self.shell.is_some() {
+            return;
+        }
+        match terminal::Shell::spawn(&self.root, 100, 20) {
+            Ok(s) => {
+                self.shell = Some(s);
+                self.shell_err = None;
+            }
+            Err(e) => {
+                self.shell_err = Some(e);
+                return;
+            }
+        }
+        // ponytail: polls 60 times a second while a shell lives; a channel wake-up would idle better.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    let Some(s) = &mut this.shell else {
+                        return false;
+                    };
+                    if s.pump() {
+                        let rows = s.screen.rows();
+                        if rows > 0 {
+                            this.term_scroll
+                                .scroll_to_item(rows - 1, ScrollStrategy::Bottom);
+                        }
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
+        if self.term_active() {
+            self.show_term = false;
+            self.term_focus = false;
+        } else {
+            self.show_term = true;
+            self.term_focus = true;
+            self.field = None;
+            self.ensure_shell(cx);
+        }
+    }
+
+    /// Runs a command in the panel as a new block.
+    fn term_run(&mut self, command: &str, cx: &mut Context<Self>) {
+        self.show_term = true;
+        self.term_focus = true;
+        self.ensure_shell(cx);
+        let Some(s) = &mut self.shell else { return };
+        let c = command.trim();
+        if matches!(c, "clear" | "cls" | "Clear-Host") {
+            s.clear();
+        } else if !c.is_empty() {
+            s.run(c);
+        }
+        if !c.is_empty() && self.term_hist.last().map(String::as_str) != Some(c) {
+            self.term_hist.push(c.to_string());
+        }
+        self.hist_ix = None;
+        self.term_pick = None;
+    }
+
+    fn term_insert(&mut self, text: &str) {
+        let text = text.replace(['\r', '\n'], " ");
+        self.term_input.insert_str(self.term_cur, &text);
+        self.term_cur += text.len();
+    }
+
+    /// Keys while the terminal has the keyboard. None: leave it to the keymap.
+    fn term_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> Option<bool> {
+        let ks = &ev.keystroke;
+        let m = ks.modifiers;
+        let key = ks.key.as_str();
+        // A few app shortcuts stay with KI even inside the terminal, as in VS Code.
+        if let Some(cmd) = keymap::stroke(ks).and_then(|s| self.keymap.lookup(&s))
+            && matches!(
+                cmd,
+                Cmd::Terminal
+                    | Cmd::Palette
+                    | Cmd::QuickOpen
+                    | Cmd::Shortcuts
+                    | Cmd::ToggleSidebar
+                    | Cmd::ZoomIn
+                    | Cmd::ZoomOut
+                    | Cmd::ZoomReset
+                    | Cmd::ShowFiles
+                    | Cmd::ShowSearch
+                    | Cmd::ShowGit
+                    | Cmd::ShowExtensions
+            )
+        {
+            return None;
+        }
+        let paste = || cx.read_from_clipboard().and_then(|c| c.text());
+        let Some(s) = &mut self.shell else {
+            if key == "enter" {
+                self.shell = None;
+                self.ensure_shell(cx);
+            }
+            return Some(true);
+        };
+        if s.exited {
+            if key == "enter" {
+                self.shell = None;
+                self.ensure_shell(cx);
+            }
+            return Some(true);
+        }
+        // A program is running (or full-screen, like vim): keys go straight to it.
+        if s.screen.running() || s.screen.alt_screen() {
+            if m.control && m.shift && key == "v" {
+                if let Some(t) = paste() {
+                    s.write(t.as_bytes());
+                }
+                return Some(true);
+            }
+            if let Some(b) =
+                terminal::key_bytes(key, m.control, m.alt, m.shift, s.screen.app_cursor())
+            {
+                s.write(&b);
+                return Some(true);
+            }
+            // Plain characters come through the input handler, which knows the layout and IMEs.
+            return Some(ks.key_char.is_none() || m.control);
+        }
+        // Idle: the input box at the bottom, Warp-style.
+        let (cur, input) = (self.term_cur, &self.term_input);
+        let prev = input[..cur].chars().next_back().map_or(0, char::len_utf8);
+        let next = input[cur..].chars().next().map_or(0, char::len_utf8);
+        match key {
+            "enter" if !m.shift => {
+                let c = std::mem::take(&mut self.term_input);
+                self.term_cur = 0;
+                self.term_run(&c, cx);
+            }
+            "backspace" if cur > 0 => {
+                self.term_input.replace_range(cur - prev..cur, "");
+                self.term_cur -= prev;
+            }
+            "delete" if next > 0 => self.term_input.replace_range(cur..cur + next, ""),
+            "left" => self.term_cur -= prev,
+            "right" => self.term_cur += next,
+            "home" => self.term_cur = 0,
+            "end" => self.term_cur = input.len(),
+            "up" | "down" if !self.term_hist.is_empty() => {
+                let n = self.term_hist.len();
+                self.hist_ix = match (key, self.hist_ix) {
+                    ("up", None) => Some(n - 1),
+                    ("up", Some(i)) => Some(i.saturating_sub(1)),
+                    ("down", Some(i)) if i + 1 < n => Some(i + 1),
+                    _ => None,
+                };
+                self.term_input = self
+                    .hist_ix
+                    .map_or(String::new(), |i| self.term_hist[i].clone());
+                self.term_cur = self.term_input.len();
+            }
+            "escape" => {
+                if self.term_input.is_empty() {
+                    self.term_focus = false;
+                } else {
+                    self.term_input.clear();
+                    self.term_cur = 0;
+                }
+            }
+            "c" if m.control => {
+                self.term_input.clear();
+                self.term_cur = 0;
+            }
+            "l" if m.control => s.clear(),
+            "v" if m.control => {
+                if let Some(t) = paste() {
+                    self.term_insert(&t);
+                }
+            }
+            _ if m.control || m.alt => return None,
+            _ => return Some(ks.key_char.is_none()),
+        }
+        Some(true)
+    }
+
+    fn terminal_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.term_focus;
+        let bounds = self.term_bounds.clone();
+        let (focus, view) = (self.focus.clone(), cx.entity());
+        let (body, footer): (AnyElement, AnyElement) = match &self.shell {
+            None => (
+                note(
+                    "terminal",
+                    "The terminal didn't start",
+                    "Press Enter here to try again.",
+                )
+                .child(
+                    div()
+                        .text_size(u(TINY_SIZE))
+                        .text_color(rgba(TEXT_3))
+                        .child(self.shell_err.clone().unwrap_or_default()),
+                )
+                .into_any_element(),
+                div().into_any_element(),
+            ),
+            Some(sh) => {
+                let alt = sh.screen.alt_screen();
+                let range = if alt {
+                    sh.screen.screen_range()
+                } else {
+                    0..sh.screen.rows()
+                };
+                let base = range.start;
+                let list = uniform_list(
+                    "term-rows",
+                    range.len(),
+                    cx.processor(move |this, r: Range<usize>, _, cx| {
+                        r.map(|i| this.term_row(base + i, cx)).collect()
+                    }),
+                )
+                .track_scroll(&self.term_scroll)
+                .size_full()
+                .font_family(CODE_FONT)
+                .text_size(u(TERM_SIZE));
+                let running = sh.screen.running();
+                let footer = if sh.exited {
+                    div()
+                        .text_color(rgba(TEXT_2))
+                        .child("The shell has exited. Press Enter to start a new one.")
+                        .into_any_element()
+                } else if alt {
+                    div().into_any_element()
+                } else if running {
+                    let cmd = sh
+                        .screen
+                        .blocks
+                        .last()
+                        .filter(|b| !b.done)
+                        .map_or(String::new(), |b| b.command.clone());
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(u(8.))
+                        .text_color(rgba(TEXT_2))
+                        .child(div().size(u(8.)).rounded_full().bg(rgba(FOCUS)))
+                        .child(clip(format!("Running {cmd}")))
+                        .child(kbd("Ctrl C"))
+                        .child("stops it")
+                        .into_any_element()
+                } else {
+                    let (a, b) = self.term_input.split_at(self.term_cur);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(u(4.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(u(6.))
+                                .text_size(u(TINY_SIZE))
+                                .text_color(rgba(TEXT_3))
+                                .child(icon_sized("folder", TEXT_3, 13.))
+                                .child(clip_path(tilde(&sh.screen.cwd)))
+                                .child(div().flex_1())
+                                .child(sh.name),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .font_family(CODE_FONT)
+                                .text_size(u(TERM_SIZE))
+                                .min_h(u(24.))
+                                .child(div().pr(u(8.)).text_color(rgba(FOCUS)).child("❯"))
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_color(rgba(TEXT_STRONG))
+                                        .child(a.to_string()),
+                                )
+                                .when(focused, |d| {
+                                    d.child(
+                                        div().w(u(2.)).h(u(18.)).flex_none().bg(rgba(TEXT_STRONG)),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_color(rgba(TEXT_STRONG))
+                                        .child(b.to_string()),
+                                )
+                                .when(self.term_input.is_empty(), |d| {
+                                    d.child(
+                                        div().pl(u(2.)).text_color(rgba(TEXT_3)).child(
+                                            "Type a command · ↑ for history · Ctrl L clears",
+                                        ),
+                                    )
+                                }),
+                        )
+                        .into_any_element()
+                };
+                (list.into_any_element(), footer)
+            }
+        };
+        div()
+            .id("terminal")
+            .h(u(self.term_h))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(u(R_CARD))
+            .bg(rgba(CARD))
+            .border_1()
+            .border_color(rgba(if focused { LINE_STRONG } else { LINE }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.term_focus = true;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .h(u(34.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(8.))
+                    .pl(u(12.))
+                    .pr(u(4.))
+                    .border_b_1()
+                    .border_color(rgba(LINE))
+                    .child(icon_sized("terminal", TEXT_2, ICON_SM))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgba(TEXT_STRONG))
+                            .child("Terminal"),
+                    )
+                    .child(div().flex_1())
+                    .children(self.hint(Cmd::Terminal))
+                    .child(
+                        div()
+                            .id("term-clear")
+                            .h(u(26.))
+                            .px(u(8.))
+                            .flex()
+                            .items_center()
+                            .rounded(u(6.))
+                            .cursor_pointer()
+                            .text_size(u(SMALL_SIZE))
+                            .text_color(rgba(TEXT_2))
+                            .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT_STRONG)))
+                            .child("Clear")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(s) = &mut this.shell {
+                                    s.clear();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(icon_button("term-close", "x").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.show_term = false;
+                            this.term_focus = false;
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .pt(u(4.))
+                    .child(body)
+                    .child(
+                        canvas(
+                            move |b, _, _| bounds.set(b),
+                            move |b, _, window, cx| {
+                                if focused {
+                                    window.handle_input(
+                                        &focus,
+                                        ElementInputHandler::new(b, view),
+                                        cx,
+                                    )
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px(u(14.))
+                    .py(u(10.))
+                    .border_t_1()
+                    .border_color(rgba(LINE))
+                    .child(footer),
+            )
+    }
+
+    /// One row of terminal output, dressed as part of its block.
+    fn term_row(&self, abs: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(sh) = &self.shell else {
+            return div().into_any_element();
+        };
+        let (text, runs) = sh.screen.row(abs);
+        let runs: Vec<TextRun> = runs
+            .into_iter()
+            .map(|(r, fg, bg, bold)| TextRun {
+                len: r.len(),
+                font: Font {
+                    weight: if bold {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    },
+                    ..font(CODE_FONT)
+                },
+                color: rgba(fg).into(),
+                background_color: bg.map(|b| rgba(b).into()),
+                underline: None,
+                strikethrough: None,
+            })
+            .collect();
+        let block = sh
+            .screen
+            .blocks
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|&(i, b)| b.start <= abs && abs < sh.screen.block_end(i));
+        let stripe = block.map(|(_, b)| match (b.done, b.exit) {
+            (false, _) => FOCUS,
+            (_, Some(0)) => 0xffffff1f,
+            _ => GIT_DELETED,
+        });
+        let header = block.filter(|(_, b)| b.start == abs);
+        let picked = block.is_some_and(|(i, _)| self.term_pick == Some(i));
+        let cursor = (sh.screen.running() || sh.screen.alt_screen())
+            .then(|| sh.screen.cursor())
+            .filter(|c| c.0 == abs && !sh.exited);
+        let cw = self.term_cw;
+        div()
+            .id(ElementId::NamedInteger("term-row".into(), abs as u64))
+            .group("term-row")
+            .relative()
+            .w_full()
+            .h(u(TERM_LINE))
+            .flex()
+            .items_center()
+            .pl(u(12.))
+            .pr(u(12.))
+            .whitespace_nowrap()
+            .text_color(rgba(terminal::DEFAULT_FG))
+            .when_some(stripe, |d, c| d.border_l_2().border_color(rgba(c)))
+            .when(picked, |d| d.bg(rgba(SELECT)))
+            .when(header.is_some(), |d| {
+                d.bg(rgba(if picked { SELECT } else { 0xffffff08 }))
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .child(
+                div()
+                    .relative()
+                    .child(StyledText::new(text).with_runs(runs))
+                    .when_some(cursor, |d, (_, col)| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(cw * col as f32)
+                                .w(cw)
+                                .h(u(TERM_LINE) - u(2.))
+                                .bg(rgba(0x4c9df3aa)),
+                        )
+                    }),
+            )
+            .when_some(header, |d, (bi, b)| {
+                let status = match (b.done, b.exit, b.took) {
+                    (false, ..) => "running".to_string(),
+                    (_, Some(0), Some(t)) => format!("✓ {}", took(t)),
+                    (_, Some(c), Some(t)) => format!("✗ {c} · {}", took(t)),
+                    _ => String::new(),
+                };
+                let ok = b.exit == Some(0) || !b.done;
+                let (start, command) = (b.start, b.command.clone());
+                d.child(
+                    div()
+                        .absolute()
+                        .right(u(8.))
+                        .top_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap(u(4.))
+                        .font_family(UI_FONT)
+                        .text_size(u(TINY_SIZE))
+                        .font_weight(FontWeight::NORMAL)
+                        .child(
+                            div()
+                                .flex()
+                                .gap(u(2.))
+                                .invisible()
+                                .group_hover("term-row", |s| s.visible())
+                                .child(
+                                    icon_button(
+                                        ElementId::NamedInteger("blk-copy".into(), bi as u64),
+                                        "files",
+                                    )
+                                    .size(u(22.))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(s) = &this.shell {
+                                                let stop = s.screen.block_end(bi);
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    s.screen.text(start + 1, stop),
+                                                ));
+                                                this.status = Some("Copied the output".into());
+                                            }
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    icon_button(
+                                        ElementId::NamedInteger("blk-rerun".into(), bi as u64),
+                                        "rotate-ccw",
+                                    )
+                                    .size(u(22.))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.term_run(&command, cx);
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(u(6.))
+                                .text_color(rgba(if ok { TEXT_2 } else { GIT_DELETED }))
+                                .child(status),
+                        ),
+                )
+            })
+            .when_some(block.map(|(i, _)| i), |d, bi| {
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    this.term_pick = (this.term_pick != Some(bi)).then_some(bi);
+                    cx.notify();
+                }))
+            })
+            .into_any_element()
     }
 
     // ---------- sidebar panels ----------
@@ -1072,6 +1704,11 @@ impl Ki {
             true
         } else if self.popover_key(ev, window, cx) {
             true
+        } else if let Some(h) = (self.popover == Popover::None && self.term_active())
+            .then(|| self.term_key(ev, cx))
+            .flatten()
+        {
+            h
         } else if let Some(h) = (self.popover == Popover::None)
             .then(|| self.field_key(ev, cx))
             .flatten()
@@ -1805,9 +2442,12 @@ impl Ki {
                     })),
             )
             .child(
-                icon_button("top-terminal", "terminal").on_click(cx.listener(|this, _, _, _| {
-                    open_terminal(&this.root, None);
-                })),
+                icon_button("top-terminal", "terminal")
+                    .when(self.show_term, |d| d.bg(rgba(SELECT)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_terminal(cx);
+                        cx.notify();
+                    })),
             )
             .child(div().w(u(8.)))
             .child(control("win-min", "minus", WindowControlArea::Min, false))
@@ -2644,6 +3284,7 @@ impl Ki {
         let len = tab.buf().map_or(0, |b| b.lines.len());
         let bounds = self.code_bounds.clone();
         let (focus, view) = (self.focus.clone(), cx.entity());
+        let typing = !self.term_active();
         div()
             .relative()
             .flex_1()
@@ -2779,7 +3420,9 @@ impl Ki {
                 canvas(
                     move |b, _, _| bounds.set(b),
                     move |b, _, window, cx| {
-                        window.handle_input(&focus, ElementInputHandler::new(b, view), cx)
+                        if typing {
+                            window.handle_input(&focus, ElementInputHandler::new(b, view), cx)
+                        }
                     },
                 )
                 .absolute()
@@ -3235,7 +3878,32 @@ impl Ki {
                     .min_h_0()
                     .flex()
                     .gap(u(8.))
-                    .child(self.editor_card(body, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.editor_card(body, cx))
+                            .when(self.show_term, |d| {
+                                d.child(
+                                    // Drag to resize the terminal.
+                                    div()
+                                        .id("term-resize")
+                                        .h(u(8.))
+                                        .flex_none()
+                                        .cursor(CursorStyle::ResizeUpDown)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                                this.term_drag = Some((ev.position.y, this.term_h));
+                                                cx.stop_propagation();
+                                            }),
+                                        ),
+                                )
+                                .child(self.terminal_panel(cx))
+                            }),
+                    )
                     .when(self.show_agent, |d| d.child(self.agent_panel(cx))),
             )
             .child(self.status_bar())
@@ -3630,6 +4298,9 @@ impl EntityInputHandler for Ki {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
+        if self.term_active() {
+            return None;
+        }
         let b = self.active_tab()?.buf()?;
         *adjusted = Some(range.clone());
         Some(b.text16(range))
@@ -3641,6 +4312,9 @@ impl EntityInputHandler for Ki {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if self.term_active() {
+            return None;
+        }
         let b = self.active_tab()?.buf()?;
         let (a, z) = (b.cur.min(b.anchor), b.cur.max(b.anchor));
         Some(UTF16Selection {
@@ -3650,6 +4324,9 @@ impl EntityInputHandler for Ki {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        if self.term_active() {
+            return None;
+        }
         let b = self.active_tab()?.buf()?;
         b.marked.map(|(a, z)| b.offset16(a)..b.offset16(z))
     }
@@ -3692,6 +4369,19 @@ impl EntityInputHandler for Ki {
             }
             Popover::Project { .. } | Popover::Menu { .. } => {}
             Popover::None => {
+                if self.term_active() {
+                    if select.is_none()
+                        && let Some(s) = &mut self.shell
+                    {
+                        if s.screen.running() || s.screen.alt_screen() {
+                            s.write(text.as_bytes());
+                        } else {
+                            self.term_insert(text);
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
                 if let Some(f) = self.field {
                     if select.is_none() {
                         self.field_text(f).push_str(text);
@@ -3719,6 +4409,9 @@ impl EntityInputHandler for Ki {
         window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.term_active() {
+            return None;
+        }
         let t = self.active_tab()?;
         let b = t.buf()?;
         let p = b.pos16(range.start);
@@ -3747,6 +4440,18 @@ impl Render for Ki {
         self.cw = ts
             .advance(code_font, u(CODE_SIZE), 'm')
             .map_or(u(8.4), |s| s.width);
+        self.term_cw = ts
+            .advance(code_font, u(TERM_SIZE), 'm')
+            .map_or(u(7.8), |s| s.width);
+        // Keep the shell's size in step with the panel (as last painted).
+        let b = self.term_bounds.get();
+        if let Some(s) = &mut self.shell
+            && b.size.width > px(0.)
+        {
+            let cols = f32::from((b.size.width - u(26.)) / self.term_cw) as usize;
+            let lines = f32::from((b.size.height - u(4.)) / u(TERM_LINE)) as usize;
+            s.resize(cols.max(20), lines.max(3));
+        }
         if std::mem::take(&mut self.reveal_h) {
             self.reveal_cursor_h(window);
         }
@@ -3758,7 +4463,10 @@ impl Render for Ki {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.dragging = false),
+                cx.listener(|this, _, _, _| {
+                    this.dragging = false;
+                    this.term_drag = None;
+                }),
             )
             .relative()
             .size_full()
@@ -3767,7 +4475,17 @@ impl Render for Ki {
             .text_color(rgba(TEXT))
             .font_family(UI_FONT)
             .text_size(u(UI_SIZE))
-            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.field = None))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                this.field = None;
+                this.term_focus = false;
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some((y0, h0)) = this.term_drag {
+                    let dy = f32::from(y0 - ev.position.y) * 100. / zoom() as f32;
+                    this.term_h = (h0 + dy).clamp(120., 900.);
+                    cx.notify();
+                }
+            }))
             .child(self.rail(cx))
             .when(self.show_sidebar, |d| d.child(self.sidebar(cx)))
             .child(self.main_area(cx))

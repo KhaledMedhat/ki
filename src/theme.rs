@@ -51,6 +51,9 @@ pub const SMALL_SIZE: f32 = 13.;
 pub const TINY_SIZE: f32 = 12.;
 pub const CODE_SIZE: f32 = 14.;
 pub const CODE_LINE: f32 = 22.;
+pub const TERM_SIZE: f32 = 13.;
+pub const TERM_LINE: f32 = 19.;
+pub const TERM_H: f32 = 300.;
 
 // Layout
 pub const BAR_H: f32 = 40.;
