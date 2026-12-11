@@ -251,6 +251,29 @@ impl Buffer {
         s
     }
 
+    /// Takes in the file's text after it changed on disk, as one undo step, keeping
+    /// the cursor where it was. False when nothing differs.
+    pub fn reload_from(&mut self, text: &str) -> bool {
+        if self.readonly || text == self.text() {
+            return false;
+        }
+        let (cur, anchor) = (self.cur, self.anchor);
+        self.crlf = text.contains("\r\n");
+        self.final_newline = text.ends_with('\n');
+        let body = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .filter(|_| self.final_newline)
+            .unwrap_or(text);
+        let last = self.lines.len() - 1;
+        let end = Pos::new(last, self.lines[last].len());
+        self.replace(Pos::default(), end, body, false);
+        self.cur = self.clamp(cur);
+        self.anchor = self.clamp(anchor);
+        self.saved_id = self.id;
+        true
+    }
+
     pub fn dirty(&self) -> bool {
         self.id != self.saved_id
     }
@@ -759,6 +782,19 @@ mod tests {
 
     fn buf(t: &str) -> Buffer {
         Buffer::from_text(t, false)
+    }
+
+    #[test]
+    fn reload_keeps_cursor_and_can_be_undone() {
+        let mut b = buf("one\ntwo\n");
+        b.move_to(Pos::new(1, 2), false);
+        assert!(!b.reload_from("one\ntwo\n"));
+        assert!(b.reload_from("one\ntwo\nthree\n"));
+        assert_eq!(b.text(), "one\ntwo\nthree\n");
+        assert_eq!(b.cur, Pos::new(1, 2));
+        assert!(!b.dirty());
+        b.undo();
+        assert_eq!(b.text(), "one\ntwo\n");
     }
 
     #[test]

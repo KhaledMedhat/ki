@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
+    sync::mpsc,
     time::Duration,
 };
 
@@ -427,6 +428,8 @@ struct Ki {
     active: Option<usize>,
     show_sidebar: bool,
     show_agent: bool,
+    /// Changes on disk under the project folder.
+    watcher: Option<(notify::RecommendedWatcher, mpsc::Receiver<PathBuf>)>,
     /// The find bar over the code, and what it holds.
     find: bool,
     find_query: String,
@@ -589,6 +592,50 @@ fn read_dir_sorted(dir: &Path, depth: usize) -> Vec<Entry> {
     v
 }
 
+/// The tree read again from disk, with the same folders open.
+fn reread_tree(root: &Path, old: &[Entry]) -> Vec<Entry> {
+    let open: std::collections::HashSet<&Path> = old
+        .iter()
+        .filter(|e| e.expanded)
+        .map(|e| e.path.as_path())
+        .collect();
+    fn build(
+        dir: &Path,
+        depth: usize,
+        open: &std::collections::HashSet<&Path>,
+        out: &mut Vec<Entry>,
+    ) {
+        for mut e in read_dir_sorted(dir, depth) {
+            let deeper = e.is_dir && open.contains(e.path.as_path());
+            e.expanded = deeper;
+            let path = e.path.clone();
+            out.push(e);
+            if deeper {
+                build(&path, depth + 1, open, out);
+            }
+        }
+    }
+    let mut out = vec![];
+    build(root, 0, &open, &mut out);
+    out
+}
+
+/// Watches `root` for changes; the paths arrive on the receiver.
+fn watch(root: &Path) -> Option<(notify::RecommendedWatcher, mpsc::Receiver<PathBuf>)> {
+    use notify::Watcher;
+    let (tx, rx) = mpsc::channel();
+    let mut w = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
+        if let Ok(ev) = ev {
+            for p in ev.paths {
+                let _ = tx.send(p);
+            }
+        }
+    })
+    .ok()?;
+    w.watch(root, notify::RecursiveMode::Recursive).ok()?;
+    Some((w, rx))
+}
+
 /// Expands or collapses the folder at `ix` in the flat tree.
 fn toggle_dir(entries: &mut Vec<Entry>, ix: usize) {
     let e = &mut entries[ix];
@@ -685,6 +732,25 @@ impl Ki {
     fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
         let git = git::status(&root);
         let profile = git::profile(&root);
+        let watcher = watch(&root);
+        // ponytail: checks for disk changes 4 times a second; a channel wake-up would idle better.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let Ok(()) = this.update(cx, |this, cx| {
+                    let Some((_, rx)) = &this.watcher else { return };
+                    let paths: Vec<PathBuf> = rx.try_iter().collect();
+                    if !paths.is_empty() && this.on_disk_change(&paths) {
+                        cx.notify();
+                    }
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
         Self {
             focus: cx.focus_handle(),
             entries: read_dir_sorted(&root, 0),
@@ -730,6 +796,7 @@ impl Ki {
             term_loop: false,
             term_drag: None,
             sidebar_w: SIDEBAR_W,
+            watcher,
             find: false,
             find_query: String::new(),
             find_with: String::new(),
@@ -748,7 +815,54 @@ impl Ki {
         self.files.clear();
         self.tabs.clear();
         self.active = None;
+        self.watcher = watch(&root);
         self.root = root;
+    }
+
+    /// Files changed on disk: refresh the tree, git and open tabs. True if anything did.
+    fn on_disk_change(&mut self, paths: &[PathBuf]) -> bool {
+        let rel = |p: &PathBuf| p.strip_prefix(&self.root).map(Path::to_path_buf).ok();
+        let in_git = |r: &Path| {
+            r.components()
+                .next()
+                .is_some_and(|c| c.as_os_str() == ".git")
+        };
+        let ignored = |r: &Path| {
+            r.components()
+                .any(|c| IGNORED.contains(&&*c.as_os_str().to_string_lossy()))
+        };
+        let rels: Vec<PathBuf> = paths.iter().filter_map(rel).collect();
+        let files = rels.iter().any(|r| !ignored(r));
+        let git = files || rels.iter().any(|r| in_git(r));
+        if git {
+            self.git = git::status(&self.root);
+            self.branch = git_branch(&self.root);
+        }
+        if !files {
+            return git;
+        }
+        self.entries = reread_tree(&self.root, &self.entries);
+        self.files.clear();
+        for t in &mut self.tabs {
+            let Doc::File { path, buf } = &mut t.doc else {
+                continue;
+            };
+            if !paths.iter().any(|p| p == path) {
+                continue;
+            }
+            match std::fs::read_to_string(&*path) {
+                Ok(text) if !buf.dirty() => {
+                    buf.reload_from(&text);
+                }
+                Ok(text) if text != buf.text() => {
+                    self.status = Some(
+                        format!("{} changed on disk; you have unsaved changes", t.title).into(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     fn click_entry(&mut self, ix: usize) {
@@ -5265,6 +5379,22 @@ mod tests {
         assert_eq!(active_after_close(0, 1, 1), Some(0)); // closed right: stay
         assert_eq!(active_after_close(1, 1, 1), Some(0)); // closed active (last): clamp
         assert_eq!(active_after_close(0, 0, 0), None); // nothing left
+    }
+
+    #[test]
+    fn reread_tree_keeps_open_folders() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut e = read_dir_sorted(&root, 0);
+        let src = e.iter().position(|x| &*x.name == "src").unwrap();
+        toggle_dir(&mut e, src);
+        let again = reread_tree(&root, &e);
+        assert_eq!(
+            again
+                .iter()
+                .map(|x| (&x.path, x.expanded))
+                .collect::<Vec<_>>(),
+            e.iter().map(|x| (&x.path, x.expanded)).collect::<Vec<_>>()
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ license = "MIT"
 alacritty_terminal = "0.26.0"
 gpui = "0.3"
 gpui_platform = "0.3"
+notify = { version = "8", default-features = false }
 portable-pty = "0.9.0"
 
 [profile.release]
