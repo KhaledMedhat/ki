@@ -2741,6 +2741,46 @@ impl Ki {
                         cx.notify();
                     })),
             )
+            .child({
+                let me = self.show_sidebar && self.panel == Panel::Profile;
+                let who = self
+                    .profile
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "Profile".into());
+                div()
+                    .id("top-profile")
+                    .size(u(BUTTON))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(u(R_ROW))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(HOVER)))
+                    .when(me, |d| d.bg(rgba(SELECT)))
+                    .child(
+                        div()
+                            .size(u(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(rgba(RAISED))
+                            .border_1()
+                            .border_color(rgba(LINE_STRONG))
+                            .child(icon_sized(
+                                "circle-user",
+                                if me { TEXT_STRONG } else { TEXT_2 },
+                                16.,
+                            )),
+                    )
+                    .tooltip(tip(who, None))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_panel(Panel::Profile);
+                        cx.notify();
+                    }))
+            })
             .child(div().w(u(8.)))
             .child(control("win-min", "minus", WindowControlArea::Min, false))
             .child(control("win-max", "square", WindowControlArea::Max, false))
@@ -3258,9 +3298,8 @@ impl Ki {
             })
     }
 
-    /// The panel switcher: a floating pill at the bottom of the sidebar card. The
-    /// open panel shows its name; the rest are icons with tooltips. The avatar at
-    /// the end opens Profile.
+    /// The panel switcher: a floating bar at the bottom of the sidebar card, one
+    /// icon per panel with a tooltip.
     fn sidebar_dock(&self, cx: &mut Context<Self>) -> Div {
         let changes = self.git.changes.len();
         let item = |id: &'static str, ic: &'static str, p: Panel, cmd: Option<Cmd>| {
@@ -3269,34 +3308,16 @@ impl Ki {
                 .id(id)
                 .relative()
                 .h(u(34.))
-                .min_w(u(34.))
+                .flex_1()
                 .flex()
-                .flex_none()
                 .items_center()
                 .justify_center()
-                .gap(u(6.))
-                .when(on, |d| d.px(u(12.)))
-                .rounded_full()
+                .rounded(u(R_ROW))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgba(HOVER)))
                 .when(on, |d| d.bg(rgba(SELECT)))
                 .child(icon(ic, if on { TEXT_STRONG } else { TEXT_2 }))
-                .when(on, |d| {
-                    d.child(
-                        div()
-                            .text_size(u(SMALL_SIZE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgba(TEXT_STRONG))
-                            .whitespace_nowrap()
-                            .child(match p {
-                                Panel::Git => "Git",
-                                p => panel_name(p),
-                            }),
-                    )
-                })
-                .when(!on, |d| {
-                    d.tooltip(tip(panel_name(p), cmd.and_then(|c| self.keys(c))))
-                })
+                .tooltip(tip(panel_name(p), cmd.and_then(|c| self.keys(c))))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.show_panel(p);
                     cx.notify();
@@ -3304,8 +3325,8 @@ impl Ki {
         };
         let badge = div()
             .absolute()
-            .top(u(-2.))
-            .right(u(-2.))
+            .top(u(1.))
+            .left(u(32.))
             .min_w(u(16.))
             .h(u(16.))
             .px(u(4.))
@@ -3324,12 +3345,6 @@ impl Ki {
             } else {
                 changes.to_string()
             });
-        let who = self
-            .profile
-            .name
-            .clone()
-            .unwrap_or_else(|| "Profile".into());
-        let me = self.panel == Panel::Profile;
         div().flex_none().p(u(8.)).child(
             div()
                 .h(u(44.))
@@ -3337,7 +3352,7 @@ impl Ki {
                 .items_center()
                 .gap(u(2.))
                 .px(u(4.))
-                .rounded_full()
+                .rounded(u(10.))
                 .bg(rgba(OVERLAY))
                 .border_1()
                 .border_color(rgba(LINE_STRONG))
@@ -3363,42 +3378,7 @@ impl Ki {
                     "blocks",
                     Panel::Extensions,
                     Some(Cmd::ShowExtensions),
-                ))
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .id("dock-profile")
-                        .size(u(34.))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(HOVER)))
-                        .when(me, |d| d.bg(rgba(SELECT)))
-                        .child(
-                            div()
-                                .size(u(26.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(rgba(RAISED))
-                                .border_1()
-                                .border_color(rgba(if me { TEXT_2 } else { LINE_STRONG }))
-                                .child(icon_sized(
-                                    "circle-user",
-                                    if me { TEXT_STRONG } else { TEXT_2 },
-                                    16.,
-                                )),
-                        )
-                        .tooltip(tip(who, None))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_panel(Panel::Profile);
-                            cx.notify();
-                        })),
-                ),
+                )),
         )
     }
 
