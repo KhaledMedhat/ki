@@ -945,6 +945,12 @@ impl Ki {
             Cmd::ZoomReset => set_zoom(100),
             Cmd::Terminal => self.toggle_terminal(cx),
             Cmd::NewTerminal => self.term_new(cx),
+            Cmd::NextTerminal | Cmd::PrevTerminal if self.term_tabs.len() > 1 => {
+                let n = self.term_tabs.len();
+                let step = if cmd == Cmd::NextTerminal { 1 } else { n - 1 };
+                self.term_switch((self.term_ix + step) % n);
+            }
+            Cmd::NextTerminal | Cmd::PrevTerminal => {}
             Cmd::CloseTerminal => self.term_close(self.term_ix, cx),
             Cmd::ExternalTerminal => open_terminal(&self.root, None),
             Cmd::CargoRun => self.term_run("cargo run", cx),
@@ -1324,6 +1330,8 @@ impl Ki {
                 cmd,
                 Cmd::Terminal
                     | Cmd::NewTerminal
+                    | Cmd::NextTerminal
+                    | Cmd::PrevTerminal
                     | Cmd::CloseTerminal
                     | Cmd::Palette
                     | Cmd::QuickOpen
@@ -2411,7 +2419,6 @@ impl Ki {
                     .bg(rgba(CARD))
                     .border_1()
                     .border_color(rgba(LINE))
-                    .child(self.sidebar_tabs(cx))
                     .child(
                         div()
                             .flex_1()
@@ -2419,7 +2426,7 @@ impl Ki {
                             .flex()
                             .flex_col()
                             .px(u(8.))
-                            .pt(u(6.))
+                            .pt(u(8.))
                             .gap(u(2.))
                             .map(|d| match self.panel {
                                 Panel::Files => self.files_panel(d, cx),
@@ -2429,7 +2436,7 @@ impl Ki {
                                 Panel::Profile => self.profile_panel(d, cx),
                             }),
                     )
-                    .child(self.sidebar_footer(cx)),
+                    .child(self.sidebar_dock(cx)),
             )
     }
 
@@ -3251,57 +3258,63 @@ impl Ki {
             })
     }
 
-    /// The panel tabs at the top of the sidebar card.
-    fn sidebar_tabs(&self, cx: &mut Context<Self>) -> Div {
+    /// The panel switcher: a floating pill at the bottom of the sidebar card. The
+    /// open panel shows its name; the rest are icons with tooltips. The avatar at
+    /// the end opens Profile.
+    fn sidebar_dock(&self, cx: &mut Context<Self>) -> Div {
         let changes = self.git.changes.len();
-        let tab = |id: &'static str, ic: &'static str, p: Panel, cmd: Cmd| {
+        let item = |id: &'static str, ic: &'static str, p: Panel, cmd: Option<Cmd>| {
             let on = self.panel == p;
             div()
+                .id(id)
                 .relative()
-                .child(
-                    div()
-                        .id(id)
-                        .h(u(32.))
-                        .w(u(40.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(u(R_ROW))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(HOVER)))
-                        .when(on, |d| d.bg(rgba(SELECT)))
-                        .child(icon(ic, if on { TEXT_STRONG } else { TEXT_2 }))
-                        .tooltip(tip(panel_name(p), self.keys(cmd)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.show_panel(p);
-                            cx.notify();
-                        })),
-                )
-                // the selected tab gets a short bar under it
+                .h(u(34.))
+                .min_w(u(34.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .gap(u(6.))
+                .when(on, |d| d.px(u(12.)))
+                .rounded_full()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(HOVER)))
+                .when(on, |d| d.bg(rgba(SELECT)))
+                .child(icon(ic, if on { TEXT_STRONG } else { TEXT_2 }))
                 .when(on, |d| {
                     d.child(
                         div()
-                            .absolute()
-                            .bottom(u(-7.))
-                            .left(u(12.))
-                            .w(u(16.))
-                            .h(u(2.))
-                            .rounded_full()
-                            .bg(rgba(TEXT_STRONG)),
+                            .text_size(u(SMALL_SIZE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgba(TEXT_STRONG))
+                            .whitespace_nowrap()
+                            .child(match p {
+                                Panel::Git => "Git",
+                                p => panel_name(p),
+                            }),
                     )
                 })
+                .when(!on, |d| {
+                    d.tooltip(tip(panel_name(p), cmd.and_then(|c| self.keys(c))))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.show_panel(p);
+                    cx.notify();
+                }))
         };
         let badge = div()
             .absolute()
-            .top(u(1.))
-            .right(u(2.))
-            .min_w(u(15.))
-            .h(u(15.))
+            .top(u(-2.))
+            .right(u(-2.))
+            .min_w(u(16.))
+            .h(u(16.))
             .px(u(4.))
             .flex()
             .items_center()
             .justify_center()
             .rounded_full()
+            .border_2()
+            .border_color(rgba(OVERLAY))
             .bg(rgba(FOCUS))
             .text_size(u(10.))
             .font_weight(FontWeight::SEMIBOLD)
@@ -3311,86 +3324,82 @@ impl Ki {
             } else {
                 changes.to_string()
             });
-        div()
-            .h(u(46.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(u(2.))
-            .px(u(6.))
-            .border_b_1()
-            .border_color(rgba(LINE))
-            .child(tab("tab-files", "files", Panel::Files, Cmd::ShowFiles))
-            .child(tab("tab-search", "search", Panel::Search, Cmd::ShowSearch))
-            .child(
-                tab("tab-git", "git-compare", Panel::Git, Cmd::ShowGit)
-                    .when(changes > 0, |d| d.child(badge)),
-            )
-            .child(tab(
-                "tab-ext",
-                "blocks",
-                Panel::Extensions,
-                Cmd::ShowExtensions,
-            ))
-    }
-
-    /// Who commits are made as, and settings, at the bottom of the sidebar card.
-    fn sidebar_footer(&self, cx: &mut Context<Self>) -> Div {
-        let on = self.panel == Panel::Profile;
-        let name = self
+        let who = self
             .profile
             .name
             .clone()
             .unwrap_or_else(|| "Profile".into());
-        div()
-            .h(u(48.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(u(4.))
-            .px(u(6.))
-            .border_t_1()
-            .border_color(rgba(LINE))
-            .child(
-                div()
-                    .id("profile")
-                    .flex_1()
-                    .min_w_0()
-                    .h(u(36.))
-                    .flex()
-                    .items_center()
-                    .gap(u(8.))
-                    .px(u(6.))
-                    .rounded(u(R_ROW))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(HOVER)))
-                    .when(on, |d| d.bg(rgba(SELECT)))
-                    .child(
-                        div()
-                            .size(u(24.))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(rgba(RAISED))
-                            .child(icon_sized("circle-user", TEXT_2, 16.)),
-                    )
-                    .child(clip(name).text_color(rgba(if on { TEXT_STRONG } else { TEXT })))
-                    .tooltip(tip("Profile", None))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_panel(Panel::Profile);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                icon_button("settings", "settings")
-                    .tooltip(tip("Keyboard shortcuts", self.keys(Cmd::Shortcuts)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_shortcuts();
-                        cx.notify();
-                    })),
-            )
+        let me = self.panel == Panel::Profile;
+        div().flex_none().p(u(8.)).child(
+            div()
+                .h(u(44.))
+                .flex()
+                .items_center()
+                .gap(u(2.))
+                .px(u(4.))
+                .rounded_full()
+                .bg(rgba(OVERLAY))
+                .border_1()
+                .border_color(rgba(LINE_STRONG))
+                .shadow_md()
+                .child(item(
+                    "dock-files",
+                    "files",
+                    Panel::Files,
+                    Some(Cmd::ShowFiles),
+                ))
+                .child(item(
+                    "dock-search",
+                    "search",
+                    Panel::Search,
+                    Some(Cmd::ShowSearch),
+                ))
+                .child(
+                    item("dock-git", "git-compare", Panel::Git, Some(Cmd::ShowGit))
+                        .when(changes > 0, |d| d.child(badge)),
+                )
+                .child(item(
+                    "dock-ext",
+                    "blocks",
+                    Panel::Extensions,
+                    Some(Cmd::ShowExtensions),
+                ))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("dock-profile")
+                        .size(u(34.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(HOVER)))
+                        .when(me, |d| d.bg(rgba(SELECT)))
+                        .child(
+                            div()
+                                .size(u(26.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(rgba(RAISED))
+                                .border_1()
+                                .border_color(rgba(if me { TEXT_2 } else { LINE_STRONG }))
+                                .child(icon_sized(
+                                    "circle-user",
+                                    if me { TEXT_STRONG } else { TEXT_2 },
+                                    16.,
+                                )),
+                        )
+                        .tooltip(tip(who, None))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_panel(Panel::Profile);
+                            cx.notify();
+                        })),
+                ),
+        )
     }
 
     /// The menu names, and the open one's items beside them.
