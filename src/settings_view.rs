@@ -130,6 +130,11 @@ impl Ki {
         match d.kind {
             Kind::Toggle if dir == 0. => self.change_setting(k, 1. - v),
             Kind::Number { step, .. } if dir != 0. => self.change_setting(k, v + dir * step),
+            Kind::Choice(names) => {
+                let n = names.len() as f32;
+                let d = if dir == 0. { 1. } else { dir };
+                self.change_setting(k, (v + d + n) % n);
+            }
             _ => {}
         }
     }
@@ -432,6 +437,43 @@ impl Ki {
                         })),
                 )
             }
+            Kind::Choice(names) => div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .justify_end()
+                .max_w(u(420.))
+                .gap(u(4.))
+                .children(names.iter().enumerate().map(|(i, name)| {
+                    let on = v as usize == i;
+                    // Shells that are not installed can still be picked, but say so.
+                    let missing = k == Key::Shell
+                        && terminal::KINDS
+                            .get(i)
+                            .is_some_and(|s| !self.shells.contains(&s.0));
+                    div()
+                        .id(("set-choice", k as usize * 100 + i))
+                        .h(u(28.))
+                        .px(u(10.))
+                        .flex()
+                        .items_center()
+                        .rounded(u(R_ROW))
+                        .cursor_pointer()
+                        .text_size(u(SMALL_SIZE))
+                        .border_1()
+                        .border_color(rgba(if on { FOCUS } else { LINE_STRONG }))
+                        .bg(rgba(if on { SELECT } else { OVERLAY }))
+                        .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
+                        .when(missing, |d| d.opacity(0.45))
+                        .hover(|d| d.bg(rgba(HOVER)))
+                        .child(*name)
+                        .when(missing, |d| d.tooltip(tip("Not installed on this computer", None)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.change_setting(k, i as f32);
+                            cx.notify();
+                        }))
+                })),
             Kind::Number {
                 min,
                 max,

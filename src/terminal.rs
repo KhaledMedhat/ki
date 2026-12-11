@@ -6,7 +6,7 @@
 //! command ends. KI installs a PowerShell prompt that prints them.
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,89 @@ $c = if ($ok) { 0 } elseif ($global:LASTEXITCODE) { $global:LASTEXITCODE } else 
 $e = [char]27; $b = [char]7; \
 [Console]::Write(\"$e]133;D;$c$b$e]133;A;$($PWD.ProviderPath)$b\"); \"$e[0m\" }; \
 try { Set-PSReadLineOption -PredictionSource None } catch {}";
+
+/// Command Prompt has no exit code in its prompt, so blocks there show none.
+const CMD_PROMPT: &str = r"$E]133;D;$E\$E]133;A;$P$E\$E[m";
+
+/// bash (Git Bash, WSL): an empty prompt and the marks, run before every prompt.
+const BASH_PROMPT: &str = r#"__c=$?; PS1=''; printf '\033]133;D;%s\007\033]133;A;%s\007' "$__c" "$(cygpath -w "$PWD" 2>/dev/null || pwd)""#;
+
+/// The shells a terminal tab can run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Pwsh,
+    PowerShell,
+    Cmd,
+    GitBash,
+    Wsl,
+}
+
+pub const KINDS: &[(Kind, &str)] = &[
+    (Kind::Pwsh, "PowerShell 7"),
+    (Kind::PowerShell, "Windows PowerShell"),
+    (Kind::Cmd, "Command Prompt"),
+    (Kind::GitBash, "Git Bash"),
+    (Kind::Wsl, "WSL"),
+];
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        KINDS.iter().find(|k| k.0 == self).map_or("Shell", |k| k.1)
+    }
+
+    /// The program, if it is installed.
+    pub fn program(self) -> Option<PathBuf> {
+        match self {
+            Kind::Pwsh => which("pwsh.exe"),
+            Kind::PowerShell => which("powershell.exe"),
+            Kind::Cmd => which("cmd.exe"),
+            Kind::GitBash => git_bash(),
+            // wsl.exe ships with Windows; it is only usable once a distribution is installed.
+            Kind::Wsl => which("wsl.exe").filter(|w| {
+                let mut c = std::process::Command::new(w);
+                c.args(["-l", "-q"]);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    c.creation_flags(0x0800_0000); // no console window
+                }
+                c.output().is_ok_and(|o| o.status.success())
+            }),
+        }
+    }
+}
+
+/// The shells installed here, in menu order.
+pub fn available() -> Vec<Kind> {
+    KINDS
+        .iter()
+        .map(|k| k.0)
+        .filter(|k| k.program().is_some())
+        .collect()
+}
+
+fn which(exe: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(exe))
+        .find(|p| p.is_file())
+}
+
+/// Git for Windows' bash (not System32's bash.exe, which is WSL).
+fn git_bash() -> Option<PathBuf> {
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let mut tries: Vec<PathBuf> = ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(|k| env(k))
+        .map(|p| p.join("Git"))
+        .collect();
+    tries.extend(env("LOCALAPPDATA").map(|p| p.join("Programs").join("Git")));
+    // git.exe lives in Git\cmd or Git\bin
+    tries.extend(which("git.exe").and_then(|g| Some(g.parent()?.parent()?.to_path_buf())));
+    tries
+        .into_iter()
+        .map(|g| g.join("bin").join("bash.exe"))
+        .find(|p| p.is_file())
+}
 
 const MARK: &[u8] = b"\x1b]133;";
 const HISTORY: usize = 10_000;
@@ -151,7 +234,10 @@ impl Screen {
         let mut rest = &data[..];
         while let Some(at) = find(rest, MARK) {
             let body = &rest[at + MARK.len()..];
-            let Some(end) = body.iter().position(|&b| b == 0x07 || b == 0x1b) else {
+            let end = body.iter().position(|&b| b == 0x07 || b == 0x1b);
+            // ESC ends it only with the backslash after, which may come in the next read.
+            let end = end.filter(|&e| body[e] == 0x07 || e + 1 < body.len());
+            let Some(end) = end else {
                 self.parser.advance(&mut self.term, &rest[..at]);
                 self.held = rest[at..].to_vec(); // the mark continues in the next read
                 return;
@@ -351,6 +437,7 @@ fn dim(c: u32) -> u32 {
 pub struct Shell {
     pub screen: Screen,
     pub name: &'static str,
+    pub kind: Kind,
     rx: mpsc::Receiver<Vec<u8>>,
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
@@ -365,8 +452,8 @@ impl Drop for Shell {
 }
 
 impl Shell {
-    /// PowerShell 7 if installed, else Windows PowerShell, in `dir`.
-    pub fn spawn(dir: &Path, cols: usize, lines: usize) -> Result<Self, String> {
+    /// Starts shell `kind` in `dir`; if it is not installed, the first one that is.
+    pub fn spawn(dir: &Path, cols: usize, lines: usize, kind: Kind) -> Result<Self, String> {
         // Children inherit "ignore Ctrl+C" from us (KI may be started that way, e.g. from
         // Git Bash), and then Ctrl+C in the terminal stops nothing. Turn it back on.
         #[cfg(windows)]
@@ -384,10 +471,29 @@ impl Shell {
                 pixel_height: 0,
             })
             .map_err(|e| e.to_string())?;
-        let mut last_err = String::new();
-        for (exe, name) in [("pwsh.exe", "pwsh"), ("powershell.exe", "powershell")] {
+        let mut last_err = String::from("no shell found");
+        let tries = std::iter::once(kind).chain(available().into_iter().filter(|&k| k != kind));
+        for kind in tries {
+            let Some(exe) = kind.program() else { continue };
+            let name = kind.label();
             let mut cmd = CommandBuilder::new(exe);
-            cmd.args(["-NoLogo", "-NoExit", "-Command", PS_INIT]);
+            match kind {
+                Kind::Pwsh | Kind::PowerShell => {
+                    cmd.args(["-NoLogo", "-NoExit", "-Command", PS_INIT]);
+                }
+                Kind::Cmd => {
+                    cmd.args(["/k", &format!("prompt {CMD_PROMPT}")]);
+                }
+                Kind::GitBash => {
+                    cmd.arg("-i");
+                    cmd.env("PROMPT_COMMAND", BASH_PROMPT);
+                }
+                Kind::Wsl => {
+                    cmd.args(["-e", "bash", "-i"]);
+                    cmd.env("PROMPT_COMMAND", BASH_PROMPT);
+                    cmd.env("WSLENV", "PROMPT_COMMAND/u");
+                }
+            }
             cmd.cwd(dir);
             cmd.env("TERM", "xterm-256color");
             match pty.slave.spawn_command(cmd) {
@@ -406,6 +512,7 @@ impl Shell {
                     return Ok(Self {
                         screen: Screen::new(cols, lines),
                         name,
+                        kind,
                         rx,
                         writer,
                         master: pty.master,
@@ -416,7 +523,7 @@ impl Shell {
                 Err(e) => last_err = e.to_string(),
             }
         }
-        Err(format!("Could not start PowerShell: {last_err}"))
+        Err(format!("Could not start a shell: {last_err}"))
     }
 
     /// Takes in what the shell printed. True when anything changed.
@@ -472,7 +579,11 @@ impl Shell {
     pub fn clear(&mut self) {
         let g = self.screen.term.grid();
         self.screen = Screen::new(g.columns(), g.screen_lines());
-        self.write(b"Clear-Host\r");
+        self.write(match self.kind {
+            Kind::Pwsh | Kind::PowerShell => b"Clear-Host\r".as_slice(),
+            Kind::Cmd => b"cls\r",
+            Kind::GitBash | Kind::Wsl => b"clear\r",
+        });
     }
 }
 
@@ -556,6 +667,11 @@ mod tests {
         s.feed(b"3;D;1\x07\x1b]133;A;C:\\x\x07");
         assert_eq!(s.blocks[0].exit, Some(1));
         assert!(s.blocks[0].done);
+        // ESC \ cut between two reads (Command Prompt).
+        s.feed(b"\x1b]133;A;C:\\y\x1b");
+        s.feed(b"\\");
+        assert_eq!(s.cwd, "C:\\y");
+        assert_eq!(s.row(s.cursor().0).0.trim(), "");
     }
 
     #[test]
@@ -597,7 +713,7 @@ mod live {
             }
             false
         };
-        let mut s = Shell::spawn(&std::env::temp_dir(), 80, 24).unwrap();
+        let mut s = Shell::spawn(&std::env::temp_dir(), 80, 24, Kind::Pwsh).unwrap();
         assert!(wait(&mut s, true), "prompt never came");
         s.run("ping -t 127.0.0.1");
         std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -612,7 +728,7 @@ mod live {
     #[test]
     #[ignore]
     fn blocks_stay_on_their_commands() {
-        let mut s = Shell::spawn(&std::env::temp_dir(), 80, 10).unwrap();
+        let mut s = Shell::spawn(&std::env::temp_dir(), 80, 10, Kind::Pwsh).unwrap();
         let idle = |s: &mut Shell| {
             for _ in 0..200 {
                 s.pump();

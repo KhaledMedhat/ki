@@ -638,6 +638,11 @@ struct Ki {
     set_cat: settings::Cat,
     set_query: String,
     set_sel: usize,
+    /// Shells installed here, the open "new terminal" menu, and the shell the next
+    /// new tab runs (None: the default from Settings).
+    shells: Vec<terminal::Kind>,
+    term_menu: bool,
+    next_shell: Option<terminal::Kind>,
 }
 
 /// A terminal tab that is not showing.
@@ -965,6 +970,9 @@ impl Ki {
             set_cat: settings::Cat::Editor,
             set_query: String::new(),
             set_sel: 0,
+            shells: terminal::available(),
+            term_menu: false,
+            next_shell: None,
         };
         ki.apply_all_settings();
         ki
@@ -1703,7 +1711,8 @@ impl Ki {
         if self.shell.is_some() {
             return;
         }
-        match terminal::Shell::spawn(&self.root, 100, 20) {
+        let kind = self.next_shell.take().unwrap_or_else(|| self.default_shell());
+        match terminal::Shell::spawn(&self.root, 100, 20, kind) {
             Ok(s) => {
                 self.shell = Some(s);
                 self.shell_err = None;
@@ -1787,6 +1796,25 @@ impl Ki {
         self.term_ix = i;
         self.show_term = true;
         self.term_focus = true;
+    }
+
+    /// The shell picked in Settings.
+    fn default_shell(&self) -> terminal::Kind {
+        let i = self.settings.get(settings::Key::Shell) as usize;
+        let want = terminal::KINDS.get(i).map_or(terminal::Kind::Pwsh, |k| k.0);
+        // Not installed: the first shell that is, as the menu shows it.
+        if self.shells.contains(&want) {
+            want
+        } else {
+            self.shells.first().copied().unwrap_or(want)
+        }
+    }
+
+    /// A new terminal tab running `kind`.
+    fn term_new_kind(&mut self, kind: terminal::Kind, cx: &mut Context<Self>) {
+        self.term_menu = false;
+        self.next_shell = Some(kind);
+        self.term_new(cx);
     }
 
     fn term_new(&mut self, cx: &mut Context<Self>) {
@@ -1904,12 +1932,81 @@ impl Ki {
             .child(
                 icon_button("term-new", "plus")
                     .size(u(26.))
-                    .tooltip(tip("New terminal tab", self.keys(Cmd::NewTerminal)))
+                    .tooltip(tip(
+                        format!("New {} tab", self.default_shell().label()),
+                        self.keys(Cmd::NewTerminal),
+                    ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.term_new(cx);
                         cx.notify();
                     })),
             )
+            .child(
+                div()
+                    .relative()
+                    .child(
+                        icon_button("term-pick", "chevron-down")
+                            .size(u(22.))
+                            .when(self.term_menu, |d| d.bg(rgba(SELECT)))
+                            .tooltip(tip("New tab with another shell", None))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.term_menu = !this.term_menu;
+                                cx.notify();
+                            })),
+                    )
+                    .when(self.term_menu, |d| d.child(self.shell_menu(cx))),
+            )
+    }
+
+    /// The list under the terminal's arrow button: every installed shell.
+    fn shell_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let default = self.default_shell();
+        deferred(
+            anchored().snap_to_window().child(
+                div()
+                    .id("shell-menu")
+                    .occlude()
+                    .mt(u(26.))
+                    .w(u(230.))
+                    .p(u(4.))
+                    .flex()
+                    .flex_col()
+                    .rounded(u(R_ROW))
+                    .bg(rgba(OVERLAY))
+                    .border_1()
+                    .border_color(rgba(LINE_STRONG))
+                    .shadow_md()
+                    .text_size(u(SMALL_SIZE))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.term_menu = false;
+                        cx.notify();
+                    }))
+                    .children(self.shells.iter().map(|&k| {
+                        div()
+                            .id(("shell", k as usize))
+                            .h(u(30.))
+                            .px(u(8.))
+                            .flex()
+                            .items_center()
+                            .gap(u(8.))
+                            .rounded(u(6.))
+                            .cursor_pointer()
+                            .text_color(rgba(TEXT))
+                            .hover(|d| d.bg(rgba(HOVER)))
+                            .child(icon_sized("terminal", TEXT_2, ICON_SM))
+                            .child(k.label())
+                            .child(div().flex_1())
+                            .when(k == default, |d| {
+                                d.child(div().text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3)).child("Default"))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.term_new_kind(k, cx);
+                                cx.notify();
+                            }))
+                    })),
+            ),
+        )
+        .with_priority(2)
     }
 
     fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
@@ -2316,7 +2413,8 @@ impl Ki {
             .find(|&(i, b)| b.start <= abs && abs < sh.screen.block_end(i));
         let stripe = block.map(|(_, b)| match (b.done, b.exit) {
             (false, _) => FOCUS,
-            (_, Some(0)) => 0xffffff1f,
+            // Command Prompt can't report exit codes: neutral, not failed.
+            (_, Some(0) | None) => 0xffffff1f,
             _ => GIT_DELETED,
         });
         let header = block.filter(|(_, b)| b.start == abs);
@@ -2364,9 +2462,10 @@ impl Ki {
                     (false, ..) => "running".to_string(),
                     (_, Some(0), Some(t)) => format!("✓ {}", took(t)),
                     (_, Some(c), Some(t)) => format!("✗ {c} · {}", took(t)),
+                    (_, None, Some(t)) => took(t),
                     _ => String::new(),
                 };
-                let ok = b.exit == Some(0) || !b.done;
+                let ok = matches!(b.exit, Some(0) | None) || !b.done;
                 let (start, command) = (b.start, b.command.clone());
                 d.child(
                     div()

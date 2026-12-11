@@ -33,6 +33,7 @@ pub enum Key {
     Zoom,
     SidebarWidth,
     TermFontSize,
+    Shell,
     FollowDisk,
     GitGutter,
     TreeColours,
@@ -49,6 +50,8 @@ pub enum Kind {
         step: f32,
         unit: &'static str,
     },
+    /// One of these, stored by name; the value is its index.
+    Choice(&'static [&'static str]),
 }
 
 pub struct Def {
@@ -80,6 +83,7 @@ pub const DEFS: &[Def] = &[
     Def { key: Key::Zoom, id: "appearance.zoom", cat: Cat::Appearance, label: "Zoom", about: "Size of the whole window's text and controls (Ctrl + and Ctrl -)", kind: num(70., 200., 10., "%"), default: 100. },
     Def { key: Key::SidebarWidth, id: "appearance.sidebar_width", cat: Cat::Appearance, label: "Sidebar width", about: "Width of the sidebar; you can also drag its edge", kind: num(200., 600., 20., "px"), default: 280. },
     Def { key: Key::TermFontSize, id: "terminal.font_size", cat: Cat::Terminal, label: "Font size", about: "Size of the terminal text", kind: num(10., 24., 1., "px"), default: 13. },
+    Def { key: Key::Shell, id: "terminal.default_shell", cat: Cat::Terminal, label: "Default shell", about: "What a new terminal tab runs; the arrow beside + opens any other", kind: Kind::Choice(&["PowerShell 7", "Windows PowerShell", "Command Prompt", "Git Bash", "WSL"]), default: 0. },
     Def { key: Key::FollowDisk, id: "files.follow_disk", cat: Cat::Files, label: "Follow changes on disk", about: "Refresh the file tree and git, and reload open files without unsaved changes, when files change outside KI", kind: Kind::Toggle, default: 1. },
     Def { key: Key::GitGutter, id: "git.gutter", cat: Cat::Files, label: "Change marks beside line numbers", about: "Mark lines added, changed or removed since the last commit", kind: Kind::Toggle, default: 1. },
     Def { key: Key::TreeColours, id: "git.tree_colours", cat: Cat::Files, label: "Git colours in the file tree", about: "Colour changed files and show their git letter", kind: Kind::Toggle, default: 1. },
@@ -119,6 +123,13 @@ impl Settings {
         if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(text) {
             for d in DEFS {
                 let v = match m.get(d.id) {
+                    Some(Value::String(name)) => match d.kind {
+                        Kind::Choice(names) => match names.iter().position(|n| n == name) {
+                            Some(i) => i as f32,
+                            None => continue,
+                        },
+                        _ => continue,
+                    },
                     Some(Value::Bool(b)) => f32::from(u8::from(*b)),
                     Some(Value::Number(n)) => n.as_f64().unwrap_or(0.) as f32,
                     _ => continue,
@@ -136,6 +147,7 @@ impl Settings {
             let v = match d.kind {
                 Kind::Toggle => Value::Bool(v != 0.),
                 Kind::Number { .. } => Value::from(v as i64),
+                Kind::Choice(names) => Value::from(names[v as usize]),
             };
             m.insert(d.id.into(), v);
         }
@@ -164,6 +176,7 @@ impl Settings {
         self.vals[k as usize] = match d.kind {
             Kind::Toggle => f32::from(u8::from(v != 0.)),
             Kind::Number { min, max, step, .. } => ((v / step).round() * step).clamp(min, max),
+            Kind::Choice(names) => v.round().clamp(0., (names.len() - 1) as f32),
         };
     }
 
@@ -208,6 +221,6 @@ mod tests {
         assert!(!t.on(Key::LineNumbers));
         assert!(t.is_default(Key::TabSize));
         assert_eq!(Settings::parse("not json").get(Key::Zoom), 100.);
-        assert_eq!(matching("tab"), [Key::TabSize]);
+        assert_eq!(matching("tab size"), [Key::TabSize]);
     }
 }
