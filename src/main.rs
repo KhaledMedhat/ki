@@ -2397,7 +2397,7 @@ impl Ki {
                     .id("sidebar-resize")
                     .absolute()
                     .top(u(BAR_H + 8.))
-                    .bottom_0()
+                    .bottom(u(STATUS_H)) // ends with the editor card
                     .right_0()
                     .w(u(8.))
                     .flex()
@@ -2405,7 +2405,8 @@ impl Ki {
                     .cursor(CursorStyle::ResizeLeftRight)
                     .child(
                         div()
-                            .w(u(1.))
+                            .w(u(2.))
+                            .rounded_full()
                             .h_full()
                             .when(self.side_drag.is_some(), |d| d.bg(rgba(FOCUS)))
                             .when(self.side_drag.is_none(), |d| {
