@@ -398,7 +398,7 @@ const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("File", &[Some(Cmd::OpenFolder), Some(Cmd::QuickOpen), None, Some(Cmd::Save), Some(Cmd::CloseTab), None, Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
     ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll)]),
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
-    ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::CargoRun), None, Some(Cmd::ExternalTerminal)]),
+    ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::NewTerminal), Some(Cmd::CloseTerminal), Some(Cmd::CargoRun), None, Some(Cmd::ExternalTerminal)]),
     ("Help", &[Some(Cmd::Shortcuts), Some(Cmd::Palette)]),
 ];
 
@@ -464,6 +464,48 @@ struct Ki {
     term_pick: Option<usize>,
     /// Dragging the terminal's top edge: (mouse y, height) when it started.
     term_drag: Option<(Pixels, f32)>,
+    /// Every terminal tab. The showing one (`term_ix`) is an empty slot: its state
+    /// lives in the `shell` and `term_*` fields above.
+    term_tabs: Vec<TermTab>,
+    term_ix: usize,
+    /// The loop that takes in shell output is running.
+    term_loop: bool,
+}
+
+/// A terminal tab that is not showing.
+struct TermTab {
+    shell: Option<terminal::Shell>,
+    err: Option<String>,
+    input: String,
+    cur: usize,
+    hist_ix: Option<usize>,
+    scroll: UniformListScrollHandle,
+    pick: Option<usize>,
+}
+
+impl Default for TermTab {
+    fn default() -> Self {
+        Self {
+            shell: None,
+            err: None,
+            input: String::new(),
+            cur: 0,
+            hist_ix: None,
+            scroll: UniformListScrollHandle::new(),
+            pick: None,
+        }
+    }
+}
+
+/// A tab's name: the running command, else the folder the shell is in.
+fn term_title(s: Option<&terminal::Shell>) -> String {
+    let Some(s) = s else { return "terminal".into() };
+    if let Some(b) = s.screen.blocks.last().filter(|b| !b.done) {
+        return b.command.clone();
+    }
+    Path::new(&s.screen.cwd)
+        .file_name()
+        .map_or(s.name.to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 fn took(d: Duration) -> String {
@@ -669,6 +711,9 @@ impl Ki {
             term_bounds: Rc::default(),
             term_cw: px(8.),
             term_pick: None,
+            term_tabs: vec![TermTab::default()],
+            term_ix: 0,
+            term_loop: false,
             term_drag: None,
         }
     }
@@ -899,6 +944,8 @@ impl Ki {
             Cmd::ZoomOut => set_zoom(zoom().saturating_sub(10)),
             Cmd::ZoomReset => set_zoom(100),
             Cmd::Terminal => self.toggle_terminal(cx),
+            Cmd::NewTerminal => self.term_new(cx),
+            Cmd::CloseTerminal => self.term_close(self.term_ix, cx),
             Cmd::ExternalTerminal => open_terminal(&self.root, None),
             Cmd::CargoRun => self.term_run("cargo run", cx),
             Cmd::Reveal => {
@@ -975,6 +1022,7 @@ impl Ki {
         match cmd {
             Cmd::CargoRun => self.root.join("Cargo.toml").exists(),
             Cmd::CloseTab => self.active.is_some(),
+            Cmd::CloseTerminal => self.show_term,
             Cmd::Save
             | Cmd::Undo
             | Cmd::Redo
@@ -1029,6 +1077,9 @@ impl Ki {
                 return;
             }
         }
+        if std::mem::replace(&mut self.term_loop, true) {
+            return;
+        }
         // ponytail: polls 60 times a second while a shell lives; a channel wake-up would idle better.
         cx.spawn(async move |this, cx| {
             loop {
@@ -1036,18 +1087,28 @@ impl Ki {
                     .timer(Duration::from_millis(16))
                     .await;
                 let alive = this.update(cx, |this, cx| {
-                    let Some(s) = &mut this.shell else {
-                        return false;
-                    };
-                    if s.pump() {
-                        let rows = s.screen.rows();
-                        if rows > 0 {
-                            this.term_scroll
-                                .scroll_to_item(rows - 1, ScrollStrategy::Bottom);
+                    let mut changed = false;
+                    let shown = this.shell.as_mut().map(|s| (s, &this.term_scroll));
+                    let parked = this
+                        .term_tabs
+                        .iter_mut()
+                        .filter_map(|t| Some((t.shell.as_mut()?, &t.scroll)));
+                    let mut any = false;
+                    for (s, scroll) in shown.into_iter().chain(parked) {
+                        any = true;
+                        if s.pump() {
+                            let rows = s.screen.rows();
+                            if rows > 0 {
+                                scroll.scroll_to_item(rows - 1, ScrollStrategy::Bottom);
+                            }
+                            changed = true;
                         }
+                    }
+                    if changed {
                         cx.notify();
                     }
-                    true
+                    this.term_loop = any;
+                    any
                 });
                 if !matches!(alive, Ok(true)) {
                     break;
@@ -1055,6 +1116,164 @@ impl Ki {
             }
         })
         .detach();
+    }
+
+    /// Puts the showing tab's state away, leaving the fields empty.
+    fn term_park(&mut self) -> TermTab {
+        TermTab {
+            shell: self.shell.take(),
+            err: self.shell_err.take(),
+            input: std::mem::take(&mut self.term_input),
+            cur: std::mem::take(&mut self.term_cur),
+            hist_ix: self.hist_ix.take(),
+            scroll: std::mem::replace(&mut self.term_scroll, UniformListScrollHandle::new()),
+            pick: self.term_pick.take(),
+        }
+    }
+
+    fn term_unpark(&mut self, t: TermTab) {
+        self.shell = t.shell;
+        self.shell_err = t.err;
+        self.term_input = t.input;
+        self.term_cur = t.cur;
+        self.hist_ix = t.hist_ix;
+        self.term_scroll = t.scroll;
+        self.term_pick = t.pick;
+    }
+
+    fn term_switch(&mut self, i: usize) {
+        if i == self.term_ix || i >= self.term_tabs.len() {
+            return;
+        }
+        self.term_tabs[self.term_ix] = self.term_park();
+        let t = std::mem::take(&mut self.term_tabs[i]);
+        self.term_unpark(t);
+        self.term_ix = i;
+        self.show_term = true;
+        self.term_focus = true;
+    }
+
+    fn term_new(&mut self, cx: &mut Context<Self>) {
+        // No shell yet (or it failed to start): use the tab that is there.
+        if self.shell.is_some() {
+            self.term_tabs.push(TermTab::default());
+            self.term_switch(self.term_tabs.len() - 1);
+        }
+        self.show_term = true;
+        self.term_focus = true;
+        self.field = None;
+        self.ensure_shell(cx);
+    }
+
+    /// Closes tab `i` and stops its shell. The last tab closes the panel too.
+    fn term_close(&mut self, i: usize, _cx: &mut Context<Self>) {
+        if i >= self.term_tabs.len() {
+            return;
+        }
+        if self.term_tabs.len() == 1 {
+            drop(self.term_park());
+            self.show_term = false;
+            self.term_focus = false;
+            return;
+        }
+        if i == self.term_ix {
+            drop(self.term_park());
+            self.term_tabs.remove(i);
+            let n = i.min(self.term_tabs.len() - 1);
+            let t = std::mem::take(&mut self.term_tabs[n]);
+            self.term_unpark(t);
+            self.term_ix = n;
+        } else {
+            self.term_tabs.remove(i);
+            if i < self.term_ix {
+                self.term_ix -= 1;
+            }
+        }
+    }
+
+    /// The tab strip in the terminal header.
+    fn term_tab_strip(&self, cx: &mut Context<Self>) -> Div {
+        let many = self.term_tabs.len() > 1;
+        let close_keys = self.keys(Cmd::CloseTerminal);
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(u(2.))
+            .overflow_hidden()
+            .children(self.term_tabs.iter().enumerate().map(|(i, t)| {
+                let on = i == self.term_ix;
+                let sh = if on {
+                    self.shell.as_ref()
+                } else {
+                    t.shell.as_ref()
+                };
+                let running = sh.is_some_and(|s| s.screen.running() && !s.exited);
+                div()
+                    .id(ElementId::NamedInteger("term-tab".into(), i as u64))
+                    .group("term-tab")
+                    .h(u(26.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(6.))
+                    .pl(u(8.))
+                    .pr(u(if many { 2. } else { 8. }))
+                    .rounded(u(6.))
+                    .cursor_pointer()
+                    .text_size(u(SMALL_SIZE))
+                    .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
+                    .hover(|s| s.bg(rgba(HOVER)))
+                    .when(on && many, |d| d.bg(rgba(RAISED)))
+                    .child(if running {
+                        div()
+                            .size(u(6.))
+                            .rounded_full()
+                            .bg(rgba(FOCUS))
+                            .into_any_element()
+                    } else {
+                        icon_sized("terminal", if on { TEXT_2 } else { TEXT_3 }, 13.)
+                            .into_any_element()
+                    })
+                    .child(clip(term_title(sh)).max_w(u(160.)))
+                    .when(many, |d| {
+                        d.child(
+                            div()
+                                .id(ElementId::NamedInteger("term-tab-x".into(), i as u64))
+                                .size(u(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(u(5.))
+                                .when(!on, |d| {
+                                    d.invisible().group_hover("term-tab", |s| s.visible())
+                                })
+                                .hover(|s| s.bg(rgba(SELECT)))
+                                .child(icon_sized("x", TEXT_2, 12.))
+                                .tooltip(tip("Close tab", close_keys.clone()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.term_close(i, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.term_switch(i);
+                        cx.notify();
+                    }))
+            }))
+            .child(
+                icon_button("term-new", "plus")
+                    .size(u(26.))
+                    .tooltip(tip("New terminal tab", self.keys(Cmd::NewTerminal)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.term_new(cx);
+                        cx.notify();
+                    })),
+            )
     }
 
     fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
@@ -1104,6 +1323,8 @@ impl Ki {
             && matches!(
                 cmd,
                 Cmd::Terminal
+                    | Cmd::NewTerminal
+                    | Cmd::CloseTerminal
                     | Cmd::Palette
                     | Cmd::QuickOpen
                     | Cmd::Shortcuts
@@ -1352,18 +1573,11 @@ impl Ki {
                     .flex_none()
                     .items_center()
                     .gap(u(8.))
-                    .pl(u(12.))
+                    .pl(u(6.))
                     .pr(u(4.))
                     .border_b_1()
                     .border_color(rgba(LINE))
-                    .child(icon_sized("terminal", TEXT_2, ICON_SM))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgba(TEXT_STRONG))
-                            .child("Terminal"),
-                    )
-                    .child(div().flex_1())
+                    .child(self.term_tab_strip(cx))
                     .children(self.hint(Cmd::Terminal))
                     .child(
                         div()

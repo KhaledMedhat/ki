@@ -358,6 +358,12 @@ pub struct Shell {
     pub exited: bool,
 }
 
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let _ = self._child.kill();
+    }
+}
+
 impl Shell {
     /// PowerShell 7 if installed, else Windows PowerShell, in `dir`.
     pub fn spawn(dir: &Path, cols: usize, lines: usize) -> Result<Self, String> {
