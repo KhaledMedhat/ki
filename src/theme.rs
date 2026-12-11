@@ -24,6 +24,8 @@ pub const TEXT_3: u32 = 0x8b8b93ff;
 pub const GUTTER: u32 = 0x6e6e6eff;
 /// Editor: current line and selected text.
 pub const CODE_ROW: u32 = 0xffffff08;
+pub const FIND_MATCH: u32 = 0x9e6a0359; // other matches of Find
+pub const FIND_CURRENT: u32 = 0xe2c08d80; // the match the cursor is on
 pub const CODE_SELECT: u32 = 0x264f78ff;
 pub const CODE: u32 = 0xd6d6ddff;
 

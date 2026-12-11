@@ -73,6 +73,8 @@ const ASSETS: &[(&str, &[u8])] = embed!(
     "icons/blocks.svg",
     "icons/settings.svg",
     "icons/plus.svg",
+    "icons/arrow-down.svg",
+    "icons/case-sensitive.svg",
 );
 
 struct Assets;
@@ -387,6 +389,8 @@ enum Panel {
 enum Field {
     Search,
     Commit,
+    Find,
+    Replace,
 }
 
 /// Find in files: per file, (row, byte column, line).
@@ -396,7 +400,7 @@ type Hits = Vec<(String, Vec<(usize, usize, String)>)>;
 #[rustfmt::skip]
 const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("File", &[Some(Cmd::OpenFolder), Some(Cmd::QuickOpen), None, Some(Cmd::Save), Some(Cmd::CloseTab), None, Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
-    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll)]),
+    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), None, Some(Cmd::Find), Some(Cmd::Replace)]),
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
     ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::NewTerminal), Some(Cmd::CloseTerminal), Some(Cmd::CargoRun), None, Some(Cmd::ExternalTerminal)]),
     ("Help", &[Some(Cmd::Shortcuts), Some(Cmd::Palette)]),
@@ -423,6 +427,12 @@ struct Ki {
     active: Option<usize>,
     show_sidebar: bool,
     show_agent: bool,
+    /// The find bar over the code, and what it holds.
+    find: bool,
+    find_query: String,
+    find_with: String,
+    find_replace: bool,
+    find_case: bool,
     popover: Popover,
     keymap: Keymap,
     shortcuts: ShortcutsUi,
@@ -720,6 +730,11 @@ impl Ki {
             term_loop: false,
             term_drag: None,
             sidebar_w: SIDEBAR_W,
+            find: false,
+            find_query: String::new(),
+            find_with: String::new(),
+            find_replace: false,
+            find_case: false,
             side_drag: None,
         }
     }
@@ -951,6 +966,16 @@ impl Ki {
             Cmd::ZoomReset => set_zoom(100),
             Cmd::Terminal => self.toggle_terminal(cx),
             Cmd::NewTerminal => self.term_new(cx),
+            Cmd::Find => self.open_find(false),
+            Cmd::Replace => self.open_find(true),
+            Cmd::FindNext => {
+                self.find = true;
+                self.find_step(1, false);
+            }
+            Cmd::FindPrev => {
+                self.find = true;
+                self.find_step(-1, false);
+            }
             Cmd::NextTerminal | Cmd::PrevTerminal if self.term_tabs.len() > 1 => {
                 let n = self.term_tabs.len();
                 let step = if cmd == Cmd::NextTerminal { 1 } else { n - 1 };
@@ -1035,6 +1060,7 @@ impl Ki {
             Cmd::CargoRun => self.root.join("Cargo.toml").exists(),
             Cmd::CloseTab => self.active.is_some(),
             Cmd::CloseTerminal => self.show_term,
+            Cmd::Find | Cmd::Replace | Cmd::FindNext | Cmd::FindPrev => file,
             Cmd::Save
             | Cmd::Undo
             | Cmd::Redo
@@ -1066,6 +1092,258 @@ impl Ki {
             menu,
             sel: Some(first),
         };
+    }
+
+    // ---------- find and replace in the open file ----------
+
+    fn open_find(&mut self, replace: bool) {
+        if let Some(b) = self.active_tab().and_then(|t| t.buf())
+            && let Some((a, z)) = b.sel()
+            && a.row == z.row
+        {
+            self.find_query = b.copy_text();
+        }
+        self.find = true;
+        if replace {
+            self.find_replace = true;
+        }
+        self.field = Some(if replace && !self.find_query.is_empty() {
+            Field::Replace
+        } else {
+            Field::Find
+        });
+    }
+
+    fn close_find(&mut self) {
+        self.find = false;
+        if matches!(self.field, Some(Field::Find | Field::Replace)) {
+            self.field = None;
+        }
+    }
+
+    fn find_matches(&self) -> Vec<(Pos, Pos)> {
+        match self.active_tab().and_then(|t| t.buf()) {
+            Some(b) if self.find => b.find_all(&self.find_query, self.find_case),
+            _ => vec![],
+        }
+    }
+
+    /// The match that is selected now, if any.
+    fn find_current(&self, m: &[(Pos, Pos)]) -> Option<usize> {
+        let sel = self.active_tab()?.buf()?.sel()?;
+        m.iter().position(|&r| r == sel)
+    }
+
+    /// Selects the next match after the cursor (`dir` 1), or the one before (-1).
+    /// `here` also accepts a match that starts right at the cursor.
+    fn find_step(&mut self, dir: isize, here: bool) {
+        let m = self.find_matches();
+        let cur = self.find_current(&m);
+        let Some(b) = self.buf_mut() else { return };
+        if m.is_empty() {
+            return;
+        }
+        let at = b.sel().map_or(b.cur, |(a, _)| a);
+        let i = if dir > 0 {
+            m.iter()
+                .position(|&(a, _)| {
+                    if here && cur.is_none() {
+                        a >= at
+                    } else {
+                        a > at
+                    }
+                })
+                .unwrap_or(0)
+        } else {
+            m.iter().rposition(|&(a, _)| a < at).unwrap_or(m.len() - 1)
+        };
+        b.select(m[i].0, m[i].1);
+        self.reveal_cursor();
+    }
+
+    fn replace_one(&mut self) {
+        let m = self.find_matches();
+        if self.find_current(&m).is_some() {
+            let with = self.find_with.clone();
+            if let Some(b) = self.buf_mut() {
+                b.replace_selection(&with);
+            }
+        }
+        self.find_step(1, true);
+    }
+
+    fn replace_all(&mut self) {
+        let (q, with, case) = (
+            self.find_query.clone(),
+            self.find_with.clone(),
+            self.find_case,
+        );
+        let n = self.buf_mut().map_or(0, |b| b.replace_all(&q, &with, case));
+        self.status = Some(match n {
+            0 => "Nothing to replace".into(),
+            1 => "Replaced 1 match".into(),
+            n => format!("Replaced {n} matches").into(),
+        });
+    }
+
+    /// A text box's text changed.
+    fn field_changed(&mut self, f: Field) {
+        if f == Field::Find {
+            self.find_step(1, true);
+        }
+    }
+
+    /// The find bar, floating at the top right of the code.
+    fn find_bar(&self, cx: &mut Context<Self>) -> Div {
+        let m = self.find_matches();
+        let count = match (m.len(), self.find_current(&m)) {
+            (0, _) if self.find_query.is_empty() => String::new(),
+            (0, _) => "No results".into(),
+            (n, Some(i)) => format!("{} of {n}", i + 1),
+            (n, None) => format!("{n} found"),
+        };
+        let none = !self.find_query.is_empty() && m.is_empty();
+        let small =
+            |id: &'static str, ic: &'static str, label: &'static str, keys: Option<String>| {
+                icon_button(id, ic).size(u(26.)).tooltip(tip(label, keys))
+            };
+        let text_btn = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .h(u(26.))
+                .px(u(8.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .rounded(u(6.))
+                .cursor_pointer()
+                .text_size(u(SMALL_SIZE))
+                .text_color(rgba(TEXT_2))
+                .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT_STRONG)))
+                .child(label)
+        };
+        div()
+            .absolute()
+            .top(u(8.))
+            .right(u(16.))
+            .w(u(460.))
+            .flex()
+            .flex_col()
+            .gap(u(6.))
+            .p(u(6.))
+            .rounded(u(10.))
+            .bg(rgba(OVERLAY))
+            .border_1()
+            .border_color(rgba(LINE_STRONG))
+            .shadow_lg()
+            .font_family(UI_FONT)
+            .text_size(u(UI_SIZE))
+            // clicks inside stay here instead of moving the cursor in the code
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(4.))
+                    .child(
+                        small(
+                            "find-toggle",
+                            if self.find_replace {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            "Toggle replace",
+                            self.keys(Cmd::Replace),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.find_replace = !this.find_replace;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        self.text_field("find-box", Field::Find, "Find", cx)
+                            .flex_1()
+                            .min_w_0()
+                            .h(u(30.))
+                            .when(none, |d| d.border_color(rgba(GIT_DELETED))),
+                    )
+                    .child(
+                        div()
+                            .w(u(72.))
+                            .flex_none()
+                            .text_size(u(TINY_SIZE))
+                            .text_color(rgba(if none { GIT_DELETED } else { TEXT_2 }))
+                            .child(count),
+                    )
+                    .child(
+                        small("find-case", "case-sensitive", "Match case", None)
+                            .when(self.find_case, |d| d.bg(rgba(SELECT)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.find_case = !this.find_case;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        small(
+                            "find-prev",
+                            "arrow-up",
+                            "Previous match",
+                            self.keys(Cmd::FindPrev),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.find_step(-1, false);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        small(
+                            "find-next",
+                            "arrow-down",
+                            "Next match",
+                            self.keys(Cmd::FindNext),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.find_step(1, false);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        small("find-close", "x", "Close", Some("Esc".into())).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.close_find();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .when(self.find_replace, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(u(4.))
+                        .pl(u(30.))
+                        .child(
+                            self.text_field("replace-box", Field::Replace, "Replace", cx)
+                                .flex_1()
+                                .min_w_0()
+                                .h(u(30.)),
+                        )
+                        .child(text_btn("replace-one", "Replace").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.replace_one();
+                                cx.notify();
+                            },
+                        )))
+                        .child(text_btn("replace-all", "All").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.replace_all();
+                                cx.notify();
+                            },
+                        ))),
+                )
+            })
     }
 
     // ---------- terminal ----------
@@ -1831,6 +2109,8 @@ impl Ki {
         match f {
             Field::Search => &mut self.query,
             Field::Commit => &mut self.commit_msg,
+            Field::Find => &mut self.find_query,
+            Field::Replace => &mut self.find_with,
         }
     }
 
@@ -1848,6 +2128,8 @@ impl Ki {
                 self.hits = Some(search_files(&self.root, &self.files, &self.query));
             }
             Field::Commit => self.commit(),
+            Field::Find => self.find_step(1, false),
+            Field::Replace => self.replace_one(),
         }
     }
 
@@ -1861,6 +2143,7 @@ impl Ki {
                 "v" => {
                     let t = cx.read_from_clipboard().and_then(|c| c.text())?;
                     self.field_text(f).push_str(t.lines().next().unwrap_or(""));
+                    self.field_changed(f);
                     Some(true)
                 }
                 // Editing keys would act on the hidden file: keep them here.
@@ -1868,12 +2151,24 @@ impl Ki {
                 _ => None,
             };
         }
+        let finding = matches!(f, Field::Find | Field::Replace);
         match key {
+            "escape" if finding => self.close_find(),
             "escape" => self.field = None,
             "backspace" => {
                 self.field_text(f).pop();
+                self.field_changed(f);
             }
+            "enter" if f == Field::Find && ks.modifiers.shift => self.find_step(-1, false),
             "enter" => self.submit_field(f),
+            "tab" if finding && self.find_replace => {
+                self.field = Some(if f == Field::Find {
+                    Field::Replace
+                } else {
+                    Field::Find
+                });
+            }
+            "f3" if finding => self.find_step(if ks.modifiers.shift { -1 } else { 1 }, false),
             _ => {
                 let Some(ch) = ks.key_char.as_deref() else {
                     return Some(true); // arrows and the like do nothing here
@@ -1883,6 +2178,7 @@ impl Ki {
                     return Some(false);
                 }
                 self.field_text(f).push_str(ch);
+                self.field_changed(f);
             }
         }
         Some(true)
@@ -2149,6 +2445,10 @@ impl Ki {
     fn editor_key(&mut self, ev: &KeyDownEvent) -> bool {
         let ks = &ev.keystroke;
         let (shift, ctrl) = (ks.modifiers.shift, ks.modifiers.control);
+        if ks.key == "escape" && self.find {
+            self.close_find();
+            return true;
+        }
         let Some(b) = self.buf_mut() else {
             return false;
         };
@@ -2825,6 +3125,8 @@ impl Ki {
         let value = match f {
             Field::Search => self.query.clone(),
             Field::Commit => self.commit_msg.clone(),
+            Field::Find => self.find_query.clone(),
+            Field::Replace => self.find_with.clone(),
         };
         let empty = value.is_empty();
         div()
@@ -3659,6 +3961,12 @@ impl Ki {
                         let b = t.buf().unwrap();
                         let (cw, gw, h) = (this.cw, u(GUTTER_W), t.hscroll);
                         let sel = b.sel();
+                        // ponytail: finds every match on each paint; cache per edit if big files lag.
+                        let matches: Vec<(Pos, Pos)> = this
+                            .find_matches()
+                            .into_iter()
+                            .filter(|(a, _)| range.contains(&a.row))
+                            .collect();
                         // x range of a.col..z.col on `row`, for ranges over several lines;
                         // a whole line also covers one cell for its newline.
                         // On-screen bands for a.col..z.col on `row` (right-to-left text can
@@ -3698,6 +4006,26 @@ impl Ki {
                                         sel.map_or(vec![], |r| span(ix, l, r)).into_iter().map(
                                             |r| band(r).top_0().bottom_0().bg(rgba(CODE_SELECT)),
                                         ),
+                                    )
+                                    .children(
+                                        matches
+                                            .iter()
+                                            .filter(|(a, _)| a.row == ix)
+                                            .flat_map(|&m| {
+                                                let now = sel == Some(m);
+                                                span(ix, l, m).into_iter().map(move |r| {
+                                                    band(r)
+                                                        .top(u(2.))
+                                                        .bottom(u(2.))
+                                                        .rounded(u(3.))
+                                                        .bg(rgba(if now {
+                                                            FIND_CURRENT
+                                                        } else {
+                                                            FIND_MATCH
+                                                        }))
+                                                })
+                                            })
+                                            .collect::<Vec<_>>(),
                                     )
                                     .child(
                                         StyledText::new(l.display.clone())
@@ -3801,6 +4129,7 @@ impl Ki {
                         }
                     })),
             )
+            .when(self.find, |d| d.child(self.find_bar(cx)))
             .into_any_element()
     }
 
@@ -4744,6 +5073,7 @@ impl EntityInputHandler for Ki {
                 if let Some(f) = self.field {
                     if select.is_none() {
                         self.field_text(f).push_str(text);
+                        self.field_changed(f);
                     }
                     cx.notify();
                     return;

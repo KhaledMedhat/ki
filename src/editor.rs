@@ -671,6 +671,71 @@ impl Buffer {
         }
     }
 
+    // ---------- find and replace ----------
+
+    /// Every match of `q` on a single line, in order, as (start, end) char positions.
+    pub fn find_all(&self, q: &str, case: bool) -> Vec<(Pos, Pos)> {
+        let needle: Vec<char> = q.chars().collect();
+        if needle.is_empty() {
+            return vec![];
+        }
+        let same = |a: char, b: char| a == b || (!case && a.to_lowercase().eq(b.to_lowercase()));
+        let mut out = vec![];
+        for (row, l) in self.lines.iter().enumerate() {
+            let hay: Vec<char> = l.text.chars().collect();
+            let mut i = 0;
+            while i + needle.len() <= hay.len() {
+                if needle.iter().zip(&hay[i..]).all(|(&a, &b)| same(a, b)) {
+                    out.push((Pos::new(row, i), Pos::new(row, i + needle.len())));
+                    i += needle.len();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// Selects `a..b` with the cursor at the end.
+    pub fn select(&mut self, a: Pos, b: Pos) {
+        self.move_to(a, false);
+        self.move_to(b, true);
+    }
+
+    /// Replaces the selection with `s` as its own undo step, selecting nothing after.
+    pub fn replace_selection(&mut self, s: &str) {
+        self.replace_sel(s, false);
+    }
+
+    /// Replaces every match with `with` in one undo step. Returns how many.
+    pub fn replace_all(&mut self, q: &str, with: &str, case: bool) -> usize {
+        let found = self.find_all(q, case);
+        if found.is_empty() || self.readonly {
+            return 0;
+        }
+        let keep = self.cur;
+        let mut lines: Vec<String> = self.lines.iter().map(|l| l.text.to_string()).collect();
+        // Back to front, so earlier positions stay valid.
+        for &(a, b) in found.iter().rev() {
+            let l = &mut lines[a.row];
+            let (x, y) = (byte(l, a.col), byte(l, b.col));
+            l.replace_range(x..y, with);
+        }
+        let last = self.lines.len() - 1;
+        let end = Pos::new(last, self.lines[last].len());
+        self.replace(
+            Pos::default(),
+            end,
+            &lines.join(
+                "
+",
+            ),
+            false,
+        );
+        self.move_to(keep, false);
+        found.len()
+    }
+
     pub fn undo(&mut self) {
         if let Some(s) = self.undo.pop() {
             let now = self.snapshot();
@@ -694,6 +759,36 @@ mod tests {
 
     fn buf(t: &str) -> Buffer {
         Buffer::from_text(t, false)
+    }
+
+    #[test]
+    fn find_and_replace() {
+        let mut b = buf("Foo foo
+bar FOO");
+        assert_eq!(b.find_all("foo", true).len(), 1);
+        let all = b.find_all("foo", false);
+        assert_eq!(
+            all,
+            vec![
+                (Pos::new(0, 0), Pos::new(0, 3)),
+                (Pos::new(0, 4), Pos::new(0, 7)),
+                (Pos::new(1, 4), Pos::new(1, 7)),
+            ]
+        );
+        assert_eq!(b.replace_all("foo", "ki", false), 3);
+        assert_eq!(
+            b.text(),
+            "ki ki
+bar ki"
+        );
+        b.undo();
+        assert_eq!(
+            b.text(),
+            "Foo foo
+bar FOO"
+        );
+        assert!(b.find_all("", false).is_empty());
+        assert_eq!(buf("aaa").find_all("aa", true).len(), 1);
     }
 
     #[test]
