@@ -170,6 +170,8 @@ pub struct Buffer {
     id: u64,
     next_id: u64,
     saved_id: u64,
+    /// Counts every change (undo too), so others can tell the text moved on.
+    pub edits: u64,
 }
 
 impl Buffer {
@@ -207,6 +209,7 @@ impl Buffer {
             id: 0,
             next_id: 1,
             saved_id: 0,
+            edits: 0,
         };
         if b.lines.is_empty() {
             b.lines.push(Line::new("".into()));
@@ -261,9 +264,7 @@ impl Buffer {
             .or_else(|| text.strip_suffix('\n'))
             .filter(|_| self.final_newline)
             .unwrap_or(text);
-        let last = self.lines.len() - 1;
-        let end = Pos::new(last, self.lines[last].len());
-        self.replace(Pos::default(), end, body, false);
+        self.set_text(body);
         self.cur = self.clamp(cur);
         self.anchor = self.clamp(anchor);
         self.saved_id = self.id;
@@ -305,6 +306,35 @@ impl Buffer {
                 row += 1;
             }
         }
+    }
+
+    /// The lines joined with plain newlines.
+    pub fn text_lf(&self) -> String {
+        self.lines
+            .iter()
+            .map(|l| &*l.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Replaces the whole text as one undo step, keeping the cursor where it was.
+    pub fn set_text(&mut self, text: &str) {
+        let (cur, anchor) = (self.cur, self.anchor);
+        let last = self.lines.len() - 1;
+        let end = Pos::new(last, self.lines[last].len());
+        self.replace(Pos::default(), end, text, false);
+        self.cur = self.clamp(cur);
+        self.anchor = self.clamp(anchor);
+    }
+
+    /// Where the identifier the cursor is in (or right after) starts.
+    pub fn word_start(&self) -> Pos {
+        let chars: Vec<char> = self.lines[self.cur.row].text.chars().collect();
+        let mut c = self.cur.col.min(chars.len());
+        while c > 0 && (chars[c - 1].is_alphanumeric() || chars[c - 1] == '_') {
+            c -= 1;
+        }
+        Pos::new(self.cur.row, c)
     }
 
     pub fn dirty(&self) -> bool {
@@ -521,6 +551,7 @@ impl Buffer {
         self.cur = s.cur;
         self.anchor = s.anchor;
         self.id = s.id;
+        self.edits += 1;
         self.goal = None;
         self.typing = false;
         self.marked = None;
@@ -561,6 +592,7 @@ impl Buffer {
         self.marked = None;
         self.id = self.next_id;
         self.next_id += 1;
+        self.edits += 1;
     }
 
     fn replace_sel(&mut self, s: &str, typing: bool) {

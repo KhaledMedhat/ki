@@ -2492,6 +2492,7 @@ dependencies = [
  "gpui_platform",
  "notify",
  "portable-pty",
+ "serde_json",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-css",

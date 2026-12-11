@@ -1,0 +1,744 @@
+//! Code intelligence from rust-analyzer: problems, hover, go to definition, completion
+//! and rename. The state lives in `Ki::intel`; the server runs only once a Rust file is open.
+
+use std::{collections::HashMap, time::Instant};
+
+use serde_json::{Value, json};
+
+use super::*;
+
+enum Wait {
+    Hover(Pos),
+    Definition,
+    Completion(Pos),
+    Rename,
+}
+
+pub struct Completion {
+    /// Where the word being completed starts.
+    start: Pos,
+    items: Vec<lsp::Item>,
+    /// Highlighted row of the filtered list.
+    sel: usize,
+}
+
+pub struct Hover {
+    pos: Pos,
+    diags: Vec<(u8, String)>,
+    blocks: Vec<(bool, String)>,
+}
+
+#[derive(Default)]
+pub struct Intel {
+    client: Option<lsp::Client>,
+    tried: bool,
+    pub err: Option<String>,
+    /// Per open file, the buffer's edit count the server last saw.
+    sent: HashMap<PathBuf, u64>,
+    wait: HashMap<u64, Wait>,
+    /// Problems per file (lowercased path).
+    diags: HashMap<String, Vec<lsp::Diag>>,
+    /// Running server tasks ("Indexing") by token.
+    progress: HashMap<String, String>,
+    /// Where the mouse rests, since when, and whether hover was asked for.
+    hover_at: Option<(Pos, Instant, bool)>,
+    hover: Option<Hover>,
+    completion: Option<Completion>,
+    complete_id: u64,
+    pub rename_to: String,
+    rename_at: Option<(PathBuf, Pos)>,
+}
+
+fn key(p: &Path) -> String {
+    lsp::file_key(p)
+}
+
+fn is_rust(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e == "rs")
+}
+
+fn ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+impl Ki {
+    /// Starts rust-analyzer the first time a Rust file is open.
+    pub(crate) fn ensure_lsp(&mut self, cx: &mut Context<Self>) {
+        if self.intel.tried || !self.tabs.iter().any(|t| t.path().is_some_and(is_rust)) {
+            return;
+        }
+        self.intel.tried = true;
+        match lsp::Client::start("rust-analyzer", &self.root) {
+            Ok(c) => self.intel.client = Some(c),
+            Err(e) => {
+                self.intel.err = Some(format!("No code intelligence: {e}"));
+                return;
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                let Ok(true) = this.update(cx, |this, cx| {
+                    if this.intel.client.is_none() {
+                        return false;
+                    }
+                    if this.lsp_tick() {
+                        cx.notify();
+                    }
+                    true
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
+    }
+
+    /// Sends changed text and takes in what the server said. True if anything shows differently.
+    fn lsp_tick(&mut self) -> bool {
+        self.lsp_sync();
+        let Some(c) = &mut self.intel.client else {
+            return false;
+        };
+        if !c.alive() {
+            self.intel.client = None;
+            self.intel.err = Some("rust-analyzer stopped".into());
+            return true;
+        }
+        let msgs = c.poll();
+        let mut changed = !msgs.is_empty();
+        for m in msgs {
+            self.lsp_msg(m);
+        }
+        if let Some((p, t, false)) = self.intel.hover_at
+            && t.elapsed() >= Duration::from_millis(450)
+        {
+            self.intel.hover_at = Some((p, t, true));
+            changed |= self.request_hover(p);
+        }
+        changed
+    }
+
+    /// Tells the server which Rust files are open and what they hold now.
+    pub(crate) fn lsp_sync(&mut self) {
+        let Some(c) = &mut self.intel.client else {
+            return;
+        };
+        let sent = &mut self.intel.sent;
+        let mut open = vec![];
+        for t in &self.tabs {
+            let Doc::File { path, buf } = &t.doc else {
+                continue;
+            };
+            if !is_rust(path) {
+                continue;
+            }
+            open.push(path.clone());
+            let uri = lsp::uri(path);
+            match sent.get(path) {
+                Some(&e) if e == buf.edits => continue,
+                Some(_) => c.notify(
+                    "textDocument/didChange",
+                    json!({ "textDocument": { "uri": uri, "version": buf.edits },
+                            "contentChanges": [{ "text": buf.text_lf() }] }),
+                ),
+                None => c.notify(
+                    "textDocument/didOpen",
+                    json!({ "textDocument": { "uri": uri, "languageId": "rust",
+                            "version": buf.edits, "text": buf.text_lf() } }),
+                ),
+            }
+            sent.insert(path.clone(), buf.edits);
+        }
+        sent.retain(|p, _| {
+            let keep = open.contains(p);
+            if !keep {
+                c.notify(
+                    "textDocument/didClose",
+                    json!({ "textDocument": { "uri": lsp::uri(p) } }),
+                );
+            }
+            keep
+        });
+    }
+
+    pub(crate) fn lsp_saved(&mut self, path: &Path) {
+        if let Some(c) = &mut self.intel.client
+            && is_rust(path)
+        {
+            c.notify(
+                "textDocument/didSave",
+                json!({ "textDocument": { "uri": lsp::uri(path) } }),
+            );
+        }
+    }
+
+    fn lsp_msg(&mut self, m: lsp::Msg) {
+        match m {
+            lsp::Msg::Note { method, params } => match method.as_str() {
+                "textDocument/publishDiagnostics" => {
+                    if let Some((p, d)) = lsp::diagnostics(&params) {
+                        self.intel.diags.insert(key(&p), d);
+                    }
+                }
+                "$/progress" => {
+                    let token = params["token"].to_string();
+                    let v = &params["value"];
+                    match v["kind"].as_str() {
+                        Some("begin") => {
+                            let title = v["title"].as_str().unwrap_or("Working").to_string();
+                            self.intel.progress.insert(token, title);
+                        }
+                        Some("end") => {
+                            self.intel.progress.remove(&token);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            },
+            lsp::Msg::Reply { id, result } => match self.intel.wait.remove(&id) {
+                Some(Wait::Hover(p)) => {
+                    if let Some(h) = &mut self.intel.hover
+                        && h.pos == p
+                    {
+                        h.blocks = lsp::hover_blocks(&result);
+                    }
+                }
+                Some(Wait::Definition) => match lsp::location(&result) {
+                    Some((p, (l, c))) => self.goto16(p, l, c),
+                    None => self.status = Some("No definition found".into()),
+                },
+                Some(Wait::Completion(start)) if id == self.intel.complete_id => {
+                    let items = lsp::completion_items(&result);
+                    self.intel.completion = (!items.is_empty()).then_some(Completion {
+                        start,
+                        items,
+                        sel: 0,
+                    });
+                    self.follow_completion();
+                }
+                Some(Wait::Rename) => self.apply_workspace_edit(&result),
+                _ => {}
+            },
+        }
+    }
+
+    /// Asks about position `p` of the open Rust file. None if there is no server or file.
+    fn lsp_at(&mut self, w: Wait, method: &str, p: Pos, more: Value) -> Option<u64> {
+        self.lsp_sync();
+        let t = self.active_tab()?;
+        let (path, b) = (t.path()?, t.buf()?);
+        if !is_rust(path) {
+            return None;
+        }
+        let mut params = json!({
+            "textDocument": { "uri": lsp::uri(path) },
+            "position": { "line": p.row, "character": lsp::col16(&b.lines.get(p.row)?.text, p.col) },
+        });
+        if let (Some(o), Value::Object(m)) = (params.as_object_mut(), more) {
+            o.extend(m);
+        }
+        let id = self.intel.client.as_mut()?.request(method, params);
+        self.intel.wait.insert(id, w);
+        Some(id)
+    }
+
+    /// Opens `path` at `line` and UTF-16 column `c16`.
+    fn goto16(&mut self, path: PathBuf, line: usize, c16: usize) {
+        // Servers lowercase drive letters: reuse the tab or the project's spelling.
+        let path = self
+            .tabs
+            .iter()
+            .filter_map(Tab::path)
+            .find(|q| lsp::same_file(q, &path))
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                let (r, p) = (self.root.to_string_lossy(), path.to_string_lossy());
+                key(&path)
+                    .starts_with(&key(&self.root))
+                    .then(|| PathBuf::from(format!("{r}{}", &p[r.len()..])))
+            })
+            .unwrap_or(path);
+        self.open(path);
+        self.field = None;
+        if let Some(b) = self.buf_mut() {
+            let col = b
+                .lines
+                .get(line)
+                .map_or(0, |l| lsp::col_from16(&l.text, c16));
+            b.move_to(Pos::new(line, col), false);
+            self.reveal_cursor();
+        }
+    }
+
+    fn no_server(&mut self) {
+        self.status = Some(
+            self.intel
+                .err
+                .clone()
+                .unwrap_or_else(|| "Code intelligence works in Rust files".into())
+                .into(),
+        );
+    }
+
+    pub(crate) fn go_to_definition(&mut self) {
+        let Some(cur) = self.active_tab().and_then(Tab::buf).map(|b| b.cur) else {
+            return;
+        };
+        if self
+            .lsp_at(Wait::Definition, "textDocument/definition", cur, json!({}))
+            .is_none()
+        {
+            self.no_server();
+        }
+    }
+
+    // ---------- hover ----------
+
+    fn request_hover(&mut self, p: Pos) -> bool {
+        let Some(path) = self.active_tab().and_then(Tab::path).map(Path::to_path_buf) else {
+            return false;
+        };
+        let diags = self.diags_at(&path, p);
+        if self
+            .lsp_at(Wait::Hover(p), "textDocument/hover", p, json!({}))
+            .is_none()
+        {
+            return false;
+        }
+        self.intel.hover = Some(Hover {
+            pos: p,
+            diags,
+            blocks: vec![],
+        });
+        true
+    }
+
+    fn diags_at(&self, path: &Path, p: Pos) -> Vec<(u8, String)> {
+        let Some(line) = self
+            .active_tab()
+            .and_then(Tab::buf)
+            .and_then(|b| b.lines.get(p.row))
+        else {
+            return vec![];
+        };
+        let here = (p.row, lsp::col16(&line.text, p.col));
+        self.intel
+            .diags
+            .get(&key(path))
+            .into_iter()
+            .flatten()
+            .filter(|d| d.start <= here && here <= d.end)
+            .map(|d| (d.severity, d.message.clone()))
+            .collect()
+    }
+
+    /// The mouse moved over code row `row`. True if a card went away.
+    pub(crate) fn hover_move(&mut self, row: usize, x: Pixels, window: &Window) -> bool {
+        if self.intel.client.is_none() {
+            return false;
+        }
+        let Some(p) = self.code_pos(row, x, window) else {
+            return false;
+        };
+        if let Some((h, ..)) = self.intel.hover_at
+            && self.same_word(h, p)
+        {
+            return false;
+        }
+        self.intel.hover_at = Some((p, Instant::now(), false));
+        self.intel.hover.take().is_some()
+    }
+
+    /// Both positions inside one identifier (or the very same spot).
+    fn same_word(&self, a: Pos, b: Pos) -> bool {
+        if a == b {
+            return true;
+        }
+        let Some(l) = self
+            .active_tab()
+            .and_then(Tab::buf)
+            .and_then(|t| t.lines.get(a.row))
+        else {
+            return false;
+        };
+        let (lo, hi) = (a.col.min(b.col), a.col.max(b.col));
+        a.row == b.row && l.text.chars().skip(lo).take(hi - lo + 1).all(ident)
+    }
+
+    pub(crate) fn hide_hover(&mut self) {
+        self.intel.hover = None;
+        self.intel.hover_at = None;
+    }
+
+    // ---------- completion ----------
+
+    pub(crate) fn request_completion(&mut self) {
+        let Some(b) = self.active_tab().and_then(Tab::buf) else {
+            return;
+        };
+        let (start, cur) = (b.word_start(), b.cur);
+        match self.lsp_at(
+            Wait::Completion(start),
+            "textDocument/completion",
+            cur,
+            json!({}),
+        ) {
+            Some(id) => self.intel.complete_id = id,
+            None => self.no_server(),
+        }
+    }
+
+    /// Text was typed into the file: keep the completion list in step, or open one.
+    pub(crate) fn after_typing(&mut self, text: &str) {
+        if self.intel.client.is_none() {
+            return;
+        }
+        self.hide_hover();
+        self.follow_completion();
+        let Some(b) = self.active_tab().and_then(Tab::buf) else {
+            return;
+        };
+        let chars: Vec<char> = b.lines[b.cur.row].text.chars().collect();
+        let before = |n: usize| b.cur.col.checked_sub(n).and_then(|i| chars.get(i).copied());
+        let word = b.word_start();
+        let starts_word = chars.get(word.col).is_some_and(|c| !c.is_ascii_digit());
+        let typed_ident = !text.is_empty() && text.chars().all(ident);
+        let trigger = text == "." || (text == ":" && before(2) == Some(':'));
+        if (typed_ident && starts_word && self.intel.completion.is_none()) || trigger {
+            self.request_completion();
+        }
+    }
+
+    /// The typed part of the word being completed; None once the cursor left it.
+    fn completion_prefix(&self) -> Option<String> {
+        let c = self.intel.completion.as_ref()?;
+        let b = self.active_tab()?.buf()?;
+        if b.cur.row != c.start.row || b.cur.col < c.start.col {
+            return None;
+        }
+        let p: String = b.lines[b.cur.row]
+            .text
+            .chars()
+            .skip(c.start.col)
+            .take(b.cur.col - c.start.col)
+            .collect();
+        p.chars().all(ident).then_some(p)
+    }
+
+    /// Closes the list if the cursor left the word; starts at the top again otherwise.
+    pub(crate) fn follow_completion(&mut self) {
+        if self.intel.completion.is_some() && self.completion_prefix().is_none() {
+            self.intel.completion = None;
+        }
+        if let Some(c) = &mut self.intel.completion {
+            c.sel = 0;
+        }
+    }
+
+    /// Indexes of the items that match what was typed, best first.
+    fn completion_list(&self) -> Vec<usize> {
+        let (Some(c), Some(p)) = (&self.intel.completion, self.completion_prefix()) else {
+            return vec![];
+        };
+        if p.is_empty() {
+            return (0..c.items.len()).collect();
+        }
+        let mut v: Vec<(u32, usize)> = c
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, it)| fuzzy::score(&p, &it.filter).map(|(s, _)| (s, i)))
+            .collect();
+        v.sort();
+        v.into_iter().map(|x| x.1).collect()
+    }
+
+    /// Keys for an open completion list. False: not ours.
+    pub(crate) fn completion_key(&mut self, key: &str) -> bool {
+        let list = self.completion_list();
+        let Some(c) = &mut self.intel.completion else {
+            return false;
+        };
+        if list.is_empty() {
+            return false;
+        }
+        let n = list.len();
+        match key {
+            "up" => c.sel = (c.sel + n - 1) % n,
+            "down" => c.sel = (c.sel + 1) % n,
+            "escape" => self.intel.completion = None,
+            "enter" | "tab" => {
+                let i = list[c.sel.min(n - 1)];
+                self.accept_completion(i);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn accept_completion(&mut self, i: usize) {
+        let Some(c) = self.intel.completion.take() else {
+            return;
+        };
+        let text = c.items[i].insert.clone();
+        let Some(b) = self.buf_mut() else {
+            return;
+        };
+        let cur = b.cur;
+        b.select(c.start, cur);
+        b.replace_selection(&text);
+        self.reveal_cursor();
+    }
+
+    pub(crate) fn intel_close_completion(&mut self) {
+        self.intel.completion = None;
+    }
+
+    // ---------- rename ----------
+
+    pub(crate) fn start_rename(&mut self) {
+        let Some((path, b)) = self.active_tab().and_then(|t| Some((t.path()?, t.buf()?))) else {
+            return;
+        };
+        if self.intel.client.is_none() || !is_rust(path) {
+            return self.no_server();
+        }
+        let start = b.word_start();
+        let word: String = b.lines[start.row]
+            .text
+            .chars()
+            .skip(start.col)
+            .take_while(|&c| ident(c))
+            .collect();
+        if word.is_empty() {
+            self.status = Some("Put the cursor on a name to rename it".into());
+            return;
+        }
+        self.intel.rename_at = Some((path.to_path_buf(), b.cur));
+        self.intel.rename_to = word;
+        self.field = Some(Field::Rename);
+    }
+
+    pub(crate) fn do_rename(&mut self) {
+        self.field = None;
+        let Some((path, p)) = self.intel.rename_at.take() else {
+            return;
+        };
+        let name = self.intel.rename_to.trim().to_string();
+        if name.is_empty() || self.active_tab().and_then(Tab::path) != Some(&path) {
+            return;
+        }
+        if self
+            .lsp_at(
+                Wait::Rename,
+                "textDocument/rename",
+                p,
+                json!({ "newName": name }),
+            )
+            .is_none()
+        {
+            self.no_server();
+        }
+    }
+
+    /// Applies a rename: open files change as one undo step each, others on disk.
+    fn apply_workspace_edit(&mut self, v: &Value) {
+        let all = lsp::workspace_edits(v);
+        if all.is_empty() {
+            self.status = Some("This can't be renamed".into());
+            return;
+        }
+        let mut n = 0;
+        for (p, edits) in &all {
+            n += edits.len();
+            let tab = self
+                .tabs
+                .iter_mut()
+                .find(|t| t.path().is_some_and(|q| lsp::same_file(q, p)));
+            if let Some(Tab {
+                doc: Doc::File { buf, .. },
+                ..
+            }) = tab
+            {
+                let text = lsp::apply_edits(&buf.text_lf(), edits);
+                buf.set_text(&text);
+            } else if let Ok(text) = std::fs::read_to_string(p) {
+                let _ = std::fs::write(p, lsp::apply_edits(&text, edits));
+            }
+        }
+        let files = if all.len() == 1 {
+            "1 file".into()
+        } else {
+            format!("{} files", all.len())
+        };
+        self.status = Some(format!("Renamed {n} places in {files}").into());
+    }
+
+    // ---------- drawing ----------
+
+    /// Problems of the open file on screen rows `range`: (from, to, severity) in char columns.
+    pub(crate) fn row_diags(&self, range: &Range<usize>) -> Vec<(Pos, Pos, u8)> {
+        let Some((path, b)) = self.active_tab().and_then(|t| Some((t.path()?, t.buf()?))) else {
+            return vec![];
+        };
+        let col = |(l, c): (usize, usize)| {
+            Pos::new(l, b.lines.get(l).map_or(0, |x| lsp::col_from16(&x.text, c)))
+        };
+        self.intel
+            .diags
+            .get(&key(path))
+            .into_iter()
+            .flatten()
+            .filter(|d| d.severity <= 2 && d.start.0 < range.end && d.end.0 >= range.start)
+            .map(|d| {
+                let (a, mut z) = (col(d.start), col(d.end));
+                if a == z {
+                    z.col += 1; // a point still gets a mark
+                }
+                (a, z, d.severity)
+            })
+            .collect()
+    }
+
+    /// Error and warning counts over the project, and what the server is busy with.
+    pub(crate) fn intel_status(&self) -> (usize, usize, Option<String>) {
+        let all = self.intel.diags.values().flatten();
+        let errors = all.clone().filter(|d| d.severity == 1).count();
+        let warnings = all.filter(|d| d.severity == 2).count();
+        let busy = self.intel.progress.values().next().cloned();
+        (errors, warnings, busy.or_else(|| self.intel.err.clone()))
+    }
+
+    /// The completion list, to hang under the cursor.
+    pub(crate) fn completion_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let list = self.completion_list();
+        let c = self.intel.completion.as_ref()?;
+        if list.is_empty() {
+            return None;
+        }
+        const SHOW: usize = 10;
+        let sel = c.sel.min(list.len() - 1);
+        let top = sel.saturating_sub(SHOW - 1);
+        Some(
+            div()
+                .id("completion")
+                .occlude()
+                .w(u(420.))
+                .p(u(4.))
+                .flex()
+                .flex_col()
+                .rounded(u(R_ROW))
+                .bg(rgba(OVERLAY))
+                .border_1()
+                .border_color(rgba(LINE_STRONG))
+                .shadow_md()
+                .font_family(CODE_FONT)
+                .text_size(u(SMALL_SIZE))
+                .children(
+                    list.iter()
+                        .enumerate()
+                        .skip(top)
+                        .take(SHOW)
+                        .map(|(row, &i)| {
+                            let it = &c.items[i];
+                            div()
+                                .id(("completion-item", i))
+                                .h(u(26.))
+                                .px(u(8.))
+                                .flex()
+                                .items_center()
+                                .gap(u(12.))
+                                .rounded(u(6.))
+                                .cursor_pointer()
+                                .when(row == sel, |d| d.bg(rgba(SELECT)))
+                                .hover(|d| d.bg(rgba(HOVER)))
+                                .child(clip(it.label.clone()).text_color(rgba(TEXT_STRONG)))
+                                .child(div().flex_1())
+                                .child(clip(it.detail.clone()).text_color(rgba(TEXT_3)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.accept_completion(i);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                )
+                        }),
+                ),
+        )
+        .map(IntoElement::into_any_element)
+    }
+
+    /// The hover card for row `row`, if the mouse rests there.
+    pub(crate) fn hover_card(&self, row: usize) -> Option<(Pos, AnyElement)> {
+        let h = self.intel.hover.as_ref()?;
+        if h.pos.row != row || (h.diags.is_empty() && h.blocks.is_empty()) {
+            return None;
+        }
+        let card = div()
+            .id("hover")
+            .occlude()
+            .max_w(u(560.))
+            .max_h(u(320.))
+            .overflow_y_scroll()
+            .p(u(10.))
+            .flex()
+            .flex_col()
+            .gap(u(8.))
+            .rounded(u(R_ROW))
+            .bg(rgba(OVERLAY))
+            .border_1()
+            .border_color(rgba(LINE_STRONG))
+            .shadow_md()
+            .font_family(UI_FONT)
+            .text_size(u(SMALL_SIZE))
+            .whitespace_normal()
+            .children(h.diags.iter().map(|(sev, m)| {
+                div()
+                    .flex()
+                    .gap(u(8.))
+                    .child(
+                        div()
+                            .mt(u(5.))
+                            .size(u(8.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(rgba(if *sev == 1 { DIAG_ERROR } else { DIAG_WARN })),
+                    )
+                    .child(div().text_color(rgba(TEXT)).child(m.clone()))
+            }))
+            .children(h.blocks.iter().map(|(code, t)| {
+                div()
+                    .when(*code, |d| d.font_family(CODE_FONT).text_color(rgba(CODE)))
+                    .when(!*code, |d| d.text_color(rgba(TEXT_2)))
+                    .children(t.lines().map(|l| div().child(l.to_string())))
+            }));
+        Some((h.pos, card.into_any_element()))
+    }
+
+    /// The box F2 opens.
+    pub(crate) fn rename_bar(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .absolute()
+            .top(u(8.))
+            .right(u(16.))
+            .w(u(360.))
+            .p(u(8.))
+            .flex()
+            .flex_col()
+            .gap(u(6.))
+            .rounded(u(R_CARD))
+            .bg(rgba(OVERLAY))
+            .border_1()
+            .border_color(rgba(LINE_STRONG))
+            .shadow_md()
+            .text_size(u(TINY_SIZE))
+            .text_color(rgba(TEXT_3))
+            .child("Rename symbol · Enter to rename everywhere, Esc to cancel")
+            .child(self.text_field("rename", Field::Rename, "New name", cx))
+    }
+}

@@ -36,6 +36,8 @@ pub const CLOSE_HOVER: u32 = 0xe81123ff;
 pub const GIT_ADDED: u32 = 0x81b88bff;
 pub const GIT_MODIFIED: u32 = 0xe2c08dff;
 pub const GIT_DELETED: u32 = 0xe5756bff;
+pub const DIAG_ERROR: u32 = 0xf14c4cff;
+pub const DIAG_WARN: u32 = 0xcca700ff;
 
 // Syntax (Cursor Dark)
 pub const SYN_KEYWORD: u32 = 0x83d6c5ff;

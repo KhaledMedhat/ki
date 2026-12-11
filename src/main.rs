@@ -3,7 +3,9 @@ mod caret;
 mod editor;
 mod fuzzy;
 mod git;
+mod intel;
 mod keymap;
+mod lsp;
 mod syntax;
 mod terminal;
 mod theme;
@@ -393,6 +395,7 @@ enum Field {
     Commit,
     Find,
     Replace,
+    Rename,
 }
 
 /// Find in files: per file, (row, byte column, line).
@@ -402,7 +405,7 @@ type Hits = Vec<(String, Vec<(usize, usize, String)>)>;
 #[rustfmt::skip]
 const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("File", &[Some(Cmd::OpenFolder), Some(Cmd::QuickOpen), None, Some(Cmd::Save), Some(Cmd::CloseTab), None, Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
-    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), None, Some(Cmd::Find), Some(Cmd::Replace)]),
+    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::GoToDefinition), Some(Cmd::Rename), Some(Cmd::Complete)]),
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
     ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::NewTerminal), Some(Cmd::CloseTerminal), Some(Cmd::CargoRun), None, Some(Cmd::ExternalTerminal)]),
     ("Help", &[Some(Cmd::Shortcuts), Some(Cmd::Palette)]),
@@ -488,6 +491,8 @@ struct Ki {
     term_ix: usize,
     /// The loop that takes in shell output is running.
     term_loop: bool,
+    /// rust-analyzer and what it found.
+    intel: intel::Intel,
 }
 
 /// A terminal tab that is not showing.
@@ -804,6 +809,7 @@ impl Ki {
             find_replace: false,
             find_case: false,
             side_drag: None,
+            intel: Default::default(),
         }
     }
 
@@ -817,6 +823,7 @@ impl Ki {
         self.tabs.clear();
         self.active = None;
         self.watcher = watch(&root);
+        self.intel = Default::default();
         self.root = root;
     }
 
@@ -985,7 +992,9 @@ impl Ki {
         match std::fs::write(&path, buf.text()) {
             Ok(()) => {
                 buf.mark_saved();
+                let path = path.clone();
                 self.status = Some(format!("Saved {name}").into());
+                self.lsp_saved(&path);
                 self.git = git::status(&self.root);
                 true
             }
@@ -1148,6 +1157,9 @@ impl Ki {
             Cmd::ShowSearch => self.show_panel(Panel::Search),
             Cmd::ShowGit => self.show_panel(Panel::Git),
             Cmd::ShowExtensions => self.show_panel(Panel::Extensions),
+            Cmd::GoToDefinition => self.go_to_definition(),
+            Cmd::Complete => self.request_completion(),
+            Cmd::Rename => self.start_rename(),
         }
         if matches!(cmd, Cmd::Cut | Cmd::Paste | Cmd::Undo | Cmd::Redo) {
             self.status = None;
@@ -1178,6 +1190,7 @@ impl Ki {
             Cmd::CloseTab => self.active.is_some(),
             Cmd::CloseTerminal => self.show_term,
             Cmd::Find | Cmd::Replace | Cmd::FindNext | Cmd::FindPrev => file,
+            Cmd::GoToDefinition | Cmd::Complete | Cmd::Rename => file,
             Cmd::Save
             | Cmd::Undo
             | Cmd::Redo
@@ -2228,6 +2241,7 @@ impl Ki {
             Field::Commit => &mut self.commit_msg,
             Field::Find => &mut self.find_query,
             Field::Replace => &mut self.find_with,
+            Field::Rename => &mut self.intel.rename_to,
         }
     }
 
@@ -2247,6 +2261,7 @@ impl Ki {
             Field::Commit => self.commit(),
             Field::Find => self.find_step(1, false),
             Field::Replace => self.replace_one(),
+            Field::Rename => self.do_rename(),
         }
     }
 
@@ -2389,6 +2404,7 @@ impl Ki {
     /// shortcuts from the keymap, then the shortcuts list or the editor.
     /// Unhandled presses that type a character go on to the input handler.
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_hover();
         let handled = if self.shortcuts.recording && self.on_shortcuts_tab() {
             self.record_key(ev);
             true
@@ -2562,6 +2578,10 @@ impl Ki {
     fn editor_key(&mut self, ev: &KeyDownEvent) -> bool {
         let ks = &ev.keystroke;
         let (shift, ctrl) = (ks.modifiers.shift, ks.modifiers.control);
+        if !ctrl && self.completion_key(ks.key.as_str()) {
+            self.reveal_cursor();
+            return true;
+        }
         if ks.key == "escape" && self.find {
             self.close_find();
             return true;
@@ -2596,6 +2616,7 @@ impl Ki {
         if b.dirty() {
             self.status = None;
         }
+        self.follow_completion();
         self.reveal_cursor();
         true
     }
@@ -2717,10 +2738,17 @@ impl Ki {
 
     fn code_mouse_down(&mut self, row: usize, ev: &MouseDownEvent, window: &Window) {
         self.field = None;
+        self.hide_hover();
+        self.intel_close_completion();
         let Some(p) = self.code_pos(row, ev.position.x, window) else {
             return;
         };
         let b = self.buf_mut().unwrap();
+        if ev.modifiers.control && ev.click_count == 1 {
+            b.move_to(p, false);
+            self.go_to_definition();
+            return;
+        }
         match ev.click_count {
             2 => b.select_word(p),
             3 => {
@@ -3244,6 +3272,7 @@ impl Ki {
             Field::Commit => self.commit_msg.clone(),
             Field::Find => self.find_query.clone(),
             Field::Replace => self.find_with.clone(),
+            Field::Rename => self.intel.rename_to.clone(),
         };
         let empty = value.is_empty();
         div()
@@ -4079,6 +4108,7 @@ impl Ki {
                         let (cw, gw, h) = (this.cw, u(GUTTER_W), t.hscroll);
                         let sel = b.sel();
                         // ponytail: finds every match on each paint; cache per edit if big files lag.
+                        let diags = this.row_diags(&range);
                         let matches: Vec<(Pos, Pos)> = this
                             .find_matches()
                             .into_iter()
@@ -4149,6 +4179,45 @@ impl Ki {
                                             .with_highlights(l.highlights.clone()),
                                     )
                                     .children(
+                                        diags
+                                            .iter()
+                                            .flat_map(|&(a, z, sev)| {
+                                                span(ix, l, (a, z)).into_iter().map(move |r| {
+                                                    band(r).bottom(u(1.)).h(px(2.)).bg(rgba(
+                                                        if sev == 1 {
+                                                            DIAG_ERROR
+                                                        } else {
+                                                            DIAG_WARN
+                                                        },
+                                                    ))
+                                                })
+                                            })
+                                            .collect::<Vec<_>>(),
+                                    )
+                                    .when_some(
+                                        on.then(|| this.completion_card(cx)).flatten(),
+                                        |d, card| {
+                                            let x = caret(window, l).x(l.dbyte(b.cur.col));
+                                            d.child(
+                                                div().absolute().left(x).top(u(CODE_LINE)).child(
+                                                    deferred(
+                                                        anchored().snap_to_window().child(card),
+                                                    )
+                                                    .with_priority(2),
+                                                ),
+                                            )
+                                        },
+                                    )
+                                    .when_some(this.hover_card(ix), |d, (p, card)| {
+                                        let x = caret(window, l).x(l.dbyte(p.col));
+                                        d.child(
+                                            div().absolute().left(x).top(u(CODE_LINE)).child(
+                                                deferred(anchored().snap_to_window().child(card))
+                                                    .with_priority(2),
+                                            ),
+                                        )
+                                    })
+                                    .children(
                                         b.marked
                                             .map_or(vec![], |r| span(ix, l, r))
                                             .into_iter()
@@ -4206,6 +4275,8 @@ impl Ki {
                                             if this.dragging {
                                                 this.code_mouse_drag(ix, ev, window);
                                                 cx.notify();
+                                            } else if this.hover_move(ix, ev.position.x, window) {
+                                                cx.notify();
                                             }
                                         },
                                     ))
@@ -4247,6 +4318,9 @@ impl Ki {
                     })),
             )
             .when(self.find, |d| d.child(self.find_bar(cx)))
+            .when(self.field == Some(Field::Rename), |d| {
+                d.child(self.rename_bar(cx))
+            })
             .into_any_element()
     }
 
@@ -4647,6 +4721,25 @@ impl Ki {
                 d.child(item().child(icon_sized("git-branch", TEXT_3, 14.)).child(b))
             })
             .child(div().flex_1())
+            .map(|d| {
+                let (errors, warnings, busy) = self.intel_status();
+                d.when_some(busy, |d, b| d.child(clip(b)))
+                    .when(errors + warnings > 0, |d| {
+                        d.child(
+                            item()
+                                .child(div().size(u(7.)).rounded_full().bg(rgba(DIAG_ERROR)))
+                                .child(errors.to_string())
+                                .child(
+                                    div()
+                                        .ml(u(6.))
+                                        .size(u(7.))
+                                        .rounded_full()
+                                        .bg(rgba(DIAG_WARN)),
+                                )
+                                .child(warnings.to_string()),
+                        )
+                    })
+            })
             .when(zoom() != 100, |d| d.child(format!("Zoom {}%", zoom())))
             .when_some(self.status.clone(), |d, s| d.child(clip(s)))
             .when_some(
@@ -5199,8 +5292,12 @@ impl EntityInputHandler for Ki {
                     return;
                 }
                 let Some(b) = self.buf_mut() else { return };
-                b.input(range, text, select.is_some(), select);
+                let composing = select.is_some();
+                b.input(range, text, composing, select);
                 self.status = None;
+                if !composing {
+                    self.after_typing(text);
+                }
                 self.reveal_cursor();
             }
         }
@@ -5261,6 +5358,7 @@ impl Render for Ki {
         if std::mem::take(&mut self.reveal_h) {
             self.reveal_cursor_h(window);
         }
+        self.ensure_lsp(cx);
         div()
             .track_focus(&self.focus)
             .key_context("Ki")

@@ -1,0 +1,508 @@
+//! A small language-server client (JSON-RPC over stdio), used for rust-analyzer.
+//! Requests carry an id; replies and server notifications come back through `poll`.
+
+use std::{
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc,
+};
+
+use serde_json::{Value, json};
+
+pub enum Msg {
+    Reply { id: u64, result: Value },
+    Note { method: String, params: Value },
+}
+
+pub struct Client {
+    child: Child,
+    stdin: ChildStdin,
+    rx: mpsc::Receiver<Value>,
+    next_id: u64,
+    pub ready: bool,
+    /// Requests sent before the server finished starting.
+    queued: Vec<Value>,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+impl Client {
+    /// Starts `program` for the folder `root` and asks it to initialize.
+    pub fn start(program: &str, root: &Path) -> Result<Self, String> {
+        let mut cmd = Command::new(program);
+        cmd.current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // no console window
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("{program}: {e}"))?;
+        let stdin = child.stdin.take().ok_or("no stdin")?;
+        let stdout = child.stdout.take().ok_or("no stdout")?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(stdout);
+            while let Some(v) = read_message(&mut r) {
+                if tx.send(v).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut c = Self {
+            child,
+            stdin,
+            rx,
+            next_id: 1,
+            ready: false,
+            queued: vec![],
+        };
+        let uri = uri(root);
+        c.send(&json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "processId": std::process::id(),
+                "rootUri": uri,
+                "workspaceFolders": [{ "uri": uri, "name": "root" }],
+                "capabilities": {
+                    "window": { "workDoneProgress": true },
+                    "textDocument": {
+                        "synchronization": { "didSave": true },
+                        "completion": { "completionItem": { "snippetSupport": false } },
+                        "hover": { "contentFormat": ["markdown", "plaintext"] },
+                        "definition": {},
+                        "rename": { "prepareSupport": false },
+                        "publishDiagnostics": {}
+                    },
+                    "workspace": { "workspaceEdit": { "documentChanges": true } }
+                }
+            }
+        }));
+        Ok(c)
+    }
+
+    fn send(&mut self, v: &Value) {
+        let body = v.to_string();
+        let _ = write!(self.stdin, "Content-Length: {}\r\n\r\n{body}", body.len());
+        let _ = self.stdin.flush();
+    }
+
+    /// Sends a request; its reply comes back from `poll` with the returned id.
+    pub fn request(&mut self, method: &str, params: Value) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let v = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        if self.ready {
+            self.send(&v);
+        } else {
+            self.queued.push(v);
+        }
+        id
+    }
+
+    pub fn notify(&mut self, method: &str, params: Value) {
+        let v = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        if self.ready {
+            self.send(&v);
+        } else {
+            self.queued.push(v);
+        }
+    }
+
+    /// What arrived since the last call. Answers the server's own requests.
+    pub fn poll(&mut self) -> Vec<Msg> {
+        let mut out = vec![];
+        while let Ok(v) = self.rx.try_recv() {
+            let id = v.get("id").and_then(Value::as_u64);
+            match (id, v.get("method").and_then(Value::as_str)) {
+                // the server asks something: settings, progress tokens. "Nothing" works.
+                (_, Some(method)) if v.get("id").is_some() => {
+                    let n = v["params"]["items"].as_array().map_or(0, Vec::len);
+                    let result = if method == "workspace/configuration" {
+                        Value::Array(vec![Value::Null; n])
+                    } else {
+                        Value::Null
+                    };
+                    self.send(&json!({ "jsonrpc": "2.0", "id": v["id"], "result": result }));
+                }
+                (_, Some(method)) => out.push(Msg::Note {
+                    method: method.to_string(),
+                    params: v["params"].clone(),
+                }),
+                (Some(0), None) => {
+                    self.ready = true;
+                    self.send(&json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
+                    for q in std::mem::take(&mut self.queued) {
+                        self.send(&q);
+                    }
+                }
+                (Some(id), None) => out.push(Msg::Reply {
+                    id,
+                    result: v.get("result").cloned().unwrap_or(Value::Null),
+                }),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// False once the server has stopped.
+    pub fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+/// One message: `Content-Length` headers, a blank line, then that many bytes of JSON.
+fn read_message(r: &mut impl BufRead) -> Option<Value> {
+    let mut len = None;
+    loop {
+        let mut line = String::new();
+        if r.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(n) = line.strip_prefix("Content-Length:") {
+            len = n.trim().parse().ok();
+        }
+    }
+    let mut body = vec![0; len?];
+    r.read_exact(&mut body).ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+// ---------- files and positions ----------
+
+/// `file:///D:/a%20b/c.rs` for `D:\a b\c.rs`.
+pub fn uri(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::from(if s.starts_with('/') {
+        "file://"
+    } else {
+        "file:///"
+    });
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' | b':' => {
+                out.push(b as char)
+            }
+            _ => out += &format!("%{b:02X}"),
+        }
+    }
+    out
+}
+
+pub fn path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let bytes = rest.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(b) = rest
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let s = String::from_utf8(out).ok()?;
+    // "/D:/x" on Windows
+    let s = match s.as_bytes() {
+        [b'/', _, b':', ..] => &s[1..],
+        _ => &s,
+    };
+    Some(PathBuf::from(s.replace('/', std::path::MAIN_SEPARATOR_STR)))
+}
+
+/// The same file? Windows paths ignore case, and servers lowercase drive letters.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    file_key(a) == file_key(b)
+}
+
+/// A path spelled one way: lowercase, backslashes on Windows.
+pub fn file_key(p: &Path) -> String {
+    let s = p.to_string_lossy().to_lowercase();
+    if cfg!(windows) {
+        s.replace('/', "\\")
+    } else {
+        s
+    }
+}
+
+/// UTF-16 column of char column `col` in `line`.
+pub fn col16(line: &str, col: usize) -> usize {
+    line.chars().take(col).map(char::len_utf16).sum()
+}
+
+/// Char column of UTF-16 column `c16` in `line`.
+pub fn col_from16(line: &str, c16: usize) -> usize {
+    let mut n = 0;
+    for (i, c) in line.chars().enumerate() {
+        if n >= c16 {
+            return i;
+        }
+        n += c.len_utf16();
+    }
+    line.chars().count()
+}
+
+/// `{line, character}` from a JSON position.
+pub fn pos(v: &Value) -> (usize, usize) {
+    (
+        v["line"].as_u64().unwrap_or(0) as usize,
+        v["character"].as_u64().unwrap_or(0) as usize,
+    )
+}
+
+/// Hover text in blocks: (is code, text). Markdown fences and rules are dropped.
+pub fn hover_blocks(result: &Value) -> Vec<(bool, String)> {
+    fn part(v: &Value) -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            Value::Object(o) => o.get("value").and_then(Value::as_str).unwrap_or("").into(),
+            Value::Array(a) => a.iter().map(part).collect::<Vec<_>>().join("\n\n"),
+            _ => String::new(),
+        }
+    }
+    let (mut out, mut cur, mut code) = (vec![], String::new(), false);
+    let mut push = |cur: &mut String, code: bool| {
+        let t = cur.trim();
+        if !t.is_empty() {
+            out.push((code, t.to_string()));
+        }
+        cur.clear();
+    };
+    for l in part(&result["contents"]).lines() {
+        if l.trim_start().starts_with("```") {
+            push(&mut cur, code);
+            code = !code;
+        } else if !code && l.trim() == "---" {
+            push(&mut cur, code);
+        } else {
+            cur.push_str(l);
+            cur.push('\n');
+        }
+    }
+    push(&mut cur, code);
+    out
+}
+
+/// The edits of a WorkspaceEdit per file: (range start, range end, new text), positions
+/// as (line, UTF-16 column).
+pub type Edits = Vec<((usize, usize), (usize, usize), String)>;
+
+pub fn workspace_edits(v: &Value) -> Vec<(PathBuf, Edits)> {
+    let edits = |a: &Value| -> Edits {
+        a.as_array()
+            .into_iter()
+            .flatten()
+            .map(|e| {
+                (
+                    pos(&e["range"]["start"]),
+                    pos(&e["range"]["end"]),
+                    e["newText"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    };
+    let mut out = vec![];
+    if let Some(changes) = v["changes"].as_object() {
+        for (u, e) in changes {
+            if let Some(p) = path(u) {
+                out.push((p, edits(e)));
+            }
+        }
+    }
+    for d in v["documentChanges"].as_array().into_iter().flatten() {
+        if let Some(p) = d["textDocument"]["uri"].as_str().and_then(path) {
+            out.push((p, edits(&d["edits"])));
+        }
+    }
+    out
+}
+
+/// Applies edits (line, UTF-16 column) to `text`, last first so positions stay valid.
+pub fn apply_edits(text: &str, edits: &Edits) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let offset = |(l, c): (usize, usize)| -> usize {
+        let before: usize = lines.iter().take(l).map(|x| x.len() + 1).sum();
+        let line = lines.get(l).copied().unwrap_or("");
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let col = col_from16(line, c);
+        (before + line.char_indices().nth(col).map_or(line.len(), |(i, _)| i)).min(text.len())
+    };
+    let mut spans: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|(a, b, t)| (offset(*a), offset(*b), t.as_str()))
+        .collect();
+    spans.sort_by_key(|s| std::cmp::Reverse(s.0));
+    let mut out = text.to_string();
+    for (a, b, t) in spans {
+        out.replace_range(a..b.max(a), t);
+    }
+    out
+}
+
+/// A problem the server found; columns are UTF-16.
+pub struct Diag {
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+    /// 1 error, 2 warning, 3 information, 4 hint.
+    pub severity: u8,
+    pub message: String,
+}
+
+/// The file and problems of a publishDiagnostics notification.
+pub fn diagnostics(params: &Value) -> Option<(PathBuf, Vec<Diag>)> {
+    let p = path(params["uri"].as_str()?)?;
+    let d = params["diagnostics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| Diag {
+            start: pos(&d["range"]["start"]),
+            end: pos(&d["range"]["end"]),
+            severity: d["severity"].as_u64().unwrap_or(1) as u8,
+            message: d["message"].as_str().unwrap_or("").to_string(),
+        })
+        .collect();
+    Some((p, d))
+}
+
+pub struct Item {
+    pub label: String,
+    pub detail: String,
+    pub insert: String,
+    pub filter: String,
+}
+
+/// Completion items, in the server's order.
+pub fn completion_items(result: &Value) -> Vec<Item> {
+    let list = result.as_array().or_else(|| result["items"].as_array());
+    let mut v: Vec<(String, Item)> = list
+        .into_iter()
+        .flatten()
+        .map(|i| {
+            let label = i["label"].as_str().unwrap_or("").to_string();
+            let s = |k: &str| i[k].as_str().map(str::to_string);
+            let insert = i["textEdit"]["newText"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| s("insertText"))
+                .unwrap_or_else(|| label.clone());
+            let item = Item {
+                detail: s("detail").unwrap_or_default(),
+                filter: s("filterText").unwrap_or_else(|| label.clone()),
+                insert,
+                label,
+            };
+            (s("sortText").unwrap_or_else(|| item.label.clone()), item)
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v.into_iter().map(|x| x.1).collect()
+}
+
+/// The first place of a definition reply (Location, Location[] or LocationLink[]).
+pub fn location(result: &Value) -> Option<(PathBuf, (usize, usize))> {
+    let l = result.as_array().map_or(Some(result), |a| a.first())?;
+    let u = l["uri"].as_str().or(l["targetUri"].as_str())?;
+    let r = if l["range"].is_object() {
+        &l["range"]
+    } else {
+        &l["targetSelectionRange"]
+    };
+    Some((path(u)?, pos(&r["start"])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framing_round_trip() {
+        let body = r#"{"jsonrpc":"2.0","id":3,"result":null}"#;
+        let raw = format!(
+            "Content-Length: {}\r\n\r\n{body}Content-Length: 2\r\n\r\n{{}}",
+            body.len()
+        );
+        let mut r = BufReader::new(raw.as_bytes());
+        assert_eq!(read_message(&mut r).unwrap()["id"], 3);
+        assert!(read_message(&mut r).unwrap().is_object());
+        assert!(read_message(&mut r).is_none());
+    }
+
+    #[test]
+    fn uris_and_paths() {
+        let p = Path::new(r"D:\My Projects\ki\src\main.rs");
+        let u = uri(p);
+        assert_eq!(u, "file:///D:/My%20Projects/ki/src/main.rs");
+        assert!(same_file(&path(&u).unwrap(), p));
+        assert!(same_file(
+            &path("file:///d%3A/My%20Projects/ki/src/main.rs").unwrap(),
+            p
+        ));
+    }
+
+    #[test]
+    fn utf16_columns() {
+        let l = "a😀b";
+        assert_eq!(col16(l, 2), 3);
+        assert_eq!(col_from16(l, 3), 2);
+        assert_eq!(col_from16(l, 99), 3);
+    }
+
+    #[test]
+    fn edits_apply_back_to_front() {
+        let e: Edits = vec![
+            ((0, 4), (0, 7), "bar".into()),
+            ((1, 0), (1, 3), "bar".into()),
+        ];
+        assert_eq!(
+            apply_edits("let foo = 1;\nfoo + 1", &e),
+            "let bar = 1;\nbar + 1"
+        );
+    }
+
+    #[test]
+    fn hover_markdown_becomes_plain() {
+        let v = json!({ "contents": { "kind": "markdown", "value": "```rust
+fn main()
+```
+---
+Docs" } });
+        assert_eq!(
+            hover_blocks(&v),
+            vec![(true, "fn main()".into()), (false, "Docs".into())]
+        );
+    }
+
+    #[test]
+    fn completions_and_locations() {
+        let v = json!({ "items": [
+            { "label": "push", "sortText": "b", "textEdit": { "newText": "push" } },
+            { "label": "pop", "sortText": "a", "detail": "fn pop()" }
+        ] });
+        let items = completion_items(&v);
+        assert_eq!(items[0].label, "pop");
+        assert_eq!(items[1].insert, "push");
+        let l = json!([{ "targetUri": "file:///D:/a.rs", "targetSelectionRange": { "start": { "line": 3, "character": 4 } } }]);
+        assert_eq!(location(&l).unwrap().1, (3, 4));
+        let d = json!({ "uri": "file:///D:/a.rs", "diagnostics": [{ "range": { "start": { "line": 1, "character": 2 }, "end": { "line": 1, "character": 5 } }, "severity": 2, "message": "unused" }] });
+        assert_eq!(diagnostics(&d).unwrap().1[0].severity, 2);
+    }
+}
