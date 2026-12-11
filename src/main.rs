@@ -3698,7 +3698,7 @@ impl Ki {
                     .when(me, |d| d.bg(rgba(SELECT)))
                     .child(
                         div()
-                            .size(u(24.))
+                            .size(u(20.))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -3709,7 +3709,7 @@ impl Ki {
                             .child(icon_sized(
                                 "circle-user",
                                 if me { TEXT_STRONG } else { TEXT_2 },
-                                16.,
+                                14.,
                             )),
                     )
                     .tooltip(tip(who, None))
@@ -4252,8 +4252,8 @@ impl Ki {
             div()
                 .id(id)
                 .relative()
-                .h(u(34.))
-                .flex_1()
+                .size(u(32.))
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4268,21 +4268,23 @@ impl Ki {
                     cx.notify();
                 }))
         };
+        // A circle for one digit; a pill only when the number needs it.
         let badge = div()
             .absolute()
-            .top(u(1.))
-            .left(u(32.))
-            .min_w(u(16.))
+            .top(u(-4.))
+            .right(u(-6.))
             .h(u(16.))
-            .px(u(4.))
+            .when(changes < 10, |d| d.w(u(16.)))
+            .when(changes >= 10, |d| d.px(u(4.)))
             .flex()
             .items_center()
             .justify_center()
             .rounded_full()
-            .border_2()
+            .border_1()
             .border_color(rgba(OVERLAY))
             .bg(rgba(FOCUS))
-            .text_size(u(10.))
+            .text_size(u(9.))
+            .line_height(u(9.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgba(0x0b0b0bff))
             .child(if changes > 99 {
@@ -4295,7 +4297,7 @@ impl Ki {
                 .h(u(44.))
                 .flex()
                 .items_center()
-                .gap(u(2.))
+                .justify_around()
                 .px(u(4.))
                 .rounded(u(10.))
                 .bg(rgba(OVERLAY))
@@ -4702,7 +4704,7 @@ impl Ki {
                                             )
                                         },
                                     )
-                                    .when_some(this.hover_card(ix), |d, (p, card)| {
+                                    .when_some(this.hover_card(ix, cx), |d, (p, card)| {
                                         let x = caret(window, l).x(l.dbyte(p.col));
                                         d.child(
                                             div().absolute().left(x).top(u(code_line())).child(

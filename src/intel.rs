@@ -59,6 +59,10 @@ pub struct Intel {
     /// Where the mouse rests, since when, and whether hover was asked for.
     hover_at: Option<(Pos, Instant, bool)>,
     hover: Option<Hover>,
+    /// The mouse is on the card (it stays while there, so it can be scrolled).
+    hover_inside: bool,
+    /// When the mouse left the card's word; the card goes after a short grace.
+    hover_leave: Option<Instant>,
     completion: Option<Completion>,
     complete_id: (&'static str, u64),
     pub rename_to: String,
@@ -158,8 +162,20 @@ impl Ki {
         for (name, m) in msgs {
             self.lsp_msg(name, m);
         }
+        if self.intel.hover.is_some()
+            && !self.intel.hover_inside
+            && self
+                .intel
+                .hover_leave
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(350))
+        {
+            self.intel.hover = None;
+            self.intel.hover_leave = None;
+            changed = true;
+        }
         if let Some((p, t, false)) = self.intel.hover_at
             && t.elapsed() >= Duration::from_millis(450)
+            && !self.intel.hover_inside
         {
             self.intel.hover_at = Some((p, t, true));
             changed |= self.request_hover(p);
@@ -406,6 +422,7 @@ impl Ki {
         {
             return false;
         }
+        self.intel.hover_leave = None;
         self.intel.hover = Some(Hover {
             pos: p,
             diags,
@@ -439,16 +456,19 @@ impl Ki {
         if !self.active_served() || !self.settings.on(settings::Key::Hover) {
             return false;
         }
-        let Some(p) = self.code_pos(row, x, window) else {
-            return false;
-        };
-        if let Some((h, ..)) = self.intel.hover_at
+        let p = self.code_pos(row, x, window);
+        if let (Some(p), Some((h, ..))) = (p, self.intel.hover_at)
             && self.same_word(h, p)
         {
+            self.intel.hover_leave = None;
             return false;
         }
-        self.intel.hover_at = Some((p, Instant::now(), false));
-        self.intel.hover.take().is_some()
+        // Off the word: the card lingers a moment, so the mouse can reach it.
+        if self.intel.hover.is_some() && self.intel.hover_leave.is_none() {
+            self.intel.hover_leave = Some(Instant::now());
+        }
+        self.intel.hover_at = p.map(|p| (p, Instant::now(), false));
+        false
     }
 
     /// Both positions inside one identifier (or the very same spot).
@@ -470,6 +490,8 @@ impl Ki {
     pub(crate) fn hide_hover(&mut self) {
         self.intel.hover = None;
         self.intel.hover_at = None;
+        self.intel.hover_inside = false;
+        self.intel.hover_leave = None;
     }
 
     // ---------- completion ----------
@@ -784,7 +806,11 @@ impl Ki {
     }
 
     /// The hover card for row `row`, if the mouse rests there.
-    pub(crate) fn hover_card(&self, row: usize) -> Option<(Pos, AnyElement)> {
+    pub(crate) fn hover_card(
+        &self,
+        row: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<(Pos, AnyElement)> {
         let h = self.intel.hover.as_ref()?;
         if h.pos.row != row || (h.diags.is_empty() && h.blocks.is_empty()) {
             return None;
@@ -792,6 +818,16 @@ impl Ki {
         let card = div()
             .id("hover")
             .occlude()
+            .cursor_default()
+            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                this.intel.hover_inside = *inside;
+                if !*inside {
+                    this.intel.hover_leave = Some(Instant::now());
+                }
+                cx.notify();
+            }))
+            // Clicks and drags inside stay in the card (scrollbar, reading).
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .max_w(u(560.))
             .max_h(u(320.))
             .overflow_y_scroll()
