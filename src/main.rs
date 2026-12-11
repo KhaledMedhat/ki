@@ -22,8 +22,8 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, Point, PromptLevel,
     ScrollEvent, ScrollHandle, ScrollStrategy, ShapedLine, SharedString, Stateful, StyledText, Svg,
     TextRun, TitlebarOptions, UTF16Selection, UniformListScrollHandle, Window, WindowBounds,
-    WindowControlArea, WindowOptions, canvas, div, font, point, prelude::*, px, rgba, size, svg,
-    uniform_list,
+    WindowControlArea, WindowOptions, anchored, canvas, deferred, div, font, point, prelude::*, px,
+    rgba, size, svg, uniform_list,
 };
 use gpui_platform::application;
 use keymap::{COMMANDS, Cmd, Keymap};
@@ -227,9 +227,29 @@ impl Tab {
 #[derive(PartialEq)]
 enum Popover {
     None,
-    Project { sel: usize },
-    QuickOpen { query: String, sel: usize },
+    Project {
+        sel: usize,
+    },
+    QuickOpen {
+        query: String,
+        sel: usize,
+    },
+    /// A menu from the menu bar, by index into MENUS.
+    Menu {
+        menu: usize,
+        sel: usize,
+    },
 }
+
+/// The menu bar. `None` draws a separator.
+#[rustfmt::skip]
+const MENUS: &[(&str, &[Option<Cmd>])] = &[
+    ("File", &[Some(Cmd::OpenFolder), Some(Cmd::QuickOpen), None, Some(Cmd::Save), Some(Cmd::CloseTab), None, Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
+    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll)]),
+    ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
+    ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::CargoRun)]),
+    ("Help", &[Some(Cmd::Shortcuts), Some(Cmd::Palette)]),
+];
 
 /// State of the Keyboard shortcuts tab.
 #[derive(Default)]
@@ -669,6 +689,9 @@ impl Ki {
             Cmd::Undo => self.buf_mut().map_or((), Buffer::undo),
             Cmd::Redo => self.buf_mut().map_or((), Buffer::redo),
             Cmd::SelectAll => self.buf_mut().map_or((), Buffer::select_all),
+            Cmd::Quit => {
+                self.guard_unsaved(None, window, cx, |_, window, _| window.remove_window())
+            }
         }
         if matches!(cmd, Cmd::Cut | Cmd::Paste | Cmd::Undo | Cmd::Redo) {
             self.status = None;
@@ -689,6 +712,42 @@ impl Ki {
             .take(MAX_RESULTS)
             .map(|(_, f, p)| (f.clone(), p))
             .collect()
+    }
+
+    /// Whether a command can do anything right now (menus grey out the rest).
+    fn enabled(&self, cmd: Cmd) -> bool {
+        let file = self.active_tab().is_some_and(|t| t.buf().is_some());
+        match cmd {
+            Cmd::CargoRun => self.root.join("Cargo.toml").exists(),
+            Cmd::CloseTab => self.active.is_some(),
+            Cmd::Save
+            | Cmd::Undo
+            | Cmd::Redo
+            | Cmd::Cut
+            | Cmd::Copy
+            | Cmd::Paste
+            | Cmd::SelectAll => file,
+            _ => true,
+        }
+    }
+
+    /// Next enabled item of a menu from `from`, stepping by `dir` (+1 or -1) and wrapping.
+    fn menu_step(&self, menu: usize, from: usize, dir: isize) -> usize {
+        let items = MENUS[menu].1;
+        let n = items.len() as isize;
+        let mut i = from as isize;
+        for _ in 0..n {
+            i = (i + dir).rem_euclid(n);
+            if items[i as usize].is_some_and(|c| self.enabled(c)) {
+                return i as usize;
+            }
+        }
+        from
+    }
+
+    fn open_menu(&mut self, menu: usize) {
+        let first = self.menu_step(menu, MENUS[menu].1.len() - 1, 1);
+        self.popover = Popover::Menu { menu, sel: first };
     }
 
     /// Commands matching what follows the palette's ">", in list order until something is typed.
@@ -787,8 +846,45 @@ impl Ki {
             self.popover = Popover::None;
             return true;
         }
+        if let Popover::Menu { menu, sel } = self.popover {
+            let n = MENUS.len();
+            match key {
+                "down" => {
+                    self.popover = Popover::Menu {
+                        menu,
+                        sel: self.menu_step(menu, sel, 1),
+                    }
+                }
+                "up" => {
+                    self.popover = Popover::Menu {
+                        menu,
+                        sel: self.menu_step(menu, sel, -1),
+                    }
+                }
+                "left" => self.open_menu((menu + n - 1) % n),
+                "right" => self.open_menu((menu + 1) % n),
+                "enter" | "space" => {
+                    if let Some(cmd) = MENUS[menu].1[sel].filter(|&c| self.enabled(c)) {
+                        self.run(cmd, window, cx);
+                    }
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        // Alt and a menu's first letter opens it (Alt F for File).
+        let m = &ev.keystroke.modifiers;
+        if m.alt && !m.control && !m.shift && self.popover == Popover::None {
+            if let Some(i) = MENUS
+                .iter()
+                .position(|(name, _)| name[..1].eq_ignore_ascii_case(key))
+            {
+                self.open_menu(i);
+                return true;
+            }
+        }
         let len = match &self.popover {
-            Popover::None => return false,
+            Popover::None | Popover::Menu { .. } => return false,
             Popover::Project { .. } => self.project_items().len(),
             Popover::QuickOpen { query, .. } => match query.strip_prefix('>') {
                 Some(q) => self.palette_results(q).len(),
@@ -844,7 +940,7 @@ impl Ki {
                         self.open(path);
                     }
                 }
-                Popover::None => {}
+                Popover::None | Popover::Menu { .. } => {}
             }
         }
         true
@@ -1376,6 +1472,8 @@ impl Ki {
                     )),
                 )
             })
+            .child(self.menu_bar(cx))
+            .child(div().w_px().h(u(16.)).mx(u(6.)).bg(rgba(LINE)))
             .children(crumbs.into_iter().enumerate().flat_map(move |(i, c)| {
                 let last = i + 1 == n;
                 let mut v = vec![
@@ -1421,6 +1519,126 @@ impl Ki {
             .child(control("win-min", "minus", WindowControlArea::Min, false))
             .child(control("win-max", "square", WindowControlArea::Max, false))
             .child(control("win-close", "x", WindowControlArea::Close, true))
+    }
+
+    fn menu_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = match self.popover {
+            Popover::Menu { menu, sel } => Some((menu, sel)),
+            _ => None,
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .children(MENUS.iter().enumerate().map(|(i, (name, items))| {
+                let this_open = open.is_some_and(|o| o.0 == i);
+                div()
+                .relative()
+                .child(
+                    div()
+                        .id(ElementId::NamedInteger("menu".into(), i as u64))
+                        .h(u(28.))
+                        .px(u(8.))
+                        .flex()
+                        .items_center()
+                        .rounded(u(R_ROW))
+                        .text_color(rgba(if this_open { TEXT_STRONG } else { TEXT_2 }))
+                        .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT_STRONG)))
+                        .when(this_open, |d| d.bg(rgba(SELECT)))
+                        .child(*name)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if this_open {
+                                    this.popover = Popover::None;
+                                } else {
+                                    this.open_menu(i);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        // With one menu open, pointing at another title opens that one.
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered
+                                && matches!(this.popover, Popover::Menu { menu, .. } if menu != i)
+                            {
+                                this.open_menu(i);
+                                cx.notify();
+                            }
+                        })),
+                )
+                .when_some(open.filter(|o| o.0 == i), |d, (_, sel)| {
+                    d.child(
+                        div().absolute().top(u(32.)).left_0().child(deferred(
+                            anchored()
+                                .snap_to_window()
+                                .child(self.menu_card(i, items, sel, cx)),
+                        )),
+                    )
+                })
+            }))
+    }
+
+    fn menu_card(
+        &self,
+        menu: usize,
+        items: &[Option<Cmd>],
+        sel: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        Self::popover_card()
+            .relative()
+            .id("menu-card")
+            .min_w(u(280.))
+            .p(u(6.))
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                // A click on another title has already switched menus; leave that one open.
+                if matches!(this.popover, Popover::Menu { menu: m, .. } if m == menu) {
+                    this.popover = Popover::None;
+                    cx.notify();
+                }
+            }))
+            .children(items.iter().enumerate().map(|(i, item)| {
+                match *item {
+                    None => div()
+                        .h_px()
+                        .mx(u(4.))
+                        .my(u(6.))
+                        .bg(rgba(LINE))
+                        .into_any_element(),
+                    Some(cmd) => {
+                        let on = self.enabled(cmd);
+                        let label = COMMANDS.iter().find(|c| c.0 == cmd).map_or("", |c| c.2);
+                        div()
+                            .id(ElementId::NamedInteger("menu-item".into(), i as u64))
+                            .h(u(32.))
+                            .px(u(10.))
+                            .flex()
+                            .items_center()
+                            .gap(u(24.))
+                            .rounded(u(R_ROW))
+                            .text_color(rgba(if !on {
+                                TEXT_3
+                            } else if i == sel {
+                                TEXT_STRONG
+                            } else {
+                                TEXT
+                            }))
+                            .when(on, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(rgba(HOVER)))
+                                    .when(i == sel, |d| d.bg(rgba(SELECT)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.run(cmd, window, cx);
+                                        cx.notify();
+                                    }))
+                            })
+                            .child(clip(label).flex_1())
+                            .children(self.hint(cmd))
+                            .into_any_element()
+                    }
+                }
+            }))
     }
 
     fn tabs_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1736,141 +1954,161 @@ impl Ki {
                 }),
             )
         };
-        let rows = COMMANDS.iter().enumerate().map(|(i, &(cmd, _, label, _))| {
-            let selected = i == ui.sel;
-            let recording = selected && ui.recording;
-            let keys = self.keymap.get(cmd);
-            let reveal = move |d: Stateful<Div>| {
-                d.when(!selected, |d| {
-                    d.invisible().group_hover("sc-row", |s| s.visible())
-                })
-            };
-            let cell = if recording {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(10.))
-                    .child(
-                        div()
-                            .h(u(30.))
-                            .px(u(8.))
-                            .flex()
-                            .items_center()
-                            .rounded(u(R_ROW))
-                            .border_1()
-                            .border_color(rgba(FOCUS))
-                            .text_color(rgba(TEXT_STRONG))
-                            .map(|d| {
-                                if ui.keys.is_empty() {
-                                    d.child("Press keys")
+        let rows = COMMANDS
+            .iter()
+            .enumerate()
+            .map(|(i, &(cmd, _, label, _, about))| {
+                let selected = i == ui.sel;
+                let recording = selected && ui.recording;
+                let keys = self.keymap.get(cmd);
+                let reveal = move |d: Stateful<Div>| {
+                    d.when(!selected, |d| {
+                        d.invisible().group_hover("sc-row", |s| s.visible())
+                    })
+                };
+                let cell = if recording {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(u(10.))
+                        .child(
+                            div()
+                                .h(u(30.))
+                                .px(u(8.))
+                                .flex()
+                                .items_center()
+                                .rounded(u(R_ROW))
+                                .border_1()
+                                .border_color(rgba(FOCUS))
+                                .text_color(rgba(TEXT_STRONG))
+                                .map(|d| {
+                                    if ui.keys.is_empty() {
+                                        d.child("Press keys")
+                                    } else {
+                                        d.child(caps(&ui.keys.join(" ")))
+                                    }
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(u(SMALL_SIZE))
+                                .text_color(rgba(TEXT_2))
+                                .child(if ui.keys.is_empty() {
+                                    "Esc cancels"
                                 } else {
-                                    d.child(caps(&ui.keys.join(" ")))
-                                }
-                            }),
-                    )
+                                    "Enter saves · another key makes a chord · Esc cancels"
+                                }),
+                        )
+                } else if keys.is_empty() {
+                    div().text_color(rgba(TEXT_3)).child("No shortcut")
+                } else {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(u(14.))
+                        .children(keys.iter().enumerate().map(|(n, k)| {
+                            let k = k.clone();
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(u(2.))
+                                .child(caps(&k))
+                                .child(reveal(
+                                    div()
+                                        .id(ElementId::NamedInteger(
+                                            format!("sc-x-{n}").into(),
+                                            i as u64,
+                                        ))
+                                        .size(u(22.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(u(6.))
+                                        .hover(|s| s.bg(rgba(HOVER)))
+                                        .child(icon_sized("x", TEXT_2, 13.))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.shortcuts.sel = i;
+                                            this.keymap.remove(cmd, &k);
+                                            this.save_keymap(None);
+                                            cx.notify();
+                                        })),
+                                ))
+                        }))
+                };
+                div()
+                    .id(ElementId::NamedInteger("sc".into(), i as u64))
+                    .group("sc-row")
+                    .max_w(u(860.))
+                    .min_h(u(ITEM_H + 4.))
+                    .py(u(4.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(12.))
+                    .px(u(12.))
+                    .rounded(u(R_ROW))
+                    .cursor_pointer()
+                    .border_2()
+                    .border_color(rgba(if selected { FOCUS } else { 0 }))
+                    .text_color(rgba(if selected { TEXT_STRONG } else { TEXT }))
+                    .hover(|s| s.bg(rgba(HOVER)))
+                    .when(selected, |d| d.bg(rgba(SELECT)))
                     .child(
                         div()
-                            .text_size(u(SMALL_SIZE))
-                            .text_color(rgba(TEXT_2))
-                            .child(if ui.keys.is_empty() {
-                                "Esc cancels"
-                            } else {
-                                "Enter saves · another key makes a chord · Esc cancels"
-                            }),
-                    )
-            } else if keys.is_empty() {
-                div().text_color(rgba(TEXT_3)).child("No shortcut")
-            } else {
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(u(14.))
-                    .children(keys.iter().enumerate().map(|(n, k)| {
-                        let k = k.clone();
-                        div()
+                            .w(u(300.))
+                            .flex_none()
                             .flex()
-                            .items_center()
-                            .gap(u(2.))
-                            .child(caps(&k))
-                            .child(reveal(
+                            .flex_col()
+                            .child(clip(label))
+                            .child(
                                 div()
-                                    .id(ElementId::NamedInteger(
-                                        format!("sc-x-{n}").into(),
-                                        i as u64,
-                                    ))
-                                    .size(u(22.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(u(6.))
-                                    .hover(|s| s.bg(rgba(HOVER)))
-                                    .child(icon_sized("x", TEXT_2, 13.))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.shortcuts.sel = i;
-                                        this.keymap.remove(cmd, &k);
-                                        this.save_keymap(None);
-                                        cx.notify();
-                                    })),
-                            ))
+                                    .child(about)
+                                    .text_size(u(SMALL_SIZE))
+                                    .text_color(rgba(TEXT_3)),
+                            ),
+                    )
+                    .child(div().flex_1().child(cell))
+                    .when(!self.keymap.is_default(cmd) && !recording, |d| {
+                        d.child(reveal(
+                            action(
+                                ElementId::NamedInteger("sc-reset".into(), i as u64),
+                                "rotate-ccw",
+                                "Reset",
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.shortcuts.sel = i;
+                                    let lost = this.keymap.reset(cmd);
+                                    this.save_keymap(Some((&COMMANDS[i].3.join(", "), lost)));
+                                    cx.notify();
+                                },
+                            )),
+                        ))
+                    })
+                    .when(!recording, |d| {
+                        d.child(reveal(
+                            action(
+                                ElementId::NamedInteger("sc-add".into(), i as u64),
+                                "keyboard",
+                                "Add",
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.start_recording(i);
+                                    cx.notify();
+                                },
+                            )),
+                        ))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_recording(i);
+                        cx.notify();
                     }))
-            };
-            div()
-                .id(ElementId::NamedInteger("sc".into(), i as u64))
-                .group("sc-row")
-                .max_w(u(860.))
-                .min_h(u(ITEM_H + 4.))
-                .py(u(4.))
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(u(12.))
-                .px(u(12.))
-                .rounded(u(R_ROW))
-                .cursor_pointer()
-                .border_2()
-                .border_color(rgba(if selected { FOCUS } else { 0 }))
-                .text_color(rgba(if selected { TEXT_STRONG } else { TEXT }))
-                .hover(|s| s.bg(rgba(HOVER)))
-                .when(selected, |d| d.bg(rgba(SELECT)))
-                .child(clip(label).w(u(240.)).flex_none())
-                .child(div().flex_1().child(cell))
-                .when(!self.keymap.is_default(cmd) && !recording, |d| {
-                    d.child(reveal(
-                        action(
-                            ElementId::NamedInteger("sc-reset".into(), i as u64),
-                            "rotate-ccw",
-                            "Reset",
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.shortcuts.sel = i;
-                            let lost = this.keymap.reset(cmd);
-                            this.save_keymap(Some((&COMMANDS[i].3.join(", "), lost)));
-                            cx.notify();
-                        })),
-                    ))
-                })
-                .when(!recording, |d| {
-                    d.child(reveal(
-                        action(
-                            ElementId::NamedInteger("sc-add".into(), i as u64),
-                            "keyboard",
-                            "Add",
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.start_recording(i);
-                            cx.notify();
-                        })),
-                    ))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.start_recording(i);
-                    cx.notify();
-                }))
-        });
+            });
         // Rows are direct children of the scroller so the selected one can be scrolled to.
         div()
             .id("shortcuts")
@@ -2167,7 +2405,8 @@ impl Ki {
     fn popover_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dim = matches!(self.popover, Popover::QuickOpen { .. });
         let card: AnyElement = match &self.popover {
-            Popover::None => return None,
+            // Menus draw under their title in the menu bar; they close on a click outside.
+            Popover::None | Popover::Menu { .. } => return None,
             Popover::Project { sel } => {
                 let sel = *sel;
                 Self::popover_card()
@@ -2564,7 +2803,7 @@ impl EntityInputHandler for Ki {
                     *sel = 0;
                 }
             }
-            Popover::Project { .. } => {}
+            Popover::Project { .. } | Popover::Menu { .. } => {}
             Popover::None => {
                 if self.on_shortcuts_tab() {
                     return;

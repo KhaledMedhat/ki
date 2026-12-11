@@ -30,31 +30,33 @@ pub enum Cmd {
     Terminal,
     CargoRun,
     Reveal,
+    Quit,
 }
 
-/// (command, id in the file, label, default bindings).
+/// (command, id in the file, label, default bindings, description).
 #[rustfmt::skip]
-pub const COMMANDS: &[(Cmd, &str, &str, &[&str])] = &[
-    (Cmd::QuickOpen, "quick_open", "Go to file", &["ctrl-p"]),
-    (Cmd::Palette, "command_palette", "Show all commands", &["ctrl-shift-p"]),
-    (Cmd::Shortcuts, "shortcuts", "Keyboard shortcuts", &["ctrl-,", "ctrl-k ctrl-s"]),
-    (Cmd::ToggleSidebar, "toggle_sidebar", "Toggle sidebar", &["ctrl-b"]),
-    (Cmd::ToggleAgent, "toggle_agent", "Toggle agent panel", &["ctrl-l"]),
-    (Cmd::Save, "save", "Save file", &["ctrl-s"]),
-    (Cmd::CloseTab, "close_tab", "Close tab", &["ctrl-w"]),
-    (Cmd::Undo, "undo", "Undo", &["ctrl-z"]),
-    (Cmd::Redo, "redo", "Redo", &["ctrl-y", "ctrl-shift-z"]),
-    (Cmd::Copy, "copy", "Copy", &["ctrl-c"]),
-    (Cmd::Cut, "cut", "Cut", &["ctrl-x"]),
-    (Cmd::Paste, "paste", "Paste", &["ctrl-v"]),
-    (Cmd::SelectAll, "select_all", "Select all", &["ctrl-a"]),
-    (Cmd::ZoomIn, "zoom_in", "Zoom in", &["ctrl-=", "ctrl-+"]),
-    (Cmd::ZoomOut, "zoom_out", "Zoom out", &["ctrl--"]),
-    (Cmd::ZoomReset, "zoom_reset", "Reset zoom", &["ctrl-0"]),
-    (Cmd::OpenFolder, "open_folder", "Open folder", &["ctrl-o"]),
-    (Cmd::Terminal, "terminal", "Open terminal", &["ctrl-`"]),
-    (Cmd::CargoRun, "cargo_run", "Run cargo run", &[]),
-    (Cmd::Reveal, "reveal", "Reveal in File Explorer", &[]),
+pub const COMMANDS: &[(Cmd, &str, &str, &[&str], &str)] = &[
+    (Cmd::QuickOpen, "quick_open", "Go to file", &["ctrl-p"], "Find a file in the project by typing part of its name"),
+    (Cmd::Palette, "command_palette", "Show all commands", &["ctrl-shift-p"], "Search every command by name and run it"),
+    (Cmd::Shortcuts, "shortcuts", "Keyboard shortcuts", &["ctrl-,", "ctrl-k ctrl-s"], "Open this list to view and change shortcuts"),
+    (Cmd::ToggleSidebar, "toggle_sidebar", "Toggle sidebar", &["ctrl-b"], "Show or hide the file list on the left"),
+    (Cmd::ToggleAgent, "toggle_agent", "Toggle agent panel", &["ctrl-l"], "Show or hide the AI agent panel on the right"),
+    (Cmd::Save, "save", "Save file", &["ctrl-s"], "Write the open file to disk"),
+    (Cmd::CloseTab, "close_tab", "Close tab", &["ctrl-w"], "Close the open tab, asking first if it has unsaved changes"),
+    (Cmd::Undo, "undo", "Undo", &["ctrl-z"], "Take back the last edit"),
+    (Cmd::Redo, "redo", "Redo", &["ctrl-y", "ctrl-shift-z"], "Put back an edit you undid"),
+    (Cmd::Copy, "copy", "Copy", &["ctrl-c"], "Copy the selection, or the whole line when nothing is selected"),
+    (Cmd::Cut, "cut", "Cut", &["ctrl-x"], "Cut the selection, or the whole line when nothing is selected"),
+    (Cmd::Paste, "paste", "Paste", &["ctrl-v"], "Insert the clipboard text at the cursor"),
+    (Cmd::SelectAll, "select_all", "Select all", &["ctrl-a"], "Select the whole file"),
+    (Cmd::ZoomIn, "zoom_in", "Zoom in", &["ctrl-=", "ctrl-+"], "Make text and the interface larger"),
+    (Cmd::ZoomOut, "zoom_out", "Zoom out", &["ctrl--"], "Make text and the interface smaller"),
+    (Cmd::ZoomReset, "zoom_reset", "Reset zoom", &["ctrl-0"], "Go back to the normal size"),
+    (Cmd::OpenFolder, "open_folder", "Open folder", &["ctrl-o"], "Choose another project folder to work in"),
+    (Cmd::Terminal, "terminal", "Open terminal", &["ctrl-`"], "Open a terminal window in the project folder"),
+    (Cmd::CargoRun, "cargo_run", "Run cargo run", &[], "Build and run this Rust project in a terminal"),
+    (Cmd::Reveal, "reveal", "Reveal in File Explorer", &[], "Show the project folder in File Explorer"),
+    (Cmd::Quit, "quit", "Exit", &[], "Close KI, asking first about unsaved changes"),
 ];
 
 const MODS: &[(&str, &str)] = &[

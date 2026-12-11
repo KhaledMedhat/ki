@@ -33,6 +33,7 @@ Rows 30px, popover items 36px, tabs 32px, bars 40px, status 28px. Radius: rows 8
 
 - **Project card** (sidebar top): opens the project popover (terminal, cargo run, reveal, open folder). Arrow keys + Enter, Esc closes, focus ring on the keyboard item.
 - **Quick open** (Ctrl P): centred popover over a scrim, typed query, fuzzy matches highlighted in FOCUS, ↑ ↓ Enter Esc.
+- **Menu bar**: File, Edit, View, Terminal, Help in the top bar, before the breadcrumb. Click or Alt + first letter opens a menu; pointing at another title switches; ↑ ↓ skip separators and greyed items, ← → move between menus, Enter runs, Esc or a click outside closes. Items show their first shortcut; ones that can't act now (Save with no file, cargo run without Cargo.toml) are greyed. Selection, Go and Run menus are left out until there is enough to put in them.
 - **Command palette** (Ctrl Shift P): the same popover with a leading `>`. Lists every command in the keymap with its first shortcut, fuzzy filtered by label; Enter runs it. Deleting the `>` returns to files, typing `>` in Go to file switches to commands. The list scrolls past 12 rows.
 - **Tabs**: pills; close button visible on the active tab and on hover.
 - **Editor**: 2px white caret, current line `#ffffff08`, selection `#264f78`, current line number brighter. Unsaved tabs show a dot in place of the close x (x on hover); closing them or the window asks Save / Don't save / Cancel. Line endings and the final newline are kept; binary and non-UTF-8 files open read only.
@@ -43,6 +44,8 @@ Rows 30px, popover items 36px, tabs 32px, bars 40px, status 28px. Radius: rows 8
 ## Keys
 
 Every command has a shortcut the user can change in the **Keyboard shortcuts** tab (Ctrl , or the project popover). A command can have several shortcuts, and a shortcut can be a chord of two presses (Ctrl K then Ctrl S). Click a row (or arrow to it and press Enter) to add one: press the keys, Enter saves, a second press makes a chord, Esc cancels. x removes one shortcut, Backspace removes the last, Reset restores the defaults. The first press needs Ctrl, Alt or Win, or an F key, so typing is never stolen. Keys that clash with another command (the same keys, or the first press of its chord) are moved and the tab says so. After a chord's first press the status bar says it is waiting for the next key. Commands without a default (Run cargo run, Reveal in File Explorer) can be given one. Saved as `command = keys` lines in `%APPDATA%\ki\keybindings.txt`. Every key hint in the UI reads from this keymap.
+
+Every command in the Shortcuts tab has a one-line description under its name.
 
 Defaults: Ctrl P go to file · Ctrl Shift P command palette · Ctrl , or Ctrl K Ctrl S shortcuts · Ctrl B sidebar · Ctrl L agent · Ctrl S save · Ctrl W close tab · Ctrl Z undo · Ctrl Y or Ctrl Shift Z redo · Ctrl C / X / V / A · Ctrl = (or +) / - / 0 zoom · Ctrl O open folder · Ctrl ` terminal.
 
