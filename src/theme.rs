@@ -1,47 +1,75 @@
-//! Design tokens, taken from Cursor Dark (cursor-dark.json). Colours are 0xRRGGBBAA; use `rgba()`.
-//! The HTML spec in design/ki-ui.src.html uses the same names. Change both together.
+//! Design tokens. Colours are 0xRRGGBBAA (use `rgba()`), sizes go through `u()` so Ctrl +/- zooms everything.
+//! Spec: design/ki-ui-v2.src.html (same names). Colours from Cursor Dark, layout and popovers after T3 Code.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use gpui::{Pixels, px};
 
 // Surfaces
-pub const CHROME: u32 = 0x141414ff; // title bar, sidebar, panels, status bar
-pub const EDITOR: u32 = 0x1a1a1aff; // editor and active tab
-pub const LINE: u32 = 0xffffff0d; // 1px dividers
-pub const HOVER: u32 = 0x2a2a2a99;
-pub const SELECT: u32 = 0xffffff1d; // selected tree row
-pub const INPUT: u32 = 0x2a2a2a55;
-pub const INPUT_LINE: u32 = 0x2a2a2aff;
+pub const CANVAS: u32 = 0x141414ff; // window, sidebar
+pub const CARD: u32 = 0x1a1a1aff; // editor card
+pub const RAISED: u32 = 0x222222ff; // active tab pill, project tile, kbd
+pub const OVERLAY: u32 = 0x1e1e1eff; // popovers, composer
+pub const SCRIM: u32 = 0x00000059;
+pub const LINE: u32 = 0xffffff0f;
+pub const LINE_STRONG: u32 = 0xffffff1a;
+pub const HOVER: u32 = 0xffffff0d;
+pub const SELECT: u32 = 0xffffff17;
 
-// Text
-pub const TEXT: u32 = 0xd6d6ddff; // code
-pub const TEXT_STRONG: u32 = 0xffffffff; // active tab, selected row
-pub const TEXT_CHROME: u32 = 0xcccccc99; // sidebar, menus
-pub const TEXT_DIM: u32 = 0xcccccc82; // title and status bar
-pub const TEXT_FAINT: u32 = 0x858585ff; // inactive tabs, placeholders (Cursor: #505050, raised for 4.5:1)
-pub const GUTTER: u32 = 0x6e6e6eff; // line numbers
+// Text (all on CANVAS/CARD pass 4.5:1 except GUTTER, deliberately dim)
+pub const TEXT: u32 = 0xe4e4e7ff;
+pub const TEXT_STRONG: u32 = 0xffffffff;
+pub const TEXT_2: u32 = 0xa1a1aaff;
+pub const TEXT_3: u32 = 0x8b8b93ff;
+pub const GUTTER: u32 = 0x6e6e6eff;
+pub const CODE: u32 = 0xd6d6ddff;
 
-// Window
+// Accent and states
+pub const FOCUS: u32 = 0x4c9df3ff; // focus ring, fuzzy-match letters
 pub const CLOSE_HOVER: u32 = 0xe81123ff;
 
-// Syntax
+// Syntax (Cursor Dark)
 pub const SYN_KEYWORD: u32 = 0x83d6c5ff;
 pub const SYN_STRING: u32 = 0xe394dcff;
 pub const SYN_FUNCTION: u32 = 0xefb080ff;
 pub const SYN_NUMBER: u32 = 0xebc88dff;
 pub const SYN_SELF: u32 = 0xaa9bf5ff;
-pub const SYN_COMMENT: u32 = 0x6d6d6dff;
+pub const SYN_COMMENT: u32 = 0x7a7a7aff;
 
-// Type and size
+// Type
 pub const UI_FONT: &str = "Segoe UI";
 pub const CODE_FONT: &str = "Cascadia Mono";
-pub const UI_SIZE: f32 = 13.;
-pub const SMALL_SIZE: f32 = 12.;
-pub const LABEL_SIZE: f32 = 11.;
-pub const CODE_SIZE: f32 = 13.;
-pub const CODE_LINE: f32 = 20.;
+pub const UI_SIZE: f32 = 14.;
+pub const SMALL_SIZE: f32 = 13.;
+pub const TINY_SIZE: f32 = 12.;
+pub const CODE_SIZE: f32 = 14.;
+pub const CODE_LINE: f32 = 22.;
 
 // Layout
-pub const BAR_H: f32 = 35.; // title bar, tabs, sidebar actions, panel headers
-pub const ROW_H: f32 = 22.; // tree rows, breadcrumbs, status bar
-pub const SIDEBAR_W: f32 = 260.;
-pub const AGENT_W: f32 = 360.;
+pub const BAR_H: f32 = 40.;
+pub const ROW_H: f32 = 30.; // tree, open editors, menu rows: big enough to hit
+pub const ITEM_H: f32 = 36.; // popover items
+pub const TAB_H: f32 = 32.;
+pub const STATUS_H: f32 = 28.;
+pub const SIDEBAR_W: f32 = 280.;
 pub const GUTTER_W: f32 = 64.;
-pub const ICON: f32 = 16.;
+pub const ICON: f32 = 18.;
+pub const ICON_SM: f32 = 15.;
+pub const BUTTON: f32 = 32.;
+pub const R_ROW: f32 = 8.;
+pub const R_CARD: f32 = 12.;
+pub const R_POP: f32 = 14.;
+pub const R_COMPOSER: f32 = 16.;
+
+// Zoom (Ctrl +/-/0), stored as percent
+static ZOOM: AtomicU32 = AtomicU32::new(100);
+pub fn zoom() -> u32 {
+    ZOOM.load(Ordering::Relaxed)
+}
+pub fn set_zoom(pct: u32) {
+    ZOOM.store(pct.clamp(70, 200), Ordering::Relaxed);
+}
+/// A design size in pixels at the current zoom.
+pub fn u(v: f32) -> Pixels {
+    px(v * zoom() as f32 / 100.)
+}

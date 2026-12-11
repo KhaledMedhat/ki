@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>KI UI v2 spec</title>
+<style>
+/* KI v2 "Floating workspace": Cursor Dark colours, T3-style cards and popovers, accessibility-first sizes */
+:root{
+  --canvas:#141414; --card:#1a1a1a; --raised:#222222; --overlay:#1e1e1e;
+  --line:rgba(255,255,255,.06); --line-strong:rgba(255,255,255,.1);
+  --hover:rgba(255,255,255,.05); --select:rgba(255,255,255,.09);
+  --text:#e4e4e7; --text-2:#a1a1aa; --text-3:#8b8b93; --gutter:#6e6e6e;
+  --code:#d6d6dd; --focus:#4c9df3; --accent:#4c9df3; --on-accent:#0b1220;
+  --kw:#83d6c5; --str:#e394dc; --fn:#efb080; --num:#ebc88d; --prop:#aa9bf5; --cm:#7a7a7a;
+  --ok:#a8cc7c; --warn:#f8c762;
+  --ui:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif; --mono:"Cascadia Mono",Consolas,monospace;
+  --r-row:8px; --r-card:12px; --r-pop:14px; --r-composer:16px;
+  --shadow-pop:0 16px 48px rgba(0,0,0,.55),0 2px 8px rgba(0,0,0,.4);
+}
+*{box-sizing:border-box}
+body{margin:0;background:#0a0a0a;padding:28px;font:14px/1.45 var(--ui);color:var(--text);display:grid;gap:28px;justify-content:center}
+h2{margin:0;font:600 15px var(--ui);color:#fff}
+svg.i{width:18px;height:18px;flex:none;display:block}
+.sm svg.i{width:16px;height:16px}
+kbd{font:500 11px var(--ui);color:var(--text-2);background:var(--raised);border:1px solid var(--line-strong);border-radius:5px;padding:1px 6px}
+
+.win{position:relative;width:1440px;height:900px;display:grid;grid-template-columns:280px 1fr;background:var(--canvas);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.btn-i{width:32px;height:32px;border-radius:8px;display:grid;place-items:center;color:var(--text-2)}
+.btn-i:hover{background:var(--hover);color:var(--text)}
+
+/* sidebar */
+.side{display:flex;flex-direction:column;padding:8px 10px 10px;gap:2px;min-height:0}
+.top{height:40px;display:flex;align-items:center;gap:6px;padding:0 4px}
+.top .name{font-weight:600;color:#fff}
+.top .sp{flex:1}
+.proj{display:flex;align-items:center;gap:10px;padding:8px;border-radius:var(--r-card);background:var(--select);margin:4px 0 6px}
+.mono{width:32px;height:32px;border-radius:8px;background:#26262a;display:grid;place-items:center;color:#fff}
+.mono svg{width:18px;height:15px}
+.proj .t{font-weight:600;color:#fff;line-height:1.2}.proj .s{font-size:12px;color:var(--text-2);display:flex;align-items:center;gap:4px}
+.proj .s svg.i{width:13px;height:13px}
+.search{height:36px;display:flex;align-items:center;gap:10px;padding:0 10px;border-radius:var(--r-row);color:var(--text-2)}
+.search .sp{flex:1}
+.search:hover{background:var(--hover)}
+.sect{height:32px;display:flex;align-items:center;justify-content:space-between;padding:0 10px;margin-top:8px;font-size:13px;font-weight:600;color:var(--text-2)}
+.sect span{display:flex;align-items:center;gap:6px;font-weight:500}
+.row{height:30px;display:flex;align-items:center;gap:6px;padding:0 10px;border-radius:var(--r-row);color:var(--text);white-space:nowrap}
+.row:hover{background:var(--hover)}
+.row.sel{background:var(--select);color:#fff}
+.row .ic{color:var(--text-3)}
+.row .sp{width:18px;flex:none}
+.row .meta{margin-left:auto;font-size:12px;color:var(--text-3)}
+.row .dot{width:7px;height:7px;border-radius:50%;background:var(--warn);margin-left:auto}
+.tree{flex:1;display:flex;flex-direction:column;gap:1px}
+.foot{display:flex;gap:2px;padding-top:6px;border-top:1px solid var(--line)}
+
+/* main */
+.main{display:flex;flex-direction:column;padding:8px 8px 8px 0;min-width:0;min-height:0}
+.bar{height:40px;display:flex;align-items:center;gap:8px;padding:0 6px 0 8px}
+.crumb{display:flex;align-items:center;gap:6px;color:var(--text-2)}.crumb b{color:#fff;font-weight:600}
+.crumb svg.i{width:14px;height:14px}
+.bar .sp{flex:1}
+.card{position:relative;flex:1;background:var(--card);border:1px solid var(--line);border-radius:var(--r-card);display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.tabs{display:flex;gap:4px;padding:8px 8px 0}
+.tab{height:32px;display:flex;align-items:center;gap:8px;padding:0 8px 0 12px;border-radius:var(--r-row);color:var(--text-2)}
+.tab.on{background:var(--raised);color:#fff}
+.tab .x{width:22px;height:22px;border-radius:6px;display:grid;place-items:center}
+.tab .x svg.i{width:14px;height:14px}
+.tab .d{width:7px;height:7px;border-radius:50%;background:var(--text-2)}
+.code{flex:1;font:14px/22px var(--mono);color:var(--code);padding:10px 0 0;overflow:hidden}
+.ln{height:22px;white-space:pre}
+.ln b{display:inline-block;width:64px;padding-right:22px;text-align:right;font-weight:400;color:var(--gutter)}
+.ln.cur{background:rgba(255,255,255,.04)}.ln.cur b{color:#fff}
+.caret{display:inline-block;width:2px;height:19px;background:#fff;vertical-align:-4px}
+.k{color:var(--kw)}.s{color:var(--str)}.f{color:var(--fn)}.n{color:var(--num)}.p{color:var(--prop)}.c{color:var(--cm);font-style:italic}
+
+/* composer: always available, floats over the editor */
+.composer{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);width:720px;background:var(--overlay);border:1px solid var(--line-strong);border-radius:var(--r-composer);box-shadow:var(--shadow-pop);padding:12px 12px 10px 16px}
+.composer .ph{color:var(--text-3);height:26px}
+.composer .row2{display:flex;align-items:center;gap:6px}
+.chip{height:28px;display:inline-flex;align-items:center;gap:6px;padding:0 10px;border-radius:8px;color:var(--text-2);font-size:13px}
+.chip:hover{background:var(--hover)}
+.chip.ctx{background:var(--raised)}
+.chip svg.i{width:15px;height:15px}
+.send{margin-left:auto;width:32px;height:32px;border-radius:50%;background:#fff;color:#111;display:grid;place-items:center}
+
+/* status line */
+.status{height:28px;display:flex;align-items:center;gap:16px;padding:0 8px;font-size:12px;color:var(--text-3)}
+.status .g{display:flex;align-items:center;gap:5px}.status .g svg.i{width:14px;height:14px}
+.status .sp{flex:1}
+
+/* popovers */
+.pop{position:absolute;background:var(--overlay);border:1px solid var(--line-strong);border-radius:var(--r-pop);box-shadow:var(--shadow-pop);padding:6px}
+.pop .item{height:36px;display:flex;align-items:center;gap:12px;padding:0 10px;border-radius:var(--r-row);color:var(--text)}
+.pop .item .ic{color:var(--text-2)}
+.pop .item .k2{margin-left:auto}
+.pop .item.on{background:var(--select);color:#fff}
+.pop .sep{height:1px;background:var(--line);margin:6px 4px}
+.pop .hd{display:flex;align-items:center;gap:10px;padding:8px 10px 10px}
+.pop .hd .t{font-weight:600;color:#fff}.pop .hd .s{font-size:12px;color:var(--text-2)}
+.focus{outline:2px solid var(--focus);outline-offset:2px}
+
+.palette{left:50%;top:56px;transform:translateX(-50%);width:640px;padding:0}
+.palette .q{height:52px;display:flex;align-items:center;gap:12px;padding:0 16px;border-bottom:1px solid var(--line);font-size:15px;color:#fff}
+.palette .q .caret{height:20px}
+.palette .list{padding:6px}
+.palette .item .path{color:var(--text-3);font-size:13px}
+.palette .item mark{background:none;color:var(--accent);font-weight:600}
+.palette .foot2{display:flex;gap:16px;padding:10px 16px;border-top:1px solid var(--line);font-size:12px;color:var(--text-3)}
+.palette .foot2 span{display:flex;align-items:center;gap:6px}
+.scrim{position:absolute;inset:0;background:rgba(0,0,0,.35)}
+
+.label{color:var(--text-2);font-size:13px;margin:0 0 10px}
+</style></head>
+<body>
+
+<div>
+<p class="label">Frame 1 · Default workspace, project card open (click the project in the sidebar)</p>
+<div class="win">
+  <aside class="side">
+    <div class="top"><span class="btn-i">{{panel-left}}</span><span class="name">KI</span><span class="sp"></span><span class="btn-i">{{plus}}</span></div>
+    <div class="proj"><span class="mono"><svg viewBox="0 0 304 256" fill="currentColor"><path d="M40 24H80V216H40Z M80 140L132 88H188L124 152L188 216H132L80 164Z M220 88H260V216H220Z M240 20L264 44L240 68L216 44Z"/></svg></span><span><div class="t">KI</div><div class="s">{{git-branch}}main · D:\PROJECTS\KI</div></span></div>
+    <div class="search">{{search}}<span>Search files</span><span class="sp"></span><kbd>Ctrl P</kbd></div>
+    <div class="search">{{command}}<span>Commands</span><span class="sp"></span><kbd>Ctrl Shift P</kbd></div>
+
+    <div class="sect">Open editors<span>3</span></div>
+    <div class="row sel"><span class="ic">{{file-code}}</span>main.rs<span class="dot" title="unsaved"></span></div>
+    <div class="row"><span class="ic">{{file-code}}</span>theme.rs</div>
+    <div class="row"><span class="ic">{{file}}</span>Cargo.toml</div>
+
+    <div class="sect">Files<span>{{chevron-down}}</span></div>
+    <div class="tree">
+      <div class="row">{{chevron-right}}assets</div>
+      <div class="row">{{chevron-right}}brand</div>
+      <div class="row">{{chevron-right}}design</div>
+      <div class="row">{{chevron-down}}src</div>
+      <div class="row" style="padding-left:34px"><span class="ic">{{file-code}}</span>main.rs<span class="meta">M</span></div>
+      <div class="row" style="padding-left:34px"><span class="ic">{{file-code}}</span>syntax.rs</div>
+      <div class="row" style="padding-left:34px"><span class="ic">{{file-code}}</span>theme.rs</div>
+      <div class="row"><span class="ic">{{file}}</span>Cargo.toml</div>
+      <div class="row"><span class="ic">{{file}}</span>README.md</div>
+    </div>
+    <div class="foot"><span class="btn-i">{{settings}}</span><span class="btn-i">{{git-branch}}</span><span class="btn-i">{{terminal}}</span><span class="btn-i">{{keyboard}}</span></div>
+  </aside>
+
+  <section class="main">
+    <div class="bar"><span class="crumb">KI {{chevron-right}} src {{chevron-right}} <b>main.rs</b></span><span class="sp"></span><span class="btn-i">{{search}}</span><span class="btn-i">{{terminal}}</span><span class="btn-i">{{panel-right}}</span><span class="btn-i">{{minus}}</span><span class="btn-i">{{square}}</span><span class="btn-i">{{x}}</span></div>
+    <div class="card">
+      <div class="tabs"><div class="tab on">main.rs<span class="d"></span></div><div class="tab">theme.rs<span class="x">{{x}}</span></div><div class="tab">Cargo.toml<span class="x">{{x}}</span></div></div>
+      <div class="code">
+<div class="ln"><b>84</b><span class="k">impl</span> <span class="f">Ki</span> {</div>
+<div class="ln"><b>85</b>    <span class="k">fn</span> <span class="f">open</span>(&amp;<span class="k">mut</span> <span class="p">self</span>, path: <span class="f">PathBuf</span>) {</div>
+<div class="ln"><b>86</b>        <span class="c">// Re-focus the tab if this file is already open.</span></div>
+<div class="ln"><b>87</b>        <span class="k">if let</span> <span class="f">Some</span>(i) = <span class="p">self</span>.tabs.<span class="f">iter</span>().<span class="f">position</span>(|t| t.path == path) {</div>
+<div class="ln"><b>88</b>            <span class="p">self</span>.active = <span class="f">Some</span>(i);</div>
+<div class="ln"><b>89</b>            <span class="k">return</span>;</div>
+<div class="ln"><b>90</b>        }</div>
+<div class="ln cur"><b>91</b>        <span class="k">let</span> title = path.<span class="f">file_name</span>().<span class="f">unwrap_or_default</span>()<span class="caret"></span></div>
+<div class="ln"><b>92</b>            .<span class="f">to_string_lossy</span>().<span class="f">into_owned</span>().<span class="f">into</span>();</div>
+<div class="ln"><b>93</b>        <span class="p">self</span>.tabs.<span class="f">push</span>(<span class="f">Tab</span> { lines: <span class="f">read_lines</span>(&amp;path), path, title });</div>
+<div class="ln"><b>94</b>        <span class="p">self</span>.active = <span class="f">Some</span>(<span class="p">self</span>.tabs.<span class="f">len</span>() - <span class="n">1</span>);</div>
+<div class="ln"><b>95</b>    }</div>
+      </div>
+      <div class="composer">
+        <div class="ph">Ask KI anything. @ files, / commands</div>
+        <div class="row2"><span class="chip ctx">{{at-sign}}main.rs</span><span class="chip">{{sparkles}}Agent</span><span class="send">{{arrow-up}}</span></div>
+      </div>
+    </div>
+    <div class="status"><span class="g">{{git-branch}}main</span><span class="g">{{circle-check}}No problems</span><span class="sp"></span><span>Ln 91, Col 57</span><span>Spaces 4</span><span>UTF-8</span><span>Rust</span></div>
+  </section>
+
+  <div class="pop" style="left:12px;top:100px;width:300px">
+    <div class="hd"><span class="mono"><svg viewBox="0 0 304 256" fill="currentColor"><path d="M40 24H80V216H40Z M80 140L132 88H188L124 152L188 216H132L80 164Z M220 88H260V216H220Z M240 20L264 44L240 68L216 44Z"/></svg></span><span><div class="t">KI</div><div class="s">D:\PROJECTS\KI</div></span></div>
+    <div class="item on focus"><span class="ic">{{terminal}}</span>Open terminal here<kbd class="k2">Ctrl `</kbd></div>
+    <div class="item"><span class="ic">{{play}}</span>Run cargo run<kbd class="k2">F5</kbd></div>
+    <div class="item"><span class="ic">{{folder-search}}</span>Reveal in File Explorer</div>
+    <div class="sep"></div>
+    <div class="item"><span class="ic">{{folder-open}}</span>Open another folder…<kbd class="k2">Ctrl O</kbd></div>
+  </div>
+</div>
+</div>
+
+<div>
+<p class="label">Frame 2 · Quick open (Ctrl P): a popover over a dimmed workspace, fully keyboard driven</p>
+<div class="win">
+  <aside class="side">
+    <div class="top"><span class="btn-i">{{panel-left}}</span><span class="name">KI</span></div>
+    <div class="proj"><span class="mono"><svg viewBox="0 0 304 256" fill="currentColor"><path d="M40 24H80V216H40Z M80 140L132 88H188L124 152L188 216H132L80 164Z M220 88H260V216H220Z M240 20L264 44L240 68L216 44Z"/></svg></span><span><div class="t">KI</div><div class="s">{{git-branch}}main · D:\PROJECTS\KI</div></span></div>
+    <div class="search">{{search}}<span>Search files</span><span class="sp"></span><kbd>Ctrl P</kbd></div>
+  </aside>
+  <section class="main"><div class="bar"></div><div class="card"></div></section>
+  <div class="scrim"></div>
+  <div class="pop palette">
+    <div class="q">{{search}}<span>th<span class="caret"></span></span></div>
+    <div class="list">
+      <div class="item on"><span class="ic">{{file-code}}</span><span><mark>th</mark>eme.rs</span><span class="path">src</span><kbd class="k2">Enter</kbd></div>
+      <div class="item"><span class="ic">{{file-code}}</span><span>syn<mark>t</mark>ax.rs</span><span class="path">src</span></div>
+      <div class="item"><span class="ic">{{file}}</span><span>ki-ui.<mark>ht</mark>ml</span><span class="path">design</span></div>
+      <div class="item"><span class="ic">{{file}}</span><span>PRODUCT.md</span><span class="path">·</span></div>
+    </div>
+    <div class="foot2"><span><kbd>↑</kbd><kbd>↓</kbd> move</span><span><kbd>Enter</kbd> open</span><span><kbd>Esc</kbd> close</span></div>
+  </div>
+</div>
+</div>
+
+</body></html>

@@ -1,35 +1,46 @@
-# KI Design
+# KI Design — v2 "Floating workspace"
 
-Operate-mode desktop app. The look is pinned to **Cursor Dark** (colours from Cursor's `cursor-dark.json`). Tokens live in `src/theme.rs`. The visual spec is `design/ki-ui.src.html` (build it with `node design/build-spec.mjs`).
+Operate-mode desktop app. Colours from **Cursor Dark**; structure after **T3 Code**: a flush sidebar on the canvas, the editor as one rounded card, popovers for actions, a floating composer. Accessibility first: 14px type, 30px rows, visible focus rings, everything reachable by keyboard, Ctrl +/- zoom.
 
-## Colour (Restrained: neutrals + syntax)
+Tokens: `src/theme.rs`. Spec: `design/ki-ui-v2.src.html` (`node design/build-spec.mjs ki-ui-v2`), frames in `design/v2-frame*.png`.
+
+## Colour (Restrained)
 
 | Token | Value | Use |
 |---|---|---|
-| CHROME | `#141414` | title bar, sidebar, panels, status bar |
-| EDITOR | `#1a1a1a` | editor, active tab, composer |
-| LINE | `#ffffff0d` | every 1px divider |
-| HOVER / SELECT | `#2a2a2a99` / `#ffffff1d` | hover, selected tree row |
-| TEXT / TEXT_STRONG | `#d6d6dd` / `#ffffff` | code / active and selected |
-| TEXT_CHROME / TEXT_DIM | `#cccccc99` / `#cccccc82` | sidebar, menus / title and status bar |
-| TEXT_FAINT | `#858585` | inactive tabs, placeholders (Cursor uses `#505050`; raised to pass 4.5:1) |
-| GUTTER | `#6e6e6e` | line numbers (3.4:1, deliberately dim; current line will be white) |
-| Syntax | keyword `#83d6c5`, string `#e394dc`, function/type `#efb080`, number `#ebc88d`, self `#aa9bf5`, comment `#6d6d6d` italic | |
-
-No accent colour in chrome. Colour comes from code. A blue (`#4c9df3`) is reserved for the primary button when one exists.
+| CANVAS | `#141414` | window, sidebar |
+| CARD | `#1a1a1a` | editor card |
+| RAISED | `#222222` | active tab pill, project tile, kbd |
+| OVERLAY | `#1e1e1e` | popovers, composer |
+| SCRIM | `#00000059` | behind modal popovers (quick open) |
+| LINE / LINE_STRONG | `#ffffff0f` / `#ffffff1a` | card / popover borders |
+| HOVER / SELECT | `#ffffff0d` / `#ffffff17` | hover / selected rows |
+| TEXT / TEXT_STRONG | `#e4e4e7` / `#ffffff` | body / active, headings |
+| TEXT_2 / TEXT_3 | `#a1a1aa` / `#8b8b93` | secondary / hints (both ≥4.5:1 on CARD) |
+| GUTTER | `#6e6e6e` | line numbers, deliberately dim |
+| FOCUS | `#4c9df3` | 2px focus ring, fuzzy-match letters |
+| Syntax | Cursor Dark: keyword `#83d6c5`, string `#e394dc`, fn/type `#efb080`, number `#ebc88d`, self `#aa9bf5`, comment `#7a7a7a` italic | |
 
 ## Type
 
-- UI: Segoe UI 13px; small 12px (status, breadcrumbs); labels 11px semibold uppercase (section headers).
-- Code: Cascadia Mono 13px on a 20px line.
+Segoe UI 14px (13 secondary, 12 hints). Cascadia Mono 14px on 22px lines. Semibold only for names and section titles.
 
-## Layout
+## Shape and spacing
 
-- Bars 35px (title, tabs, sidebar actions, panel headers). Rows 22px (tree, breadcrumbs, status).
-- Sidebar 260px, agent panel 360px, gutter 64px. Tree indent 12px per level.
-- Icons: Lucide at 16px, 1.5 stroke, tinted with the text colour. Icon buttons 28px, 6px radius.
-- Custom title bar: wordmark, menu, centred command box (480px), panel toggles, Windows controls (46px each, close hovers `#e81123`).
+Rows 30px, popover items 36px, tabs 32px, bars 40px, status 28px. Radius: rows 8, cards 12, popovers 14, composer 16. Sidebar 280px. Buttons 32px. Icons Lucide 18px / 1.5 stroke.
+
+## Components
+
+- **Project card** (sidebar top): opens the project popover (terminal, cargo run, reveal, open folder). Arrow keys + Enter, Esc closes, focus ring on the keyboard item.
+- **Quick open** (Ctrl P): centred popover over a scrim, typed query, fuzzy matches highlighted in FOCUS, ↑ ↓ Enter Esc.
+- **Tabs**: pills; close button visible on the active tab and on hover.
+- **Composer**: floats at the bottom of the editor card; the agent is not built yet and it says so.
+- **Empty state** teaches the two key shortcuts.
+
+## Keys
+
+Ctrl P quick open · Ctrl B sidebar · Ctrl W close tab · Ctrl = / Ctrl - / Ctrl 0 zoom.
 
 ## Logo
 
-Lowercase **ki** wordmark; the i-dot is a diamond spark (気, energy). `assets/brand/ki.svg`; concepts in `brand/wordmark/`.
+Lowercase **ki** wordmark, the i-dot a diamond spark (気). `assets/brand/ki.svg`.
