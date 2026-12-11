@@ -464,6 +464,10 @@ struct Ki {
     term_pick: Option<usize>,
     /// Dragging the terminal's top edge: (mouse y, height) when it started.
     term_drag: Option<(Pixels, f32)>,
+    /// The sidebar's width, in design pixels.
+    sidebar_w: f32,
+    /// Dragging the sidebar's right edge: (mouse x, width) when it started.
+    side_drag: Option<(Pixels, f32)>,
     /// Every terminal tab. The showing one (`term_ix`) is an empty slot: its state
     /// lives in the `shell` and `term_*` fields above.
     term_tabs: Vec<TermTab>,
@@ -715,6 +719,8 @@ impl Ki {
             term_ix: 0,
             term_loop: false,
             term_drag: None,
+            sidebar_w: SIDEBAR_W,
+            side_drag: None,
         }
     }
 
@@ -2375,7 +2381,8 @@ impl Ki {
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .w(u(SIDEBAR_W))
+            .relative()
+            .w(u(self.sidebar_w))
             .flex_none()
             .h_full()
             .flex()
@@ -2384,6 +2391,42 @@ impl Ki {
             .pl(u(8.))
             .pr(u(8.))
             .pb(u(STATUS_H))
+            // Drag the right edge to resize; double-click puts the width back.
+            .child(
+                div()
+                    .id("sidebar-resize")
+                    .absolute()
+                    .top(u(BAR_H + 8.))
+                    .bottom_0()
+                    .right_0()
+                    .w(u(8.))
+                    .flex()
+                    .justify_center()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .child(
+                        div()
+                            .w(u(1.))
+                            .h_full()
+                            .when(self.side_drag.is_some(), |d| d.bg(rgba(FOCUS)))
+                            .when(self.side_drag.is_none(), |d| {
+                                d.group_hover("sidebar-resize", |s| s.bg(rgba(LINE_STRONG)))
+                            }),
+                    )
+                    .group("sidebar-resize")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                this.sidebar_w = SIDEBAR_W;
+                                this.side_drag = None;
+                            } else {
+                                this.side_drag = Some((ev.position.x, this.sidebar_w));
+                            }
+                            cx.notify();
+                        }),
+                    ),
+            )
             // top row: menus, hide sidebar, and room to drag the window
             .child(
                 div()
@@ -2415,18 +2458,14 @@ impl Ki {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .rounded(u(R_CARD))
-                    .bg(rgba(CARD))
-                    .border_1()
-                    .border_color(rgba(LINE))
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
                             .flex()
                             .flex_col()
-                            .px(u(8.))
-                            .pt(u(8.))
+                            .px(u(2.))
+                            .pt(u(4.))
                             .gap(u(2.))
                             .map(|d| match self.panel {
                                 Panel::Files => self.files_panel(d, cx),
@@ -4799,6 +4838,7 @@ impl Render for Ki {
                 cx.listener(|this, _, _, _| {
                     this.dragging = false;
                     this.term_drag = None;
+                    this.side_drag = None;
                 }),
             )
             .relative()
@@ -4813,6 +4853,11 @@ impl Render for Ki {
                 this.term_focus = false;
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some((x0, w0)) = this.side_drag {
+                    let dx = f32::from(ev.position.x - x0) * 100. / zoom() as f32;
+                    this.sidebar_w = (w0 + dx).clamp(200., 600.);
+                    cx.notify();
+                }
                 if let Some((y0, h0)) = this.term_drag {
                     let dy = f32::from(y0 - ev.position.y) * 100. / zoom() as f32;
                     this.term_h = (h0 + dy).clamp(120., 900.);
