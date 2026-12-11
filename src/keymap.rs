@@ -31,6 +31,10 @@ pub enum Cmd {
     CargoRun,
     Reveal,
     Quit,
+    ShowFiles,
+    ShowSearch,
+    ShowGit,
+    ShowExtensions,
 }
 
 /// (command, id in the file, label, default bindings, description).
@@ -57,6 +61,10 @@ pub const COMMANDS: &[(Cmd, &str, &str, &[&str], &str)] = &[
     (Cmd::CargoRun, "cargo_run", "Run cargo run", &[], "Build and run this Rust project in a terminal"),
     (Cmd::Reveal, "reveal", "Reveal in File Explorer", &[], "Show the project folder in File Explorer"),
     (Cmd::Quit, "quit", "Exit", &[], "Close KI, asking first about unsaved changes"),
+    (Cmd::ShowFiles, "show_files", "Show files", &["ctrl-shift-e"], "Open the file list in the sidebar"),
+    (Cmd::ShowSearch, "show_search", "Search in files", &["ctrl-shift-f"], "Find text in every file of the project"),
+    (Cmd::ShowGit, "show_git", "Source control", &["ctrl-shift-g"], "See changed files, stage them, commit and push"),
+    (Cmd::ShowExtensions, "show_extensions", "Extensions", &["ctrl-shift-x"], "Add features to KI (coming in a later version)"),
 ];
 
 const MODS: &[(&str, &str)] = &[

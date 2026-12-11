@@ -1,6 +1,7 @@
 mod caret;
 mod editor;
 mod fuzzy;
+mod git;
 mod keymap;
 mod syntax;
 mod theme;
@@ -60,6 +61,15 @@ const ASSETS: &[(&str, &[u8])] = embed!(
     "icons/keyboard.svg",
     "icons/rotate-ccw.svg",
     "icons/command.svg",
+    "icons/menu.svg",
+    "icons/circle-user.svg",
+    "icons/git-compare.svg",
+    "icons/external-link.svg",
+    "icons/arrow-up-from-line.svg",
+    "icons/files.svg",
+    "icons/blocks.svg",
+    "icons/settings.svg",
+    "icons/plus.svg",
 );
 
 struct Assets;
@@ -149,6 +159,62 @@ fn caret(window: &Window, l: &editor::Line) -> Caret {
     Caret::new(&shape(window, l), &l.display)
 }
 
+/// A small heading over a list in the sidebar.
+fn section_head(title: String) -> Div {
+    div()
+        .h(u(32.))
+        .mt(u(8.))
+        .px(u(10.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .text_size(u(SMALL_SIZE))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgba(TEXT_2))
+        .child(title)
+}
+
+/// A filled button; greyed and inert when not `on`.
+fn pill_button(id: &'static str, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(u(32.))
+        .px(u(12.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(u(6.))
+        .rounded(u(R_ROW))
+        .text_size(u(SMALL_SIZE))
+        .font_weight(FontWeight::SEMIBOLD)
+        .bg(rgba(if on { 0x2a6fc0ff } else { RAISED }))
+        .text_color(rgba(if on { TEXT_STRONG } else { TEXT_3 }))
+        .when(on, |d| d.cursor_pointer().hover(|s| s.bg(rgba(0x3580d6ff))))
+        .child(label.into())
+}
+
+/// An icon, a title and a line of text, for panels with nothing to list yet.
+fn note(ic: &'static str, title: &'static str, body: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(u(8.))
+        .px(u(16.))
+        .pt(u(40.))
+        .text_center()
+        .child(icon_sized(ic, TEXT_3, 28.))
+        .child(div().text_color(rgba(TEXT_STRONG)).child(title))
+        .child(
+            div()
+                .text_size(u(SMALL_SIZE))
+                .text_color(rgba(TEXT_2))
+                .child(body),
+        )
+}
+
 /// The unsaved-changes dot.
 fn dot() -> Div {
     div()
@@ -234,12 +300,33 @@ enum Popover {
         query: String,
         sel: usize,
     },
-    /// A menu from the menu bar, by index into MENUS.
+    /// The menus behind the rail's menu button: `menu` indexes MENUS, `sel` is the
+    /// highlighted item of its submenu, None while moving through the menu names.
     Menu {
         menu: usize,
-        sel: usize,
+        sel: Option<usize>,
     },
 }
+
+/// What the sidebar shows, picked on the rail.
+#[derive(Clone, Copy, PartialEq)]
+enum Panel {
+    Files,
+    Search,
+    Git,
+    Extensions,
+    Profile,
+}
+
+/// A sidebar text box that has the keyboard.
+#[derive(Clone, Copy, PartialEq)]
+enum Field {
+    Search,
+    Commit,
+}
+
+/// Find in files: per file, (row, byte column, line).
+type Hits = Vec<(String, Vec<(usize, usize, String)>)>;
 
 /// The menu bar. `None` draws a separator.
 #[rustfmt::skip]
@@ -287,6 +374,46 @@ struct Ki {
     reveal_h: bool,
     /// First press of a chord, waiting for the second.
     pending_chord: Option<String>,
+    panel: Panel,
+    field: Option<Field>,
+    query: String,
+    /// Results of the last search, and whether it stopped at the cap.
+    hits: Option<(Hits, bool)>,
+    git: git::Status,
+    commit_msg: String,
+    profile: git::Profile,
+}
+
+const MAX_HITS: usize = 1000;
+
+/// Case-insensitive (ASCII) search through the project's text files.
+fn search_files(root: &Path, files: &[String], query: &str) -> (Hits, bool) {
+    let q = query.to_ascii_lowercase();
+    let (mut out, mut n): (Hits, usize) = (vec![], 0);
+    for rel in files {
+        let path = root.join(rel);
+        if std::fs::metadata(&path).map_or(true, |m| m.len() > 2_000_000) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue; // binary or not UTF-8
+        };
+        let mut found = vec![];
+        for (row, line) in text.lines().enumerate() {
+            if let Some(col) = line.to_ascii_lowercase().find(&q) {
+                found.push((row, col, line.to_string()));
+                n += 1;
+                if n >= MAX_HITS {
+                    out.push((rel.clone(), found));
+                    return (out, true);
+                }
+            }
+        }
+        if !found.is_empty() {
+            out.push((rel.clone(), found));
+        }
+    }
+    (out, false)
 }
 
 fn visible(name: &str) -> bool {
@@ -409,6 +536,7 @@ fn open_terminal(dir: &Path, run: Option<&str>) {
 
 impl Ki {
     fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
+        let git = git::status(&root);
         Self {
             focus: cx.focus_handle(),
             entries: read_dir_sorted(&root, 0),
@@ -429,12 +557,21 @@ impl Ki {
             dragging: false,
             pending_chord: None,
             reveal_h: false,
+            panel: Panel::Files,
+            field: None,
+            query: String::new(),
+            hits: None,
+            git,
+            commit_msg: String::new(),
+            profile: git::Profile::default(),
         }
     }
 
     fn set_root(&mut self, root: PathBuf) {
         self.entries = read_dir_sorted(&root, 0);
         self.branch = git_branch(&root);
+        self.git = git::status(&root);
+        self.hits = None;
         self.files.clear();
         self.tabs.clear();
         self.active = None;
@@ -554,6 +691,7 @@ impl Ki {
             Ok(()) => {
                 buf.mark_saved();
                 self.status = Some(format!("Saved {name}").into());
+                self.git = git::status(&self.root);
                 true
             }
             Err(e) => {
@@ -692,6 +830,10 @@ impl Ki {
             Cmd::Quit => {
                 self.guard_unsaved(None, window, cx, |_, window, _| window.remove_window())
             }
+            Cmd::ShowFiles => self.show_panel(Panel::Files),
+            Cmd::ShowSearch => self.show_panel(Panel::Search),
+            Cmd::ShowGit => self.show_panel(Panel::Git),
+            Cmd::ShowExtensions => self.show_panel(Panel::Extensions),
         }
         if matches!(cmd, Cmd::Cut | Cmd::Paste | Cmd::Undo | Cmd::Redo) {
             self.status = None;
@@ -747,7 +889,151 @@ impl Ki {
 
     fn open_menu(&mut self, menu: usize) {
         let first = self.menu_step(menu, MENUS[menu].1.len() - 1, 1);
-        self.popover = Popover::Menu { menu, sel: first };
+        self.popover = Popover::Menu {
+            menu,
+            sel: Some(first),
+        };
+    }
+
+    // ---------- sidebar panels ----------
+
+    fn show_panel(&mut self, p: Panel) {
+        self.panel = p;
+        self.show_sidebar = true;
+        match p {
+            Panel::Git => self.git = git::status(&self.root),
+            Panel::Profile => self.profile = git::profile(&self.root),
+            _ => {}
+        }
+        self.field = (p == Panel::Search).then_some(Field::Search);
+    }
+
+    /// A rail button: opens its panel, or hides the sidebar when it is already showing.
+    fn rail_click(&mut self, p: Panel) {
+        if self.show_sidebar && self.panel == p {
+            self.show_sidebar = false;
+            self.field = None;
+        } else {
+            self.show_panel(p);
+        }
+    }
+
+    fn field_text(&mut self, f: Field) -> &mut String {
+        match f {
+            Field::Search => &mut self.query,
+            Field::Commit => &mut self.commit_msg,
+        }
+    }
+
+    fn submit_field(&mut self, f: Field) {
+        match f {
+            Field::Search => {
+                if self.query.trim().is_empty() {
+                    self.hits = None;
+                    return;
+                }
+                if self.files.is_empty() {
+                    self.files = walk(&self.root);
+                }
+                // ponytail: searches on the UI thread; fine up to MAX_FILES, move to a task if it lags.
+                self.hits = Some(search_files(&self.root, &self.files, &self.query));
+            }
+            Field::Commit => self.commit(),
+        }
+    }
+
+    /// Keys for a focused sidebar text box. None: not ours, let the keymap have it.
+    fn field_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> Option<bool> {
+        let f = self.field?;
+        let ks = &ev.keystroke;
+        let key = ks.key.as_str();
+        if ks.modifiers.control {
+            return match key {
+                "v" => {
+                    let t = cx.read_from_clipboard().and_then(|c| c.text())?;
+                    self.field_text(f).push_str(t.lines().next().unwrap_or(""));
+                    Some(true)
+                }
+                // Editing keys would act on the hidden file: keep them here.
+                "a" | "c" | "x" | "z" | "y" | "backspace" => Some(true),
+                _ => None,
+            };
+        }
+        match key {
+            "escape" => self.field = None,
+            "backspace" => {
+                self.field_text(f).pop();
+            }
+            "enter" => self.submit_field(f),
+            _ => {
+                let Some(ch) = ks.key_char.as_deref() else {
+                    return Some(true); // arrows and the like do nothing here
+                };
+                // With a file open, typed text arrives through the input handler.
+                if self.active_tab().is_some_and(|t| t.buf().is_some()) {
+                    return Some(false);
+                }
+                self.field_text(f).push_str(ch);
+            }
+        }
+        Some(true)
+    }
+
+    /// Opens a file with the cursor at `row` and byte column `col`.
+    fn open_at(&mut self, path: PathBuf, row: usize, col: usize) {
+        self.open(path);
+        self.field = None;
+        if let Some(b) = self.buf_mut() {
+            let col = b
+                .lines
+                .get(row)
+                .map_or(0, |l| l.text[..col.min(l.text.len())].chars().count());
+            b.move_to(Pos { row, col }, false);
+            self.reveal_cursor();
+        }
+    }
+
+    fn git_do(&mut self, r: Result<(), String>) {
+        if let Err(e) = r {
+            self.status = Some(e.into());
+        }
+        self.git = git::status(&self.root);
+    }
+
+    fn commit(&mut self) {
+        let msg = self.commit_msg.trim().to_string();
+        if msg.is_empty() || !self.git.changes.iter().any(|c| c.staged.is_some()) {
+            return;
+        }
+        match git::commit(&self.root, &msg) {
+            Ok(summary) => {
+                self.status = Some(summary.into());
+                self.commit_msg.clear();
+                self.field = None;
+            }
+            Err(e) => self.status = Some(e.into()),
+        }
+        self.git = git::status(&self.root);
+    }
+
+    fn push(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        self.status = Some("Pushing…".into());
+        let task = cx
+            .background_executor()
+            .spawn(async move { git::push(&root) });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.status = Some(match &r {
+                    Ok(()) => "Pushed".into(),
+                    Err(e) => e.clone().into(),
+                });
+                this.git = git::status(&this.root);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Commands matching what follows the palette's ">", in list order until something is typed.
@@ -786,6 +1072,11 @@ impl Ki {
             true
         } else if self.popover_key(ev, window, cx) {
             true
+        } else if let Some(h) = (self.popover == Popover::None)
+            .then(|| self.field_key(ev, cx))
+            .flatten()
+        {
+            h
         } else if let Some(s) = keymap::stroke(&ev.keystroke)
             && self.keymap_key(s, window, cx)
         {
@@ -848,23 +1139,16 @@ impl Ki {
         }
         if let Popover::Menu { menu, sel } = self.popover {
             let n = MENUS.len();
-            match key {
-                "down" => {
-                    self.popover = Popover::Menu {
-                        menu,
-                        sel: self.menu_step(menu, sel, 1),
-                    }
-                }
-                "up" => {
-                    self.popover = Popover::Menu {
-                        menu,
-                        sel: self.menu_step(menu, sel, -1),
-                    }
-                }
-                "left" => self.open_menu((menu + n - 1) % n),
-                "right" => self.open_menu((menu + 1) % n),
-                "enter" | "space" => {
-                    if let Some(cmd) = MENUS[menu].1[sel].filter(|&c| self.enabled(c)) {
+            let to = |menu, sel| Popover::Menu { menu, sel };
+            match (key, sel) {
+                ("down", None) => self.popover = to((menu + 1) % n, None),
+                ("up", None) => self.popover = to((menu + n - 1) % n, None),
+                ("right" | "enter" | "space", None) => self.open_menu(menu),
+                ("down", Some(i)) => self.popover = to(menu, Some(self.menu_step(menu, i, 1))),
+                ("up", Some(i)) => self.popover = to(menu, Some(self.menu_step(menu, i, -1))),
+                ("left", Some(_)) => self.popover = to(menu, None),
+                ("enter" | "space", Some(i)) => {
+                    if let Some(cmd) = MENUS[menu].1[i].filter(|&c| self.enabled(c)) {
                         self.run(cmd, window, cx);
                     }
                 }
@@ -1101,6 +1385,7 @@ impl Ki {
     }
 
     fn code_mouse_down(&mut self, row: usize, ev: &MouseDownEvent, window: &Window) {
+        self.field = None;
         let Some(p) = self.code_pos(row, ev.position.x, window) else {
             return;
         };
@@ -1181,6 +1466,56 @@ impl Ki {
     // ---------- sidebar ----------
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(u(SIDEBAR_W))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .pt(u(8.))
+            .px(u(10.))
+            .pb(u(10.))
+            .gap(u(2.))
+            // top row
+            .child(
+                div()
+                    .h(u(BAR_H))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(6.))
+                    .px(u(4.))
+                    .child(
+                        icon_button("toggle-sidebar", "panel-left").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.show_sidebar = false;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgba(TEXT_STRONG))
+                            .child(self.panel_title()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
+                    ),
+            )
+            .map(|d| match self.panel {
+                Panel::Files => self.files_panel(d, cx),
+                Panel::Search => self.search_panel(d, cx),
+                Panel::Git => self.git_panel(d, cx),
+                Panel::Extensions => self.extensions_panel(d),
+                Panel::Profile => self.profile_panel(d, cx),
+            })
+    }
+
+    fn files_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
         let section = |title: &'static str, right: AnyElement| {
             div()
                 .h(u(32.))
@@ -1215,46 +1550,7 @@ impl Ki {
         };
         let project_open = matches!(self.popover, Popover::Project { .. });
 
-        div()
-            .w(u(SIDEBAR_W))
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .pt(u(8.))
-            .px(u(10.))
-            .pb(u(10.))
-            .gap(u(2.))
-            // top row
-            .child(
-                div()
-                    .h(u(BAR_H))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(u(6.))
-                    .px(u(4.))
-                    .child(
-                        icon_button("toggle-sidebar", "panel-left").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.show_sidebar = false;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgba(TEXT_STRONG))
-                            .child("KI"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .window_control_area(WindowControlArea::Drag),
-                    ),
-            )
+        d
             // project card -> project popover
             .child(
                 div()
@@ -1472,8 +1768,6 @@ impl Ki {
                     )),
                 )
             })
-            .child(self.menu_bar(cx))
-            .child(div().w_px().h(u(16.)).mx(u(6.)).bg(rgba(LINE)))
             .children(crumbs.into_iter().enumerate().flat_map(move |(i, c)| {
                 let last = i + 1 == n;
                 let mut v = vec![
@@ -1521,83 +1815,675 @@ impl Ki {
             .child(control("win-close", "x", WindowControlArea::Close, true))
     }
 
-    fn menu_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = match self.popover {
-            Popover::Menu { menu, sel } => Some((menu, sel)),
-            _ => None,
+    fn panel_title(&self) -> &'static str {
+        match self.panel {
+            Panel::Files => "Files",
+            Panel::Search => "Search",
+            Panel::Git => "Source control",
+            Panel::Extensions => "Extensions",
+            Panel::Profile => "Profile",
+        }
+    }
+
+    /// A one-line text box in the sidebar. Click to type; Enter submits, Esc leaves.
+    fn text_field(
+        &self,
+        id: &'static str,
+        f: Field,
+        placeholder: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let focused = self.field == Some(f);
+        let value = match f {
+            Field::Search => self.query.clone(),
+            Field::Commit => self.commit_msg.clone(),
         };
+        let empty = value.is_empty();
         div()
+            .id(id)
+            .h(u(34.))
             .flex()
             .flex_none()
             .items_center()
-            .children(MENUS.iter().enumerate().map(|(i, (name, items))| {
-                let this_open = open.is_some_and(|o| o.0 == i);
-                div()
-                .relative()
-                .child(
-                    div()
-                        .id(ElementId::NamedInteger("menu".into(), i as u64))
-                        .h(u(28.))
-                        .px(u(8.))
-                        .flex()
-                        .items_center()
-                        .rounded(u(R_ROW))
-                        .text_color(rgba(if this_open { TEXT_STRONG } else { TEXT_2 }))
-                        .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT_STRONG)))
-                        .when(this_open, |d| d.bg(rgba(SELECT)))
-                        .child(*name)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if this_open {
-                                    this.popover = Popover::None;
-                                } else {
-                                    this.open_menu(i);
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        // With one menu open, pointing at another title opens that one.
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            if *hovered
-                                && matches!(this.popover, Popover::Menu { menu, .. } if menu != i)
-                            {
-                                this.open_menu(i);
-                                cx.notify();
-                            }
-                        })),
-                )
-                .when_some(open.filter(|o| o.0 == i), |d, (_, sel)| {
-                    d.child(
-                        div().absolute().top(u(32.)).left_0().child(deferred(
-                            anchored()
-                                .snap_to_window()
-                                .child(self.menu_card(i, items, sel, cx)),
-                        )),
-                    )
-                })
-            }))
+            .px(u(10.))
+            .rounded(u(R_ROW))
+            .bg(rgba(OVERLAY))
+            .border_1()
+            .border_color(rgba(if focused { FOCUS } else { LINE_STRONG }))
+            .cursor_text()
+            .when(!empty, |d| {
+                d.child(clip_path(value).text_color(rgba(TEXT_STRONG)))
+            })
+            .when(focused, |d| {
+                d.child(div().w(u(2.)).h(u(18.)).flex_none().bg(rgba(TEXT_STRONG)))
+            })
+            .when(empty, |d| {
+                d.child(clip(placeholder).text_color(rgba(TEXT_3)))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.field = Some(f);
+                    cx.notify();
+                }),
+            )
     }
 
-    fn menu_card(
+    fn search_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
+        let summary = match &self.hits {
+            None => "Type, then press Enter".to_string(),
+            Some((h, cut)) => {
+                let n: usize = h.iter().map(|f| f.1.len()).sum();
+                match n {
+                    0 => "No results".to_string(),
+                    _ => format!(
+                        "{n}{} {} in {} {}",
+                        if *cut { "+" } else { "" },
+                        if n == 1 { "result" } else { "results" },
+                        h.len(),
+                        if h.len() == 1 { "file" } else { "files" }
+                    ),
+                }
+            }
+        };
+        let qlen = self.query.len();
+        let mut k = 0u64;
+        let rows = self
+            .hits
+            .iter()
+            .flat_map(|(h, _)| h)
+            .flat_map(|(rel, found)| {
+                let name_start = rel.rfind('/').map_or(0, |p| p + 1);
+                let head = div()
+                    .h(u(ROW_H))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(6.))
+                    .px(u(10.))
+                    .child(icon(file_icon(&rel[name_start..]), TEXT_3))
+                    .child(clip(rel[name_start..].to_string()).text_color(rgba(TEXT_STRONG)))
+                    .child(
+                        clip_path(rel[..name_start].trim_end_matches('/').to_string())
+                            .flex_1()
+                            .text_size(u(TINY_SIZE))
+                            .text_color(rgba(TEXT_3)),
+                    )
+                    .child(
+                        div()
+                            .text_size(u(TINY_SIZE))
+                            .text_color(rgba(TEXT_2))
+                            .child(found.len().to_string()),
+                    )
+                    .into_any_element();
+                let lines = found.iter().map(|(row, col, line)| {
+                    k += 1;
+                    let shown = line.trim_start();
+                    let cut = line.len() - shown.len();
+                    let hl: Vec<(Range<usize>, HighlightStyle)> = (*col >= cut)
+                        .then(|| {
+                            (
+                                col - cut..(col - cut + qlen).min(shown.len()),
+                                HighlightStyle {
+                                    color: Some(rgba(TEXT_STRONG).into()),
+                                    background_color: Some(rgba(CODE_SELECT).into()),
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                        .into_iter()
+                        .collect();
+                    let (path, row, col) = (self.root.join(rel), *row, *col);
+                    div()
+                        .id(ElementId::NamedInteger("hit".into(), k))
+                        .h(u(26.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(u(8.))
+                        .pl(u(32.))
+                        .pr(u(10.))
+                        .rounded(u(R_ROW))
+                        .cursor_pointer()
+                        .text_size(u(SMALL_SIZE))
+                        .hover(|s| s.bg(rgba(HOVER)))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(u(TINY_SIZE))
+                                .text_color(rgba(TEXT_3))
+                                .child((row + 1).to_string()),
+                        )
+                        .child(clip(StyledText::new(shown.to_string()).with_highlights(hl)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_at(path.clone(), row, col);
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                });
+                std::iter::once(head).chain(lines.collect::<Vec<_>>())
+            });
+        let rows: Vec<AnyElement> = rows.collect();
+        d.child(div().px(u(2.)).pt(u(4.)).child(self.text_field(
+            "search-box",
+            Field::Search,
+            "Search in files",
+            cx,
+        )))
+        .child(
+            div()
+                .px(u(10.))
+                .py(u(8.))
+                .text_size(u(TINY_SIZE))
+                .text_color(rgba(TEXT_3))
+                .child(summary),
+        )
+        .child(
+            div()
+                .id("search-results")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .children(rows),
+        )
+    }
+
+    fn git_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
+        if !self.git.repo {
+            return d.child(
+                note(
+                    "git-branch",
+                    "Not a git repository",
+                    "Start tracking changes to this folder with git.",
+                )
+                .child(
+                    pill_button("git-init", "Initialize repository", true).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            let r = git::init(&this.root);
+                            this.git_do(r);
+                            this.branch = git_branch(&this.root);
+                            cx.notify();
+                        },
+                    )),
+                ),
+            );
+        }
+        let staged: Vec<&git::Change> = self
+            .git
+            .changes
+            .iter()
+            .filter(|c| c.staged.is_some())
+            .collect();
+        let changed: Vec<&git::Change> = self
+            .git
+            .changes
+            .iter()
+            .filter(|c| c.unstaged.is_some())
+            .collect();
+        let can_commit = !staged.is_empty() && !self.commit_msg.trim().is_empty();
+        let ahead = self.git.ahead.unwrap_or(0);
+        let rows = |list: &[&git::Change], is_staged: bool, cx: &mut Context<Self>| {
+            list.iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let letter = if is_staged { c.staged } else { c.unstaged }.unwrap_or('M');
+                    let colour = match letter {
+                        'A' | 'U' => GIT_ADDED,
+                        'D' => GIT_DELETED,
+                        _ => GIT_MODIFIED,
+                    };
+                    let name_start = c.path.rfind('/').map_or(0, |p| p + 1);
+                    let path = c.path.clone();
+                    let full = self.root.join(&c.path);
+                    div()
+                        .id(ElementId::NamedInteger(
+                            if is_staged { "staged" } else { "changed" }.into(),
+                            i as u64,
+                        ))
+                        .group("git-row")
+                        .h(u(ROW_H))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(u(6.))
+                        .px(u(10.))
+                        .rounded(u(R_ROW))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(HOVER)))
+                        .child(icon(file_icon(&c.path[name_start..]), TEXT_3))
+                        .child(clip(c.path[name_start..].to_string()))
+                        .child(
+                            clip_path(c.path[..name_start].trim_end_matches('/').to_string())
+                                .flex_1()
+                                .text_size(u(TINY_SIZE))
+                                .text_color(rgba(TEXT_3)),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::NamedInteger(
+                                    if is_staged { "unstage" } else { "stage" }.into(),
+                                    i as u64,
+                                ))
+                                .size(u(22.))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .rounded(u(6.))
+                                .invisible()
+                                .group_hover("git-row", |s| s.visible())
+                                .hover(|s| s.bg(rgba(SELECT)))
+                                .child(icon_sized(
+                                    if is_staged { "minus" } else { "plus" },
+                                    TEXT_2,
+                                    14.,
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let r = if is_staged {
+                                        git::unstage(&this.root, &path)
+                                    } else {
+                                        git::stage(&this.root, &path)
+                                    };
+                                    this.git_do(r);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w(u(12.))
+                                .flex_none()
+                                .text_size(u(SMALL_SIZE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgba(colour))
+                                .child(letter.to_string()),
+                        )
+                        .when(letter != 'D', |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                this.open(full.clone());
+                                this.field = None;
+                                cx.notify();
+                            }))
+                        })
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>()
+        };
+        let staged_rows = rows(&staged, true, cx);
+        let changed_rows = rows(&changed, false, cx);
+        d.child(
+            div()
+                .h(u(30.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(u(6.))
+                .px(u(8.))
+                .text_size(u(SMALL_SIZE))
+                .text_color(rgba(TEXT_2))
+                .child(icon_sized("git-branch", TEXT_2, 14.))
+                .child(clip(self.branch.clone().unwrap_or_else(|| "No branch".into())).flex_1())
+                .when(ahead > 0, |d| {
+                    d.child(
+                        pill_button("git-push", format!("Push {ahead}"), true)
+                            .child(icon_sized("arrow-up-from-line", TEXT_STRONG, 14.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.push(cx);
+                                cx.notify();
+                            })),
+                    )
+                })
+                .child(
+                    icon_button("git-refresh", "rotate-ccw").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.git = git::status(&this.root);
+                            cx.notify();
+                        },
+                    )),
+                ),
+        )
+        .child(div().px(u(2.)).pt(u(4.)).child(self.text_field(
+            "commit-box",
+            Field::Commit,
+            "Message (Enter to commit)",
+            cx,
+        )))
+        .child(
+            div().px(u(2.)).pt(u(6.)).child(
+                pill_button(
+                    "git-commit",
+                    if staged.is_empty() {
+                        "Stage changes to commit".to_string()
+                    } else {
+                        format!(
+                            "Commit {} file{}",
+                            staged.len(),
+                            if staged.len() == 1 { "" } else { "s" }
+                        )
+                    },
+                    can_commit,
+                )
+                .w_full()
+                .when(can_commit, |d| {
+                    d.on_click(cx.listener(|this, _, _, cx| {
+                        this.commit();
+                        cx.notify();
+                    }))
+                }),
+            ),
+        )
+        .child(
+            div()
+                .id("git-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .when(!staged_rows.is_empty(), |d| {
+                    d.child(section_head(format!(
+                        "Staged changes  {}",
+                        staged_rows.len()
+                    )))
+                    .children(staged_rows)
+                })
+                .child(
+                    section_head(format!("Changes  {}", changed_rows.len())).when(
+                        !changed_rows.is_empty(),
+                        |d| {
+                            d.child(
+                                div()
+                                    .id("stage-all")
+                                    .flex()
+                                    .items_center()
+                                    .gap(u(4.))
+                                    .px(u(6.))
+                                    .py(u(2.))
+                                    .rounded(u(6.))
+                                    .cursor_pointer()
+                                    .font_weight(FontWeight::NORMAL)
+                                    .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT_STRONG)))
+                                    .child(icon_sized("plus", TEXT_2, 13.))
+                                    .child("Stage all")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let r = git::stage_all(&this.root);
+                                        this.git_do(r);
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    ),
+                )
+                .children(changed_rows)
+                .when(self.git.changes.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .px(u(10.))
+                            .py(u(6.))
+                            .text_size(u(SMALL_SIZE))
+                            .text_color(rgba(TEXT_3))
+                            .child("No changes. Everything is committed."),
+                    )
+                }),
+        )
+    }
+
+    fn extensions_panel(&self, d: Div) -> Div {
+        d.child(note(
+            "blocks",
+            "Extensions arrive in a later version",
+            "You'll be able to add languages, themes and tools to KI here.",
+        ))
+    }
+
+    fn profile_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
+        let p = &self.profile;
+        let line = |ic: &'static str, text: Option<String>, missing: &'static str| {
+            div()
+                .min_h(u(ROW_H))
+                .flex()
+                .items_center()
+                .gap(u(8.))
+                .px(u(10.))
+                .child(icon(ic, TEXT_2))
+                .child(match text {
+                    Some(t) => clip(t),
+                    None => clip(missing).text_color(rgba(TEXT_3)),
+                })
+        };
+        let unset = p.name.is_none() || p.email.is_none();
+        d.child(section_head("Git identity".to_string()))
+            .child(line("circle-user", p.name.clone(), "No name set"))
+            .child(line("at-sign", p.email.clone(), "No email set"))
+            .when(unset, |d| {
+                d.child(
+                    div()
+                        .px(u(10.))
+                        .text_size(u(TINY_SIZE))
+                        .text_color(rgba(TEXT_3))
+                        .child("Set them with git config --global user.name and user.email."),
+                )
+            })
+            .child(section_head("Repository".to_string()))
+            .child(match p.web.clone() {
+                Some(url) => div()
+                    .id("open-remote")
+                    .min_h(u(ROW_H))
+                    .flex()
+                    .items_center()
+                    .gap(u(8.))
+                    .px(u(10.))
+                    .rounded(u(R_ROW))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(HOVER)))
+                    .child(icon("external-link", TEXT_2))
+                    .child(clip_path(url.trim_start_matches("https://").to_string()))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
+                    .into_any_element(),
+                None => line("git-branch", None, "No remote named origin").into_any_element(),
+            })
+            .child(section_head("GitHub account".to_string()))
+            .child(
+                div()
+                    .px(u(10.))
+                    .text_size(u(SMALL_SIZE))
+                    .text_color(rgba(TEXT_2))
+                    .child(
+                        "Signing in with GitHub arrives in a later version. \
+                         Your pull requests, issues and activity will show here.",
+                    ),
+            )
+    }
+
+    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let menu = match self.popover {
+            Popover::Menu { menu, sel } => Some((menu, sel)),
+            _ => None,
+        };
+        let menus = menu.map(|(m, sel)| self.menus_card(m, sel, cx).into_any_element());
+        let btn = |id: &'static str, ic: &'static str, active: bool| {
+            div()
+                .id(id)
+                .size(u(40.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(u(R_ROW))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(HOVER)))
+                .when(active, |d| d.bg(rgba(SELECT)))
+                .child(icon_sized(
+                    ic,
+                    if active { TEXT_STRONG } else { TEXT_2 },
+                    20.,
+                ))
+        };
+        let panel_btn = |id: &'static str, ic: &'static str, p: Panel| {
+            btn(id, ic, self.show_sidebar && self.panel == p).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.rail_click(p);
+                    cx.notify();
+                },
+            ))
+        };
+        let changes = self.git.changes.len();
+        div()
+            .w(u(RAIL_W))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(u(8.))
+            .pb(u(10.))
+            .gap(u(4.))
+            .child(
+                div()
+                    .relative()
+                    .child(btn("rail-menu", "menu", menu.is_some()).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.popover = match menu {
+                                Some(_) => Popover::None,
+                                None => Popover::Menu { menu: 0, sel: None },
+                            };
+                            cx.notify();
+                        }),
+                    ))
+                    .when_some(menus, |d, card| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(u(46.))
+                                .child(deferred(anchored().snap_to_window().child(card))),
+                        )
+                    }),
+            )
+            .child(div().h(u(6.)))
+            .child(panel_btn("rail-files", "files", Panel::Files))
+            .child(panel_btn("rail-search", "search", Panel::Search))
+            .child(
+                div()
+                    .relative()
+                    .child(panel_btn("rail-git", "git-compare", Panel::Git))
+                    .when(changes > 0, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(u(2.))
+                                .right(u(1.))
+                                .min_w(u(16.))
+                                .h(u(16.))
+                                .px(u(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(rgba(FOCUS))
+                                .text_size(u(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgba(0x0b0b0bff))
+                                .child(if changes > 99 {
+                                    "99+".into()
+                                } else {
+                                    changes.to_string()
+                                }),
+                        )
+                    }),
+            )
+            .child(panel_btn("rail-ext", "blocks", Panel::Extensions))
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(panel_btn("rail-profile", "circle-user", Panel::Profile))
+            .child(
+                btn("rail-settings", "settings", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.open_shortcuts();
+                    cx.notify();
+                })),
+            )
+    }
+
+    /// The menu names, and the open one's items beside them.
+    fn menus_card(
         &self,
         menu: usize,
-        items: &[Option<Cmd>],
-        sel: usize,
+        sel: Option<usize>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        Self::popover_card()
-            .relative()
-            .id("menu-card")
-            .min_w(u(280.))
-            .p(u(6.))
-            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
-                // A click on another title has already switched menus; leave that one open.
-                if matches!(this.popover, Popover::Menu { menu: m, .. } if m == menu) {
+        div()
+            .id("menus")
+            .flex()
+            .items_start()
+            .gap(u(4.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if matches!(this.popover, Popover::Menu { .. }) {
                     this.popover = Popover::None;
                     cx.notify();
                 }
             }))
+            .child(
+                Self::popover_card()
+                    .relative()
+                    .w(u(200.))
+                    .p(u(6.))
+                    .children(MENUS.iter().enumerate().map(|(i, (name, _))| {
+                        let on = i == menu;
+                        div()
+                        .id(ElementId::NamedInteger("menu-root".into(), i as u64))
+                        .h(u(32.))
+                        .px(u(10.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .rounded(u(R_ROW))
+                        .cursor_pointer()
+                        .text_color(rgba(if on { TEXT_STRONG } else { TEXT }))
+                        .hover(|s| s.bg(rgba(HOVER)))
+                        .when(on, |d| d.bg(rgba(SELECT)))
+                        .when(on && sel.is_none(), |d| {
+                            d.border_1().border_color(rgba(FOCUS))
+                        })
+                        .child(*name)
+                        .child(icon_sized("chevron-right", TEXT_3, 14.))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered
+                                && matches!(this.popover, Popover::Menu { menu, .. } if menu != i)
+                            {
+                                this.popover = Popover::Menu { menu: i, sel: None };
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_menu(i);
+                            cx.notify();
+                        }))
+                    })),
+            )
+            .child(
+                div()
+                    .mt(u(menu as f32 * 32.))
+                    .child(self.menu_card(MENUS[menu].1, sel, cx)),
+            )
+    }
+
+    fn menu_card(
+        &self,
+        items: &[Option<Cmd>],
+        sel: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        Self::popover_card()
+            .relative()
+            .min_w(u(280.))
+            .p(u(6.))
             .children(items.iter().enumerate().map(|(i, item)| {
                 match *item {
                     None => div()
@@ -1609,6 +2495,7 @@ impl Ki {
                     Some(cmd) => {
                         let on = self.enabled(cmd);
                         let label = COMMANDS.iter().find(|c| c.0 == cmd).map_or("", |c| c.2);
+                        let selected = sel == Some(i);
                         div()
                             .id(ElementId::NamedInteger("menu-item".into(), i as u64))
                             .h(u(32.))
@@ -1619,7 +2506,7 @@ impl Ki {
                             .rounded(u(R_ROW))
                             .text_color(rgba(if !on {
                                 TEXT_3
-                            } else if i == sel {
+                            } else if selected {
                                 TEXT_STRONG
                             } else {
                                 TEXT
@@ -1627,7 +2514,7 @@ impl Ki {
                             .when(on, |d| {
                                 d.cursor_pointer()
                                     .hover(|s| s.bg(rgba(HOVER)))
-                                    .when(i == sel, |d| d.bg(rgba(SELECT)))
+                                    .when(selected, |d| d.bg(rgba(SELECT)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.run(cmd, window, cx);
                                         cx.notify();
@@ -2805,6 +3692,13 @@ impl EntityInputHandler for Ki {
             }
             Popover::Project { .. } | Popover::Menu { .. } => {}
             Popover::None => {
+                if let Some(f) = self.field {
+                    if select.is_none() {
+                        self.field_text(f).push_str(text);
+                    }
+                    cx.notify();
+                    return;
+                }
                 if self.on_shortcuts_tab() {
                     return;
                 }
@@ -2873,6 +3767,8 @@ impl Render for Ki {
             .text_color(rgba(TEXT))
             .font_family(UI_FONT)
             .text_size(u(UI_SIZE))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.field = None))
+            .child(self.rail(cx))
             .when(self.show_sidebar, |d| d.child(self.sidebar(cx)))
             .child(self.main_area(cx))
             .children(self.popover_layer(cx))
@@ -2929,6 +3825,27 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_finds_lines_case_insensitively() {
+        let dir = std::env::temp_dir().join("ki-search-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.rs"),
+            "fn main() {
+    let Total = 1;
+}
+",
+        )
+        .unwrap();
+        std::fs::write(dir.join("b.bin"), [0xff, 0xfe, 0x00]).unwrap();
+        let files = vec!["a.rs".to_string(), "b.bin".to_string()];
+        let (hits, cut) = search_files(&dir, &files, "total");
+        assert!(!cut);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, [(1, 8, "    let Total = 1;".to_string())]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn closing_tabs_keeps_active_in_range() {

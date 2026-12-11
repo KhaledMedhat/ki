@@ -33,7 +33,12 @@ Rows 30px, popover items 36px, tabs 32px, bars 40px, status 28px. Radius: rows 8
 
 - **Project card** (sidebar top): opens the project popover (terminal, cargo run, reveal, open folder). Arrow keys + Enter, Esc closes, focus ring on the keyboard item.
 - **Quick open** (Ctrl P): centred popover over a scrim, typed query, fuzzy matches highlighted in FOCUS, ↑ ↓ Enter Esc.
-- **Menu bar**: File, Edit, View, Terminal, Help in the top bar, before the breadcrumb. Click or Alt + first letter opens a menu; pointing at another title switches; ↑ ↓ skip separators and greyed items, ← → move between menus, Enter runs, Esc or a click outside closes. Items show their first shortcut; ones that can't act now (Save with no file, cargo run without Cargo.toml) are greyed. Selection, Go and Run menus are left out until there is enough to put in them.
+- **Activity rail** (48 px, far left): ☰ menus at the top, then Files, Search, Source control (badge = changed files) and Extensions; Profile and Settings at the bottom. Clicking the active panel's button hides the sidebar. The sidebar header names the panel.
+- **Menus** (☰ or Alt + first letter): File, Edit, View, Terminal, Help as a list with each one's items beside it. ↑ ↓ move, → or Enter opens a menu, ← goes back, Esc or a click outside closes. Items show their first shortcut; ones that can't act now (Save with no file, cargo run without Cargo.toml) are greyed.
+- **Search** (Ctrl Shift F): find in files, case-insensitive, Enter to search, up to 1000 hits; click a hit to open the file at that line.
+- **Source control** (Ctrl Shift G): the git command line underneath. Branch, Push when ahead of upstream, commit message box (Enter commits), Staged changes and Changes with + / − on hover and VS Code's letter colours. Not a repository: Initialize repository.
+- **Extensions** and the **GitHub account** part of Profile say plainly that they come later. Profile shows the git name and email commits are made as, and opens the origin remote in the browser.
+- Sidebar text boxes take the keyboard when clicked; Esc or clicking elsewhere gives it back to the editor.
 - **Command palette** (Ctrl Shift P): the same popover with a leading `>`. Lists every command in the keymap with its first shortcut, fuzzy filtered by label; Enter runs it. Deleting the `>` returns to files, typing `>` in Go to file switches to commands. The list scrolls past 12 rows.
 - **Tabs**: pills; close button visible on the active tab and on hover.
 - **Editor**: 2px white caret, current line `#ffffff08`, selection `#264f78`, current line number brighter. Unsaved tabs show a dot in place of the close x (x on hover); closing them or the window asks Save / Don't save / Cancel. Line endings and the final newline are kept; binary and non-UTF-8 files open read only.
@@ -47,7 +52,7 @@ Every command has a shortcut the user can change in the **Keyboard shortcuts** t
 
 Every command in the Shortcuts tab has a one-line description under its name.
 
-Defaults: Ctrl P go to file · Ctrl Shift P command palette · Ctrl , or Ctrl K Ctrl S shortcuts · Ctrl B sidebar · Ctrl L agent · Ctrl S save · Ctrl W close tab · Ctrl Z undo · Ctrl Y or Ctrl Shift Z redo · Ctrl C / X / V / A · Ctrl = (or +) / - / 0 zoom · Ctrl O open folder · Ctrl ` terminal.
+Defaults: Ctrl P go to file · Ctrl Shift E files · Ctrl Shift F search · Ctrl Shift G source control · Ctrl Shift X extensions · Ctrl Shift P command palette · Ctrl , or Ctrl K Ctrl S shortcuts · Ctrl B sidebar · Ctrl L agent · Ctrl S save · Ctrl W close tab · Ctrl Z undo · Ctrl Y or Ctrl Shift Z redo · Ctrl C / X / V / A · Ctrl = (or +) / - / 0 zoom · Ctrl O open folder · Ctrl ` terminal.
 
 Editor keys (fixed): arrows, Ctrl+arrows by word, Shift extends, Home (first non-blank, then column 0), End, Ctrl Home/End, Page Up/Down, Enter keeps indentation, Tab inserts spaces to the next stop of 4, Ctrl Backspace/Delete by word. Mouse: click, Shift click, drag, double click word, triple click line. Long lines scroll sideways with Shift + wheel or a trackpad, and the view follows the cursor. Text arrives through GPUI's input handler, so IMEs (Chinese, Japanese, Korean) and dead keys work; text still being composed is underlined. Right-to-left text (Arabic, Hebrew) inside a line keeps its caret, selection and click positions on the glyphs DirectWrite actually drew, including inside lam-alef ligatures; a selection across a direction change can be several bands. The sideways scroll range uses measured widths, so CJK and Arabic lines scroll exactly to their end.
 

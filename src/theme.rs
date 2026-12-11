@@ -30,6 +30,10 @@ pub const CODE: u32 = 0xd6d6ddff;
 // Accent and states
 pub const FOCUS: u32 = 0x4c9df3ff; // focus ring, fuzzy-match letters
 pub const CLOSE_HOVER: u32 = 0xe81123ff;
+// Source control letters (VS Code's)
+pub const GIT_ADDED: u32 = 0x81b88bff;
+pub const GIT_MODIFIED: u32 = 0xe2c08dff;
+pub const GIT_DELETED: u32 = 0xe5756bff;
 
 // Syntax (Cursor Dark)
 pub const SYN_KEYWORD: u32 = 0x83d6c5ff;
@@ -56,6 +60,7 @@ pub const TAB_H: f32 = 32.;
 pub const STATUS_H: f32 = 28.;
 pub const AGENT_W: f32 = 380.;
 pub const SIDEBAR_W: f32 = 280.;
+pub const RAIL_W: f32 = 48.;
 pub const GUTTER_W: f32 = 64.;
 pub const ICON: f32 = 18.;
 pub const ICON_SM: f32 = 15.;
