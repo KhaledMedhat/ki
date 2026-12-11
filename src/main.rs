@@ -43,7 +43,7 @@ const IGNORED: &[&str] = &[".git", "target", "node_modules"];
 const MAX_FILES: usize = 20_000;
 const MAX_RESULTS: usize = 12;
 
-// ---------- assets (icons are Lucide, ISC licence: assets/icons/LICENSE) ----------
+// ---------- assets (icons are Phosphor, regular weight, MIT licence: assets/icons/LICENSE) ----------
 
 macro_rules! embed {
     ($($p:literal),* $(,)?) => { &[$(($p, include_bytes!(concat!("../assets/", $p)) as &[u8])),*] };

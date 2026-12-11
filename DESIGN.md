@@ -27,7 +27,7 @@ Segoe UI 14px (13 secondary, 12 hints). Cascadia Mono 14px on 22px lines. Semibo
 
 ## Shape and spacing
 
-Rows 30px, popover items 36px, tabs 32px, bars 40px, status 28px. Radius: rows 8, cards 12, popovers 14, composer 16. Sidebar 280px, agent panel 380px. Buttons 32px. Icons Lucide 18px / 1.5 stroke.
+Rows 30px, popover items 36px, tabs 32px, top bar and status bar 32px. Radius: rows 8, cards 12, popovers 14, composer 16. Sidebar 280px, agent panel 380px. Buttons 32px (28px in the top bar). Icons: Phosphor, regular weight, 18px (15px in the top bar), so KI does not look like the Lucide-based editors.
 
 ## Components
 
