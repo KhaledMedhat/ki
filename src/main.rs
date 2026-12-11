@@ -33,7 +33,7 @@ use gpui::{
     Pixels, Point, PromptLevel, ScrollEvent, ScrollHandle, ScrollStrategy, ShapedLine,
     SharedString, Stateful, StyledText, Svg, TextRun, TitlebarOptions, UTF16Selection,
     UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, anchored,
-    canvas, deferred, div, font, point, prelude::*, px, rgba, size, svg, uniform_list,
+    canvas, deferred, div, font, img, point, prelude::*, px, rgba, size, svg, uniform_list,
 };
 use gpui_platform::application;
 use keymap::{COMMANDS, Cmd, Keymap};
@@ -43,7 +43,8 @@ const IGNORED: &[&str] = &[".git", "target", "node_modules"];
 const MAX_FILES: usize = 20_000;
 const MAX_RESULTS: usize = 12;
 
-// ---------- assets (icons are Phosphor, regular weight, MIT licence: assets/icons/LICENSE) ----------
+// ---------- assets (icons are Phosphor, regular weight, MIT licence: assets/icons/LICENSE;
+// language logos are devicon, MIT licence: assets/logos/LICENSE) ----------
 
 macro_rules! embed {
     ($($p:literal),* $(,)?) => { &[$(($p, include_bytes!(concat!("../assets/", $p)) as &[u8])),*] };
@@ -82,6 +83,40 @@ const ASSETS: &[(&str, &[u8])] = embed!(
     "icons/plus.svg",
     "icons/arrow-down.svg",
     "icons/case-sensitive.svg",
+    "logos/bash.svg",
+    "logos/c.svg",
+    "logos/cplusplus.svg",
+    "logos/csharp.svg",
+    "logos/css3.svg",
+    "logos/dart.svg",
+    "logos/docker.svg",
+    "logos/elixir.svg",
+    "logos/git.svg",
+    "logos/go.svg",
+    "logos/haskell.svg",
+    "logos/html5.svg",
+    "logos/java.svg",
+    "logos/javascript.svg",
+    "logos/json.svg",
+    "logos/kotlin.svg",
+    "logos/lua.svg",
+    "logos/markdown.svg",
+    "logos/php.svg",
+    "logos/powershell.svg",
+    "logos/python.svg",
+    "logos/react.svg",
+    "logos/ruby.svg",
+    "logos/rust.svg",
+    "logos/sass.svg",
+    "logos/scala.svg",
+    "logos/svelte.svg",
+    "logos/swift.svg",
+    "logos/toml.svg",
+    "logos/typescript.svg",
+    "logos/vuejs.svg",
+    "logos/xml.svg",
+    "logos/yaml.svg",
+    "logos/zig.svg",
 );
 
 struct Assets;
@@ -343,6 +378,77 @@ fn file_icon(name: &str) -> &'static str {
         "file-code"
     } else {
         "file"
+    }
+}
+
+/// A file's language logo: Ok(full-colour logo) or Err((one-colour logo, tint)) for logos
+/// that are black or too dark to see on the canvas.
+fn file_logo(name: &str) -> Option<Result<&'static str, (&'static str, u32)>> {
+    const RUST: u32 = 0xdea584ff;
+    let lower = name.to_lowercase();
+    let ext = Path::new(&lower)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let logo = match (lower.as_str(), ext) {
+        ("cargo.toml" | "cargo.lock", _) | (_, "rs") => return Some(Err(("logos/rust.svg", RUST))),
+        (_, "md" | "markdown") => return Some(Err(("logos/markdown.svg", TEXT_2))),
+        (_, "lua") => return Some(Err(("logos/lua.svg", 0x7f9fd8ff))),
+        (_, "sh" | "bash" | "zsh") => return Some(Err(("logos/bash.svg", 0x89e051ff))),
+        ("dockerfile", _) => "docker",
+        (".gitignore" | ".gitattributes" | ".gitmodules", _) => "git",
+        (_, "ts" | "mts" | "cts") => "typescript",
+        (_, "tsx" | "jsx") => "react",
+        (_, "js" | "mjs" | "cjs") => "javascript",
+        (_, "py" | "pyi") => "python",
+        (_, "go") => "go",
+        (_, "c" | "h") => "c",
+        (_, "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx") => "cplusplus",
+        (_, "cs") => "csharp",
+        (_, "java") => "java",
+        (_, "kt" | "kts") => "kotlin",
+        (_, "swift") => "swift",
+        (_, "rb") => "ruby",
+        (_, "php") => "php",
+        (_, "html" | "htm") => "html5",
+        (_, "css") => "css3",
+        (_, "scss" | "sass") => "sass",
+        (_, "json" | "jsonc") => "json",
+        (_, "ps1" | "psm1") => "powershell",
+        (_, "yml" | "yaml") => "yaml",
+        (_, "toml") => "toml",
+        (_, "xml" | "svg") => "xml",
+        (_, "dart") => "dart",
+        (_, "vue") => "vuejs",
+        (_, "svelte") => "svelte",
+        (_, "zig") => "zig",
+        (_, "hs") => "haskell",
+        (_, "scala") => "scala",
+        (_, "ex" | "exs") => "elixir",
+        _ => return None,
+    };
+    ASSETS
+        .iter()
+        .map(|(p, _)| *p)
+        .find(|p| {
+            p.strip_prefix("logos/")
+                .and_then(|f| f.strip_suffix(".svg"))
+                == Some(logo)
+        })
+        .map(Ok)
+}
+
+/// The icon in front of a file name: its language logo, or a plain file icon.
+fn file_mark(name: &str, color: u32) -> AnyElement {
+    match file_logo(name) {
+        Some(Ok(p)) => img(p).size(u(16.)).flex_none().into_any_element(),
+        Some(Err((p, tint))) => svg()
+            .path(p)
+            .size(u(16.))
+            .flex_none()
+            .text_color(rgba(tint))
+            .into_any_element(),
+        None => icon(file_icon(name), color).into_any_element(),
     }
 }
 
@@ -3186,14 +3292,11 @@ impl Ki {
                         ElementId::NamedInteger("open".into(), i as u64),
                         self.active == Some(i),
                     )
-                    .child(icon(
-                        if t.path().is_some() {
-                            file_icon(&t.title)
-                        } else {
-                            "settings"
-                        },
-                        TEXT_3,
-                    ))
+                    .child(if t.path().is_some() {
+                        file_mark(&t.title, TEXT_3)
+                    } else {
+                        icon("settings", TEXT_3).into_any_element()
+                    })
                     .child(clip(t.title.clone()))
                     .when(t.dirty(), |d| d.child(div().flex_1()).child(dot()))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3228,8 +3331,9 @@ impl Ki {
                                         },
                                         TEXT_2,
                                     )
+                                    .into_any_element()
                                 } else {
-                                    icon(file_icon(&e.name), TEXT_3)
+                                    file_mark(&e.name, TEXT_3)
                                 };
                                 div()
                                     .id(ix)
@@ -3504,7 +3608,7 @@ impl Ki {
                     .items_center()
                     .gap(u(6.))
                     .px(u(10.))
-                    .child(icon(file_icon(&rel[name_start..]), TEXT_3))
+                    .child(file_mark(&rel[name_start..], TEXT_3))
                     .child(clip(rel[name_start..].to_string()).text_color(rgba(TEXT_STRONG)))
                     .child(
                         clip_path(rel[..name_start].trim_end_matches('/').to_string())
@@ -3651,7 +3755,7 @@ impl Ki {
                         .rounded(u(R_ROW))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(HOVER)))
-                        .child(icon(file_icon(&c.path[name_start..]), TEXT_3))
+                        .child(file_mark(&c.path[name_start..], TEXT_3))
                         .child(clip(c.path[name_start..].to_string()))
                         .child(
                             clip_path(c.path[..name_start].trim_end_matches('/').to_string())
@@ -4161,6 +4265,7 @@ impl Ki {
                     .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
                     .hover(|s| s.bg(rgba(HOVER)))
                     .when(on, |d| d.bg(rgba(RAISED)))
+                    .when(t.path().is_some(), |d| d.child(file_mark(&t.title, TEXT_3)))
                     .child(clip(t.title.clone()).max_w(u(200.)))
                     .child(
                         div()
@@ -5262,7 +5367,7 @@ impl Ki {
                                                 }))
                                                 .hover(|s| s.bg(rgba(HOVER)))
                                                 .when(i == sel, |d| d.bg(rgba(SELECT)))
-                                                .child(icon(file_icon(&name), TEXT_2))
+                                                .child(file_mark(&name, TEXT_2))
                                                 .child(clip(
                                                     StyledText::new(name).with_highlights(hl),
                                                 ))
