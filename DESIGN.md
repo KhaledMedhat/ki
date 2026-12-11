@@ -45,7 +45,7 @@ Every command has a shortcut the user can change in the **Keyboard shortcuts** t
 
 Defaults: Ctrl P go to file · Ctrl , or Ctrl K Ctrl S shortcuts · Ctrl B sidebar · Ctrl L agent · Ctrl S save · Ctrl W close tab · Ctrl Z undo · Ctrl Y or Ctrl Shift Z redo · Ctrl C / X / V / A · Ctrl = (or +) / - / 0 zoom · Ctrl O open folder · Ctrl ` terminal.
 
-Editor keys (fixed): arrows, Ctrl+arrows by word, Shift extends, Home (first non-blank, then column 0), End, Ctrl Home/End, Page Up/Down, Enter keeps indentation, Tab inserts spaces to the next stop of 4, Ctrl Backspace/Delete by word. Mouse: click, Shift click, drag, double click word, triple click line. Long lines scroll sideways with Shift + wheel or a trackpad, and the view follows the cursor. Text arrives through GPUI's input handler, so IMEs (Chinese, Japanese, Korean) and dead keys work; text still being composed is underlined.
+Editor keys (fixed): arrows, Ctrl+arrows by word, Shift extends, Home (first non-blank, then column 0), End, Ctrl Home/End, Page Up/Down, Enter keeps indentation, Tab inserts spaces to the next stop of 4, Ctrl Backspace/Delete by word. Mouse: click, Shift click, drag, double click word, triple click line. Long lines scroll sideways with Shift + wheel or a trackpad, and the view follows the cursor. Text arrives through GPUI's input handler, so IMEs (Chinese, Japanese, Korean) and dead keys work; text still being composed is underlined. Right-to-left text (Arabic, Hebrew) inside a line keeps its caret, selection and click positions on the glyphs DirectWrite actually drew, including inside lam-alef ligatures; a selection across a direction change can be several bands. The sideways scroll range uses measured widths, so CJK and Arabic lines scroll exactly to their end.
 
 ## Logo
 

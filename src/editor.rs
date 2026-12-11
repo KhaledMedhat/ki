@@ -69,6 +69,8 @@ pub struct Line {
     pub highlights: Vec<(Range<usize>, HighlightStyle)>,
     /// Display columns.
     pub width: usize,
+    /// Laid-out width in pixels for (zoom %, px), filled in by the view when needed.
+    pub measured: std::cell::Cell<Option<(u32, f32)>>,
 }
 
 impl Line {
@@ -97,6 +99,7 @@ impl Line {
         };
         Self {
             width: display.chars().count(),
+            measured: Default::default(),
             text,
             display,
             highlights,
@@ -584,11 +587,6 @@ impl Buffer {
                 self.anchor = self.pos16(base + r.start);
             }
         }
-    }
-
-    /// Widest line in display columns.
-    pub fn max_width(&self) -> usize {
-        self.lines.iter().map(|l| l.width).max().unwrap_or(0)
     }
 
     pub fn paste(&mut self, s: &str) {

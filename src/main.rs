@@ -1,3 +1,4 @@
+mod caret;
 mod editor;
 mod fuzzy;
 mod keymap;
@@ -13,6 +14,7 @@ use std::{
     rc::Rc,
 };
 
+use caret::Caret;
 use editor::{Buffer, Pos};
 use gpui::{
     AnyElement, App, AssetSource, Bounds, ClipboardItem, Context, Div, ElementId,
@@ -139,6 +141,11 @@ fn shape(window: &Window, l: &editor::Line) -> ShapedLine {
     window
         .text_system()
         .shape_line(l.display.clone(), u(CODE_SIZE), &[run], None)
+}
+
+/// Caret positions on a code line, measured from its layout.
+fn caret(window: &Window, l: &editor::Line) -> Caret {
+    Caret::new(&shape(window, l), &l.display)
 }
 
 /// The unsaved-changes dot.
@@ -489,7 +496,7 @@ impl Ki {
         };
         let Some(b) = t.buf() else { return };
         let l = &b.lines[b.cur.row];
-        let x = shape(window, l).x_for_index(l.dbyte(b.cur.col));
+        let x = caret(window, l).x(l.dbyte(b.cur.col));
         if x < t.hscroll + margin {
             t.hscroll = (x - margin).max(px(0.));
         } else if x > t.hscroll + view - margin {
@@ -963,10 +970,7 @@ impl Ki {
         let t = self.active_tab()?;
         let l = t.buf()?.lines.get(row)?;
         let x = (x - self.code_bounds.get().origin.x - u(GUTTER_W) + t.hscroll).max(px(0.));
-        Some(Pos::new(
-            row,
-            l.col_at_dbyte(shape(window, l).closest_index_for_x(x)),
-        ))
+        Some(Pos::new(row, l.col_at_dbyte(caret(window, l).index_at(x))))
     }
 
     fn code_mouse_down(&mut self, row: usize, ev: &MouseDownEvent, window: &Window) {
@@ -1004,21 +1008,36 @@ impl Ki {
     }
 
     /// Sets the horizontal scroll, kept between 0 and the widest line.
-    fn set_hscroll(&mut self, x: Pixels) {
+    fn set_hscroll(&mut self, x: Pixels, window: &Window) {
         let (cw, view) = (self.cw, self.code_view_w());
         let Some(t) = self.active.map(|i| &mut self.tabs[i]) else {
             return;
         };
         let Some(b) = t.buf() else { return };
-        // ponytail: estimated from columns, so wide (CJK) text can need End to reach its end.
-        let max = (cw * (b.max_width() + 4) as f32 - view)
-            .max(t.hscroll)
-            .max(px(0.));
+        // ASCII lines are exact in a monospace font; others are measured once per zoom.
+        let widest = b
+            .lines
+            .iter()
+            .map(|l| {
+                if l.display.is_ascii() {
+                    return cw * l.width as f32;
+                }
+                match l.measured.get() {
+                    Some((z, w)) if z == zoom() => px(w),
+                    _ => {
+                        let w = shape(window, l).width;
+                        l.measured.set(Some((zoom(), f32::from(w))));
+                        w
+                    }
+                }
+            })
+            .fold(px(0.), Pixels::max);
+        let max = (widest + cw * 4. - view).max(px(0.));
         t.hscroll = x.clamp(px(0.), max);
     }
 
     /// Shift + wheel, or a sideways trackpad swipe, scrolls sideways.
-    fn code_wheel(&mut self, ev: &ScrollEvent) -> bool {
+    fn code_wheel(&mut self, ev: &ScrollEvent, window: &Window) -> bool {
         let d = ev.delta.pixel_delta(u(CODE_LINE));
         let dx = if d.x != px(0.) {
             d.x
@@ -1028,7 +1047,7 @@ impl Ki {
             return false;
         };
         let h = self.active_tab().map_or(px(0.), |t| t.hscroll);
-        self.set_hscroll(h - dx);
+        self.set_hscroll(h - dx, window);
         true
     }
 
@@ -1506,24 +1525,25 @@ impl Ki {
                         let sel = b.sel();
                         // x range of a.col..z.col on `row`, for ranges over several lines;
                         // a whole line also covers one cell for its newline.
+                        // On-screen bands for a.col..z.col on `row` (right-to-left text can
+                        // split one range into several); a whole line also covers one cell
+                        // for its newline.
                         let span = |row: usize, l: &editor::Line, (a, z): (Pos, Pos)| {
-                            (a.row..=z.row)
-                                .contains(&row)
-                                .then(|| {
-                                    let line = shape(window, l);
-                                    let s = if row == a.row {
-                                        line.x_for_index(l.dbyte(a.col))
-                                    } else {
-                                        px(0.)
-                                    };
-                                    let e = if row == z.row {
-                                        line.x_for_index(l.dbyte(z.col))
-                                    } else {
-                                        line.width + cw
-                                    };
-                                    (s, e)
-                                })
-                                .filter(|(s, e)| e > s)
+                            if !(a.row..=z.row).contains(&row) {
+                                return vec![];
+                            }
+                            let c = caret(window, l);
+                            let s = if row == a.row { l.dbyte(a.col) } else { 0 };
+                            let e = if row == z.row {
+                                l.dbyte(z.col)
+                            } else {
+                                l.display.len()
+                            };
+                            let mut v = c.bands(s, e);
+                            if row != z.row {
+                                v.push((c.width(), c.width() + cw));
+                            }
+                            v
                         };
                         range
                             .map(|ix| {
@@ -1538,18 +1558,26 @@ impl Ki {
                                     .left(-h)
                                     .flex()
                                     .items_center()
-                                    .when_some(sel.and_then(|r| span(ix, l, r)), |d, r| {
-                                        d.child(band(r).top_0().bottom_0().bg(rgba(CODE_SELECT)))
-                                    })
+                                    .children(
+                                        sel.map_or(vec![], |r| span(ix, l, r)).into_iter().map(
+                                            |r| band(r).top_0().bottom_0().bg(rgba(CODE_SELECT)),
+                                        ),
+                                    )
                                     .child(
                                         StyledText::new(l.display.clone())
                                             .with_highlights(l.highlights.clone()),
                                     )
-                                    .when_some(b.marked.and_then(|r| span(ix, l, r)), |d, r| {
-                                        d.child(
-                                            band(r).bottom(u(2.)).h(px(1.5)).bg(rgba(TEXT_STRONG)),
-                                        )
-                                    })
+                                    .children(
+                                        b.marked
+                                            .map_or(vec![], |r| span(ix, l, r))
+                                            .into_iter()
+                                            .map(|r| {
+                                                band(r)
+                                                    .bottom(u(2.))
+                                                    .h(px(1.5))
+                                                    .bg(rgba(TEXT_STRONG))
+                                            }),
+                                    )
                                     .when(on && !b.readonly, |d| {
                                         d.child(
                                             div()
@@ -1557,9 +1585,7 @@ impl Ki {
                                                 .top(u(2.))
                                                 .bottom(u(2.))
                                                 .left(
-                                                    shape(window, l)
-                                                        .x_for_index(l.dbyte(b.cur.col))
-                                                        - px(1.),
+                                                    caret(window, l).x(l.dbyte(b.cur.col)) - px(1.),
                                                 )
                                                 .w(px(2.))
                                                 .bg(rgba(TEXT_STRONG)),
@@ -1630,8 +1656,8 @@ impl Ki {
                     .id("code-hwheel")
                     .absolute()
                     .inset_0()
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                        if this.code_wheel(ev) {
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                        if this.code_wheel(ev, window) {
                             cx.stop_propagation();
                             cx.notify();
                         }
@@ -2464,7 +2490,7 @@ impl EntityInputHandler for Ki {
         let origin = self.code_bounds.get().origin;
         let scrolled = t.scroll.0.borrow().base_handle.offset().y;
         let l = &b.lines[p.row];
-        let x = origin.x + u(GUTTER_W) + shape(window, l).x_for_index(l.dbyte(p.col)) - t.hscroll;
+        let x = origin.x + u(GUTTER_W) + caret(window, l).x(l.dbyte(p.col)) - t.hscroll;
         let y = origin.y + u(10.) + u(CODE_LINE) * p.row as f32 + scrolled;
         Some(Bounds::new(point(x, y), size(self.cw, u(CODE_LINE))))
     }
