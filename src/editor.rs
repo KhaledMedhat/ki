@@ -1,0 +1,684 @@
+//! The text buffer behind an editor tab: lines, cursor and selection, edits, undo.
+//! Columns count chars; tabs are shown as spaces up to the next stop of 4.
+
+use std::{ops::Range, path::Path};
+
+use gpui::{FontStyle, HighlightStyle, SharedString, rgba};
+
+use crate::{
+    syntax::{self, Kind},
+    theme::*,
+};
+
+const TAB: usize = 4;
+const MAX_UNDO: usize = 1000;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub struct Pos {
+    pub row: usize,
+    pub col: usize,
+}
+
+impl Pos {
+    pub fn new(row: usize, col: usize) -> Self {
+        Self { row, col }
+    }
+}
+
+fn style_for(kind: Kind) -> HighlightStyle {
+    let color = match kind {
+        Kind::Keyword => SYN_KEYWORD,
+        Kind::String => SYN_STRING,
+        Kind::Function => SYN_FUNCTION,
+        Kind::Number => SYN_NUMBER,
+        Kind::SelfKw => SYN_SELF,
+        Kind::Comment => SYN_COMMENT,
+    };
+    HighlightStyle {
+        color: Some(rgba(color).into()),
+        font_style: (kind == Kind::Comment).then_some(FontStyle::Italic),
+        ..Default::default()
+    }
+}
+
+fn byte(s: &str, col: usize) -> usize {
+    s.char_indices().nth(col).map_or(s.len(), |(i, _)| i)
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Class {
+    Space,
+    Word,
+    Punct,
+}
+fn class(c: char) -> Class {
+    if c.is_whitespace() {
+        Class::Space
+    } else if c.is_alphanumeric() || c == '_' {
+        Class::Word
+    } else {
+        Class::Punct
+    }
+}
+
+pub struct Line {
+    /// As stored in the file.
+    pub text: SharedString,
+    /// Tabs expanded; this is what is drawn and highlighted.
+    pub display: SharedString,
+    pub highlights: Vec<(Range<usize>, HighlightStyle)>,
+}
+
+impl Line {
+    fn new(text: SharedString, rust: bool) -> Self {
+        let display: SharedString = if text.contains('\t') {
+            let mut s = String::new();
+            for c in text.chars() {
+                if c == '\t' {
+                    let n = TAB - s.chars().count() % TAB;
+                    s.extend(std::iter::repeat_n(' ', n));
+                } else {
+                    s.push(c);
+                }
+            }
+            s.into()
+        } else {
+            text.clone()
+        };
+        let highlights = if rust {
+            syntax::highlight_rust(&display)
+                .into_iter()
+                .map(|(r, k)| (r, style_for(k)))
+                .collect()
+        } else {
+            vec![]
+        };
+        Self {
+            text,
+            display,
+            highlights,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    /// Display column where char `col` starts.
+    pub fn vcol(&self, col: usize) -> usize {
+        self.text.chars().take(col).fold(
+            0,
+            |v, c| {
+                if c == '\t' { v + TAB - v % TAB } else { v + 1 }
+            },
+        )
+    }
+
+    /// Char column closest to display column `v` (fractional, from a mouse x).
+    pub fn col_at(&self, v: f32) -> usize {
+        let mut x = 0;
+        for (i, c) in self.text.chars().enumerate() {
+            let w = if c == '\t' { TAB - x % TAB } else { 1 };
+            if v < x as f32 + w as f32 / 2. {
+                return i;
+            }
+            x += w;
+        }
+        self.len()
+    }
+}
+
+struct Snap {
+    lines: Vec<SharedString>,
+    cur: Pos,
+    anchor: Pos,
+    id: u64,
+}
+
+pub struct Buffer {
+    pub lines: Vec<Line>,
+    pub cur: Pos,
+    pub anchor: Pos,
+    /// Binary, unreadable or non-UTF-8 files are shown but never edited or saved.
+    pub readonly: bool,
+    rust: bool,
+    crlf: bool,
+    final_newline: bool,
+    /// Display column kept while moving up and down.
+    goal: Option<usize>,
+    undo: Vec<Snap>,
+    redo: Vec<Snap>,
+    /// The last edit was typing, so the next typed text joins its undo step.
+    typing: bool,
+    id: u64,
+    next_id: u64,
+    saved_id: u64,
+}
+
+impl Buffer {
+    pub fn from_text(text: &str, rust: bool) -> Self {
+        let crlf = text.contains("\r\n");
+        let final_newline = text.ends_with('\n');
+        let mut raw: Vec<&str> = text.split('\n').collect();
+        if final_newline {
+            raw.pop();
+        }
+        let lines = raw
+            .into_iter()
+            .map(|l| {
+                let l = if crlf {
+                    l.strip_suffix('\r').unwrap_or(l)
+                } else {
+                    l
+                };
+                Line::new(l.to_string().into(), rust)
+            })
+            .collect();
+        let mut b = Self {
+            lines,
+            cur: Pos::default(),
+            anchor: Pos::default(),
+            readonly: false,
+            rust,
+            crlf,
+            final_newline,
+            goal: None,
+            undo: vec![],
+            redo: vec![],
+            typing: false,
+            id: 0,
+            next_id: 1,
+            saved_id: 0,
+        };
+        if b.lines.is_empty() {
+            b.lines.push(Line::new("".into(), rust));
+        }
+        b
+    }
+
+    fn note(msg: String) -> Self {
+        let mut b = Self::from_text(&msg, false);
+        b.readonly = true;
+        b
+    }
+
+    pub fn load(path: &Path) -> Self {
+        let rust = path.extension().is_some_and(|e| e == "rs");
+        match std::fs::read(path) {
+            Ok(bytes) if bytes.contains(&0) => Self::note("(binary file)".into()),
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(t) => Self::from_text(&t, rust),
+                Err(_) => Self::note("(not UTF-8 text; KI opens UTF-8 files only for now)".into()),
+            },
+            Err(e) => Self::note(format!("(cannot read: {e})")),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let nl = if self.crlf { "\r\n" } else { "\n" };
+        let mut s = self
+            .lines
+            .iter()
+            .map(|l| &*l.text)
+            .collect::<Vec<_>>()
+            .join(nl);
+        if self.final_newline {
+            s += nl;
+        }
+        s
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.id != self.saved_id
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved_id = self.id;
+    }
+
+    // ---------- cursor and selection ----------
+
+    /// The selection, start before end, or None when it is empty.
+    pub fn sel(&self) -> Option<(Pos, Pos)> {
+        (self.cur != self.anchor).then(|| (self.cur.min(self.anchor), self.cur.max(self.anchor)))
+    }
+
+    fn slice(&self, a: Pos, b: Pos) -> String {
+        if a.row == b.row {
+            let t = &self.lines[a.row].text;
+            return t[byte(t, a.col)..byte(t, b.col)].to_string();
+        }
+        let first = &self.lines[a.row].text;
+        let mut s = first[byte(first, a.col)..].to_string();
+        for l in &self.lines[a.row + 1..b.row] {
+            s += "\n";
+            s += &l.text;
+        }
+        let last = &self.lines[b.row].text;
+        s + "\n" + &last[..byte(last, b.col)]
+    }
+
+    /// Selected text, or the whole current line (with its newline) when nothing is selected.
+    pub fn copy_text(&self) -> String {
+        match self.sel() {
+            Some((a, b)) => self.slice(a, b),
+            None => format!("{}\n", self.lines[self.cur.row].text),
+        }
+    }
+
+    fn clamp(&self, p: Pos) -> Pos {
+        let row = p.row.min(self.lines.len() - 1);
+        Pos::new(row, p.col.min(self.lines[row].len()))
+    }
+
+    pub fn move_to(&mut self, p: Pos, extend: bool) {
+        self.cur = self.clamp(p);
+        if !extend {
+            self.anchor = self.cur;
+        }
+        self.goal = None;
+        self.typing = false;
+    }
+
+    pub fn left(&mut self, extend: bool) {
+        if let (Some((a, _)), false) = (self.sel(), extend) {
+            return self.move_to(a, false);
+        }
+        let p = if self.cur.col > 0 {
+            Pos::new(self.cur.row, self.cur.col - 1)
+        } else if self.cur.row > 0 {
+            Pos::new(self.cur.row - 1, self.lines[self.cur.row - 1].len())
+        } else {
+            self.cur
+        };
+        self.move_to(p, extend);
+    }
+
+    pub fn right(&mut self, extend: bool) {
+        if let (Some((_, b)), false) = (self.sel(), extend) {
+            return self.move_to(b, false);
+        }
+        let p = if self.cur.col < self.lines[self.cur.row].len() {
+            Pos::new(self.cur.row, self.cur.col + 1)
+        } else if self.cur.row + 1 < self.lines.len() {
+            Pos::new(self.cur.row + 1, 0)
+        } else {
+            self.cur
+        };
+        self.move_to(p, extend);
+    }
+
+    /// Moves `delta` rows (negative is up), keeping the display column.
+    pub fn vertical(&mut self, delta: isize, extend: bool) {
+        let goal = self
+            .goal
+            .unwrap_or_else(|| self.lines[self.cur.row].vcol(self.cur.col));
+        let last = self.lines.len() - 1;
+        let row = self.cur.row as isize + delta;
+        let p = if row < 0 {
+            Pos::new(0, 0)
+        } else if row as usize > last {
+            Pos::new(last, self.lines[last].len())
+        } else {
+            let row = row as usize;
+            Pos::new(row, self.lines[row].col_at(goal as f32))
+        };
+        self.move_to(p, extend);
+        self.goal = Some(goal);
+    }
+
+    /// First non-blank column, or column 0 if already there.
+    pub fn home(&mut self, extend: bool) {
+        let t = &self.lines[self.cur.row].text;
+        let indent = t.chars().take_while(|c| c.is_whitespace()).count();
+        let col = if self.cur.col == indent { 0 } else { indent };
+        self.move_to(Pos::new(self.cur.row, col), extend);
+    }
+
+    pub fn end(&mut self, extend: bool) {
+        self.move_to(
+            Pos::new(self.cur.row, self.lines[self.cur.row].len()),
+            extend,
+        );
+    }
+
+    pub fn doc_edge(&mut self, end: bool, extend: bool) {
+        let p = if end {
+            Pos::new(self.lines.len() - 1, usize::MAX)
+        } else {
+            Pos::default()
+        };
+        self.move_to(p, extend);
+    }
+
+    fn word_end(&self, p: Pos, forward: bool) -> Pos {
+        let chars: Vec<char> = self.lines[p.row].text.chars().collect();
+        let mut i = p.col;
+        if forward {
+            if i == chars.len() {
+                return if p.row + 1 < self.lines.len() {
+                    Pos::new(p.row + 1, 0)
+                } else {
+                    p
+                };
+            }
+            while i < chars.len() && class(chars[i]) == Class::Space {
+                i += 1;
+            }
+            if let Some(&c) = chars.get(i) {
+                while i < chars.len() && class(chars[i]) == class(c) {
+                    i += 1;
+                }
+            }
+        } else {
+            if i == 0 {
+                return if p.row > 0 {
+                    Pos::new(p.row - 1, self.lines[p.row - 1].len())
+                } else {
+                    p
+                };
+            }
+            while i > 0 && class(chars[i - 1]) == Class::Space {
+                i -= 1;
+            }
+            if i > 0 {
+                let c = class(chars[i - 1]);
+                while i > 0 && class(chars[i - 1]) == c {
+                    i -= 1;
+                }
+            }
+        }
+        Pos::new(p.row, i)
+    }
+
+    pub fn word(&mut self, forward: bool, extend: bool) {
+        let p = self.word_end(self.cur, forward);
+        self.move_to(p, extend);
+    }
+
+    /// Selects the run of word, space or punctuation characters at `p`.
+    pub fn select_word(&mut self, p: Pos) {
+        let p = self.clamp(p);
+        let chars: Vec<char> = self.lines[p.row].text.chars().collect();
+        let Some(&c) = chars
+            .get(p.col)
+            .or(p.col.checked_sub(1).and_then(|i| chars.get(i)))
+        else {
+            return self.move_to(p, false);
+        };
+        let k = class(c);
+        let mut a = p.col.min(chars.len() - 1);
+        while a > 0 && class(chars[a - 1]) == k {
+            a -= 1;
+        }
+        let mut b = a;
+        while b < chars.len() && class(chars[b]) == k {
+            b += 1;
+        }
+        self.move_to(Pos::new(p.row, a), false);
+        self.move_to(Pos::new(p.row, b), true);
+    }
+
+    pub fn select_all(&mut self) {
+        self.move_to(Pos::default(), false);
+        self.doc_edge(true, true);
+    }
+
+    // ---------- edits ----------
+
+    fn snapshot(&self) -> Snap {
+        Snap {
+            lines: self.lines.iter().map(|l| l.text.clone()).collect(),
+            cur: self.cur,
+            anchor: self.anchor,
+            id: self.id,
+        }
+    }
+
+    fn restore(&mut self, s: Snap) {
+        self.lines = s
+            .lines
+            .into_iter()
+            .map(|t| Line::new(t, self.rust))
+            .collect();
+        self.cur = s.cur;
+        self.anchor = s.anchor;
+        self.id = s.id;
+        self.goal = None;
+        self.typing = false;
+    }
+
+    /// Replaces `a..b` with `s`, leaving the cursor after the new text.
+    fn replace(&mut self, a: Pos, b: Pos, s: &str, typing: bool) {
+        if self.readonly {
+            return;
+        }
+        if !(typing && self.typing) {
+            let snap = self.snapshot();
+            self.undo.push(snap);
+            if self.undo.len() > MAX_UNDO {
+                self.undo.remove(0);
+            }
+        }
+        self.redo.clear();
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        let head = &self.lines[a.row].text;
+        let head = head[..byte(head, a.col)].to_string();
+        let tail = &self.lines[b.row].text;
+        let tail = tail[byte(tail, b.col)..].to_string();
+        let mut parts: Vec<String> = s.split('\n').map(String::from).collect();
+        parts[0].insert_str(0, &head);
+        let last = parts.len() - 1;
+        let end = Pos::new(a.row + last, parts[last].chars().count());
+        parts[last].push_str(&tail);
+        let rust = self.rust;
+        self.lines.splice(
+            a.row..=b.row,
+            parts.into_iter().map(|p| Line::new(p.into(), rust)),
+        );
+        self.cur = end;
+        self.anchor = end;
+        self.goal = None;
+        self.typing = typing;
+        self.id = self.next_id;
+        self.next_id += 1;
+    }
+
+    fn replace_sel(&mut self, s: &str, typing: bool) {
+        let (a, b) = self.sel().unwrap_or((self.cur, self.cur));
+        self.replace(a, b, s, typing);
+    }
+
+    /// Typed text.
+    pub fn type_text(&mut self, s: &str) {
+        self.replace_sel(s, true);
+    }
+
+    pub fn paste(&mut self, s: &str) {
+        self.replace_sel(s, false);
+    }
+
+    /// Cuts the selection, or the whole current line when nothing is selected.
+    pub fn cut(&mut self) {
+        let (a, b) = match self.sel() {
+            Some(r) => r,
+            None if self.cur.row + 1 < self.lines.len() => {
+                (Pos::new(self.cur.row, 0), Pos::new(self.cur.row + 1, 0))
+            }
+            None if self.cur.row > 0 => {
+                let r = self.cur.row;
+                (
+                    Pos::new(r - 1, self.lines[r - 1].len()),
+                    Pos::new(r, self.lines[r].len()),
+                )
+            }
+            None => (Pos::new(0, 0), Pos::new(0, self.lines[0].len())),
+        };
+        self.replace(a, b, "", false);
+    }
+
+    /// Enter: a new line that keeps the current indentation.
+    pub fn newline(&mut self) {
+        let (a, _) = self.sel().unwrap_or((self.cur, self.cur));
+        let indent: String = self.lines[a.row]
+            .text
+            .chars()
+            .take(a.col)
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        self.replace_sel(&format!("\n{indent}"), false);
+    }
+
+    pub fn tab(&mut self) {
+        let v = self.lines[self.cur.row].vcol(self.cur.col);
+        self.replace_sel(&" ".repeat(TAB - v % TAB), true);
+    }
+
+    pub fn backspace(&mut self, word: bool) {
+        if self.sel().is_none() {
+            let to = if word {
+                self.word_end(self.cur, false)
+            } else {
+                self.left_of(self.cur)
+            };
+            self.anchor = to;
+        }
+        self.replace_sel("", false);
+    }
+
+    pub fn delete(&mut self, word: bool) {
+        if self.sel().is_none() {
+            let to = if word {
+                self.word_end(self.cur, true)
+            } else {
+                self.right_of(self.cur)
+            };
+            self.anchor = to;
+        }
+        self.replace_sel("", false);
+    }
+
+    fn left_of(&self, p: Pos) -> Pos {
+        match (p.col, p.row) {
+            (0, 0) => p,
+            (0, r) => Pos::new(r - 1, self.lines[r - 1].len()),
+            (c, r) => Pos::new(r, c - 1),
+        }
+    }
+
+    fn right_of(&self, p: Pos) -> Pos {
+        if p.col < self.lines[p.row].len() {
+            Pos::new(p.row, p.col + 1)
+        } else if p.row + 1 < self.lines.len() {
+            Pos::new(p.row + 1, 0)
+        } else {
+            p
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(s) = self.undo.pop() {
+            let now = self.snapshot();
+            self.redo.push(now);
+            self.restore(s);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(s) = self.redo.pop() {
+            let now = self.snapshot();
+            self.undo.push(now);
+            self.restore(s);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buf(t: &str) -> Buffer {
+        Buffer::from_text(t, false)
+    }
+
+    #[test]
+    fn line_endings_round_trip() {
+        for t in ["a\r\nb\r\n", "a\nb", "", "x\n", "\ty\n"] {
+            assert_eq!(buf(t).text(), t);
+        }
+    }
+
+    #[test]
+    fn typing_enter_and_backspace() {
+        let mut b = buf("    fn x() {}\n");
+        b.move_to(Pos::new(0, 12), false);
+        b.newline();
+        assert_eq!(b.text(), "    fn x() {\n    }\n");
+        assert_eq!(b.cur, Pos::new(1, 4));
+        b.type_text("ok");
+        assert_eq!(b.lines[1].text.as_ref(), "    ok}");
+        b.move_to(Pos::new(1, 0), false);
+        b.backspace(false);
+        assert_eq!(b.text(), "    fn x() {    ok}\n");
+        assert!(b.dirty());
+    }
+
+    #[test]
+    fn selection_replace_copy_and_paste_multiline() {
+        let mut b = buf("one\ntwo\nthree");
+        b.move_to(Pos::new(0, 1), false);
+        b.move_to(Pos::new(2, 2), true);
+        assert_eq!(b.copy_text(), "ne\ntwo\nth");
+        b.paste("1\n2");
+        assert_eq!(b.text(), "o1\n2ree");
+        assert_eq!(b.cur, Pos::new(1, 1));
+    }
+
+    #[test]
+    fn undo_groups_typing_and_tracks_saved_state() {
+        let mut b = buf("x");
+        b.move_to(Pos::new(0, 1), false);
+        b.type_text("a");
+        b.type_text("b");
+        b.mark_saved();
+        b.newline();
+        assert!(b.dirty());
+        b.undo();
+        assert_eq!(b.text(), "xab");
+        assert!(!b.dirty());
+        b.undo();
+        assert_eq!(b.text(), "x");
+        b.redo();
+        b.redo();
+        assert_eq!(b.text(), "xab\n");
+    }
+
+    #[test]
+    fn words_tabs_and_vertical_moves() {
+        let mut b = buf("let foo_bar = 1;\n\tz");
+        b.word(true, false);
+        assert_eq!(b.cur.col, 3);
+        b.word(true, false);
+        assert_eq!(b.cur.col, 11);
+        b.select_word(Pos::new(0, 6));
+        assert_eq!(b.copy_text(), "foo_bar");
+        assert_eq!(b.lines[1].display.as_ref(), "    z");
+        assert_eq!(b.lines[1].vcol(1), 4);
+        assert_eq!(b.lines[1].col_at(4.2), 1);
+        b.move_to(Pos::new(0, 5), false);
+        b.vertical(1, false);
+        assert_eq!(b.cur, Pos::new(1, 2));
+    }
+
+    #[test]
+    fn cut_line_without_selection_and_readonly() {
+        let mut b = buf("a\nb\nc");
+        b.move_to(Pos::new(1, 0), false);
+        assert_eq!(b.copy_text(), "b\n");
+        b.cut();
+        assert_eq!(b.text(), "a\nc");
+        let mut r = Buffer::note("(binary file)".into());
+        r.type_text("x");
+        assert!(!r.dirty());
+    }
+}

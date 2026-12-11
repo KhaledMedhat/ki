@@ -34,12 +34,18 @@ Rows 30px, popover items 36px, tabs 32px, bars 40px, status 28px. Radius: rows 8
 - **Project card** (sidebar top): opens the project popover (terminal, cargo run, reveal, open folder). Arrow keys + Enter, Esc closes, focus ring on the keyboard item.
 - **Quick open** (Ctrl P): centred popover over a scrim, typed query, fuzzy matches highlighted in FOCUS, ↑ ↓ Enter Esc.
 - **Tabs**: pills; close button visible on the active tab and on hover.
+- **Editor**: 2px white caret, current line `#ffffff08`, selection `#264f78`, current line number brighter. Unsaved tabs show a dot in place of the close x (x on hover); closing them or the window asks Save / Don't save / Cancel. Line endings and the final newline are kept; binary and non-UTF-8 files open read only.
+- **Keyboard shortcuts tab**: a list of every command, 40px rows, the selected row gets the focus ring; Reset and Remove appear on hover or selection.
 - **Agent panel**: its own card to the right of the editor, hidden by default. Toggle it with Ctrl L, the sparkles button in the top bar, or close it with its x. The composer sits at the bottom of the panel and never covers code. The agent is not built yet and the panel says so.
 - **Empty state** teaches the two key shortcuts.
 
 ## Keys
 
-Ctrl P quick open · Ctrl B sidebar · Ctrl L agent · Ctrl W close tab · Ctrl = / Ctrl - / Ctrl 0 zoom.
+Every command has a shortcut the user can change in the **Keyboard shortcuts** tab (Ctrl , or the project popover). Click a row (or arrow to it and press Enter), press the new keys, Esc cancels, Backspace removes. A shortcut needs Ctrl, Alt or Win, or an F key, so typing is never stolen. Taking keys another command uses moves them and says so. Commands without a default (Run cargo run, Reveal in File Explorer) can be given one. Saved as `command = keys` lines in `%APPDATA%\ki\keybindings.txt`. Every key hint in the UI reads from this keymap.
+
+Defaults: Ctrl P go to file · Ctrl , shortcuts · Ctrl B sidebar · Ctrl L agent · Ctrl S save · Ctrl W close tab · Ctrl Z / Ctrl Y undo, redo · Ctrl C / X / V / A · Ctrl = / - / 0 zoom · Ctrl O open folder · Ctrl ` terminal.
+
+Editor keys (fixed): arrows, Ctrl+arrows by word, Shift extends, Home (first non-blank, then column 0), End, Ctrl Home/End, Page Up/Down, Enter keeps indentation, Tab inserts spaces to the next stop of 4, Ctrl Backspace/Delete by word. Mouse: click, Shift click, drag, double click word, triple click line.
 
 ## Logo
 

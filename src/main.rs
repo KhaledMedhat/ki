@@ -1,40 +1,34 @@
+mod editor;
 mod fuzzy;
+mod keymap;
 mod syntax;
 mod theme;
 
 use std::{
     borrow::Cow,
+    cell::Cell,
     ops::Range,
     path::{Path, PathBuf},
     process::Command,
+    rc::Rc,
 };
 
+use editor::{Buffer, Pos};
 use gpui::{
-    AnyElement, App, AssetSource, Bounds, Context, Div, ElementId, FocusHandle, FontStyle,
-    FontWeight, HighlightStyle, KeyBinding, KeyDownEvent, MouseButton, PathPromptOptions,
-    SharedString, Stateful, StyledText, Svg, TitlebarOptions, Window, WindowBounds,
-    WindowControlArea, WindowOptions, actions, div, prelude::*, px, rgba, size, svg, uniform_list,
+    AnyElement, App, AssetSource, Bounds, ClipboardItem, Context, Div, ElementId, FocusHandle,
+    FontWeight, HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    PathPromptOptions, Pixels, Point, PromptLevel, ScrollHandle, ScrollStrategy, SharedString,
+    Stateful, StyledText, Svg, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
+    WindowControlArea, WindowOptions, canvas, div, font, prelude::*, px, rgba, size, svg,
+    uniform_list,
 };
 use gpui_platform::application;
-use syntax::Kind;
+use keymap::{COMMANDS, Cmd, Keymap};
 use theme::*;
 
 const IGNORED: &[&str] = &[".git", "target", "node_modules"];
 const MAX_FILES: usize = 20_000;
 const MAX_RESULTS: usize = 12;
-
-actions!(
-    ki,
-    [
-        QuickOpen,
-        ToggleSidebar,
-        ToggleAgent,
-        CloseTab,
-        ZoomIn,
-        ZoomOut,
-        ZoomReset
-    ]
-);
 
 // ---------- assets (icons are Lucide, ISC licence: assets/icons/LICENSE) ----------
 
@@ -60,6 +54,8 @@ const ASSETS: &[(&str, &[u8])] = embed!(
     "icons/folder-open.svg",
     "icons/file-code.svg",
     "icons/file.svg",
+    "icons/keyboard.svg",
+    "icons/rotate-ccw.svg",
 );
 
 struct Assets;
@@ -102,7 +98,7 @@ fn icon_button(id: impl Into<ElementId>, name: &str) -> Stateful<Div> {
         .child(icon(name, TEXT_2))
 }
 
-fn kbd(text: &'static str) -> Div {
+fn kbd(text: impl Into<SharedString>) -> Div {
     div()
         .flex_none()
         .h(u(20.))
@@ -115,7 +111,16 @@ fn kbd(text: &'static str) -> Div {
         .border_color(rgba(LINE_STRONG))
         .text_size(u(TINY_SIZE))
         .text_color(rgba(TEXT_2))
-        .child(text)
+        .child(text.into())
+}
+
+/// The unsaved-changes dot.
+fn dot() -> Div {
+    div()
+        .size(u(8.))
+        .flex_none()
+        .rounded_full()
+        .bg(rgba(TEXT_2))
 }
 
 fn ki_mark(w: f32, color: u32) -> Svg {
@@ -153,15 +158,33 @@ struct Entry {
     expanded: bool,
 }
 
-struct Line {
-    text: SharedString,
-    highlights: Vec<(Range<usize>, HighlightStyle)>,
+enum Doc {
+    File { path: PathBuf, buf: Buffer },
+    Shortcuts,
 }
 
 struct Tab {
-    path: PathBuf,
     title: SharedString,
-    lines: Vec<Line>,
+    doc: Doc,
+    scroll: UniformListScrollHandle,
+}
+
+impl Tab {
+    fn path(&self) -> Option<&Path> {
+        match &self.doc {
+            Doc::File { path, .. } => Some(path),
+            Doc::Shortcuts => None,
+        }
+    }
+    fn buf(&self) -> Option<&Buffer> {
+        match &self.doc {
+            Doc::File { buf, .. } => Some(buf),
+            Doc::Shortcuts => None,
+        }
+    }
+    fn dirty(&self) -> bool {
+        self.buf().is_some_and(Buffer::dirty)
+    }
 }
 
 #[derive(PartialEq)]
@@ -171,12 +194,13 @@ enum Popover {
     QuickOpen { query: String, sel: usize },
 }
 
-#[derive(Clone, Copy)]
-enum ProjectAction {
-    Terminal,
-    CargoRun,
-    Reveal,
-    OpenFolder,
+/// State of the Keyboard shortcuts tab.
+#[derive(Default)]
+struct ShortcutsUi {
+    sel: usize,
+    recording: bool,
+    notice: Option<String>,
+    scroll: ScrollHandle,
 }
 
 struct Ki {
@@ -190,6 +214,15 @@ struct Ki {
     show_sidebar: bool,
     show_agent: bool,
     popover: Popover,
+    keymap: Keymap,
+    shortcuts: ShortcutsUi,
+    /// Message in the status bar ("Saved main.rs").
+    status: Option<SharedString>,
+    /// Width of one code character, measured each frame.
+    cw: Pixels,
+    /// Top-left of the code list, written while painting, read by mouse handlers.
+    code_origin: Rc<Cell<Point<Pixels>>>,
+    dragging: bool,
 }
 
 fn visible(name: &str) -> bool {
@@ -262,57 +295,6 @@ fn walk(root: &Path) -> Vec<String> {
     out
 }
 
-fn style_for(kind: Kind) -> HighlightStyle {
-    let color = match kind {
-        Kind::Keyword => SYN_KEYWORD,
-        Kind::String => SYN_STRING,
-        Kind::Function => SYN_FUNCTION,
-        Kind::Number => SYN_NUMBER,
-        Kind::SelfKw => SYN_SELF,
-        Kind::Comment => SYN_COMMENT,
-    };
-    HighlightStyle {
-        color: Some(rgba(color).into()),
-        font_style: (kind == Kind::Comment).then_some(FontStyle::Italic),
-        ..Default::default()
-    }
-}
-
-fn read_lines(path: &Path) -> Vec<Line> {
-    let plain = |t: String| Line {
-        text: t.into(),
-        highlights: vec![],
-    };
-    let text = match std::fs::read(path) {
-        Ok(bytes) if bytes.contains(&0) => return vec![plain("(binary file)".into())],
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(e) => return vec![plain(format!("(cannot read: {e})"))],
-    };
-    let rust = path.extension().is_some_and(|e| e == "rs");
-    let mut lines: Vec<Line> = text
-        .lines()
-        .map(|l| {
-            let t = l.replace('\t', "    ");
-            let highlights = if rust {
-                syntax::highlight_rust(&t)
-                    .into_iter()
-                    .map(|(r, k)| (r, style_for(k)))
-                    .collect()
-            } else {
-                vec![]
-            };
-            Line {
-                text: t.into(),
-                highlights,
-            }
-        })
-        .collect();
-    if lines.is_empty() {
-        lines.push(plain(String::new()));
-    }
-    lines
-}
-
 fn git_branch(root: &Path) -> Option<String> {
     let head = std::fs::read_to_string(root.join(".git/HEAD")).ok()?;
     Some(
@@ -374,6 +356,12 @@ impl Ki {
             show_sidebar: true,
             show_agent: false,
             popover: Popover::None,
+            keymap: Keymap::load(),
+            shortcuts: ShortcutsUi::default(),
+            status: None,
+            cw: px(8.),
+            code_origin: Rc::default(),
+            dragging: false,
         }
     }
 
@@ -395,7 +383,7 @@ impl Ki {
     }
 
     fn open(&mut self, path: PathBuf) {
-        if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+        if let Some(i) = self.tabs.iter().position(|t| t.path() == Some(&path)) {
             self.active = Some(i);
             return;
         }
@@ -405,10 +393,27 @@ impl Ki {
             .to_string_lossy()
             .into_owned()
             .into();
+        let buf = Buffer::load(&path);
+        self.push_tab(title, Doc::File { path, buf });
+    }
+
+    fn open_shortcuts(&mut self) {
+        match self
+            .tabs
+            .iter()
+            .position(|t| matches!(t.doc, Doc::Shortcuts))
+        {
+            Some(i) => self.active = Some(i),
+            None => self.push_tab("Keyboard shortcuts".into(), Doc::Shortcuts),
+        }
+        self.shortcuts = ShortcutsUi::default();
+    }
+
+    fn push_tab(&mut self, title: SharedString, doc: Doc) {
         self.tabs.push(Tab {
-            lines: read_lines(&path),
-            path,
             title,
+            doc,
+            scroll: UniformListScrollHandle::new(),
         });
         self.active = Some(self.tabs.len() - 1);
     }
@@ -424,6 +429,21 @@ impl Ki {
         self.active.map(|i| &self.tabs[i])
     }
 
+    fn buf_mut(&mut self) -> Option<&mut Buffer> {
+        match &mut self.tabs[self.active?].doc {
+            Doc::File { buf, .. } => Some(buf),
+            Doc::Shortcuts => None,
+        }
+    }
+
+    fn reveal_cursor(&self) {
+        if let Some(t) = self.active_tab()
+            && let Some(b) = t.buf()
+        {
+            t.scroll.scroll_to_item(b.cur.row, ScrollStrategy::Nearest);
+        }
+    }
+
     fn root_name(&self) -> String {
         self.root
             .file_name()
@@ -432,49 +452,125 @@ impl Ki {
             .into_owned()
     }
 
-    // ---------- popovers ----------
+    /// The shortcut for `cmd` as a key cap, if it has one.
+    fn hint(&self, cmd: Cmd) -> Option<Div> {
+        let keys = keymap::pretty(self.keymap.get(cmd));
+        (!keys.is_empty()).then(|| kbd(keys.join(" ")))
+    }
 
-    fn project_items(
-        &self,
-    ) -> Vec<(
-        ProjectAction,
-        &'static str,
-        &'static str,
-        Option<&'static str>,
-    )> {
-        let mut v = vec![(
-            ProjectAction::Terminal,
-            "terminal",
-            "Open terminal here",
-            None,
-        )];
-        if self.root.join("Cargo.toml").exists() {
-            v.push((ProjectAction::CargoRun, "play", "Run cargo run", None));
+    // ---------- saving and unsaved changes ----------
+
+    fn save_tab(&mut self, i: usize) -> bool {
+        let Doc::File { path, buf } = &mut self.tabs[i].doc else {
+            return true;
+        };
+        if buf.readonly {
+            return true;
         }
-        v.push((
-            ProjectAction::Reveal,
-            "folder-search",
-            "Reveal in File Explorer",
-            None,
-        ));
-        v.push((
-            ProjectAction::OpenFolder,
-            "folder-open",
-            "Open another folder…",
-            Some("Ctrl O"),
-        ));
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        match std::fs::write(&path, buf.text()) {
+            Ok(()) => {
+                buf.mark_saved();
+                self.status = Some(format!("Saved {name}").into());
+                true
+            }
+            Err(e) => {
+                self.status = Some(format!("Could not save {name}: {e}").into());
+                false
+            }
+        }
+    }
+
+    /// Runs `then` once unsaved changes in tab `only` (or in every tab) are saved or dropped.
+    /// Asks first when there are any; Cancel runs nothing.
+    fn guard_unsaved(
+        &mut self,
+        only: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let dirty: Vec<usize> = (0..self.tabs.len())
+            .filter(|&i| only.is_none_or(|o| o == i) && self.tabs[i].dirty())
+            .collect();
+        if dirty.is_empty() {
+            return then(self, window, cx);
+        }
+        let msg = match dirty.as_slice() {
+            [i] => format!("Save changes to {}?", self.tabs[*i].title),
+            v => format!("Save changes to {} files?", v.len()),
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &msg,
+            Some("Your changes are lost if you don't save them."),
+            &["Save", "Don't save", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(answer) = answer.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let go = match answer {
+                    0 => dirty.iter().all(|&i| this.save_tab(i)),
+                    1 => true,
+                    _ => false,
+                };
+                if go {
+                    then(this, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn request_close(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.guard_unsaved(Some(i), window, cx, move |this, _, _| {
+            if i < this.tabs.len() {
+                this.close(i)
+            }
+        });
+    }
+
+    // ---------- commands ----------
+
+    fn project_items(&self) -> Vec<(Cmd, &'static str, &'static str)> {
+        let mut v = vec![(Cmd::Terminal, "terminal", "Open terminal here")];
+        if self.root.join("Cargo.toml").exists() {
+            v.push((Cmd::CargoRun, "play", "Run cargo run"));
+        }
+        v.push((Cmd::Reveal, "folder-search", "Reveal in File Explorer"));
+        v.push((Cmd::Shortcuts, "keyboard", "Keyboard shortcuts"));
+        v.push((Cmd::OpenFolder, "folder-open", "Open another folder…"));
         v
     }
 
-    fn run_project_action(&mut self, a: ProjectAction, cx: &mut Context<Self>) {
+    fn run(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         self.popover = Popover::None;
-        match a {
-            ProjectAction::Terminal => open_terminal(&self.root, None),
-            ProjectAction::CargoRun => open_terminal(&self.root, Some("cargo run")),
-            ProjectAction::Reveal => {
+        match cmd {
+            Cmd::QuickOpen => self.open_quick_open(),
+            Cmd::Shortcuts => self.open_shortcuts(),
+            Cmd::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
+            Cmd::ToggleAgent => self.show_agent = !self.show_agent,
+            Cmd::Save => {
+                if let Some(i) = self.active {
+                    self.save_tab(i);
+                }
+            }
+            Cmd::CloseTab => {
+                if let Some(i) = self.active {
+                    self.request_close(i, window, cx);
+                }
+            }
+            Cmd::ZoomIn => set_zoom(zoom() + 10),
+            Cmd::ZoomOut => set_zoom(zoom().saturating_sub(10)),
+            Cmd::ZoomReset => set_zoom(100),
+            Cmd::Terminal => open_terminal(&self.root, None),
+            Cmd::CargoRun => open_terminal(&self.root, Some("cargo run")),
+            Cmd::Reveal => {
                 let _ = Command::new("explorer").arg(&self.root).spawn();
             }
-            ProjectAction::OpenFolder => {
+            Cmd::OpenFolder => self.guard_unsaved(None, window, cx, |_, _, cx| {
                 let rx = cx.prompt_for_paths(PathPromptOptions {
                     files: false,
                     directories: true,
@@ -482,19 +578,42 @@ impl Ki {
                     prompt: Some("Open folder".into()),
                 });
                 cx.spawn(async move |this, cx| {
-                    if let Ok(Ok(Some(mut paths))) = rx.await {
-                        if let Some(p) = paths.pop() {
-                            let _ = this.update(cx, |this, cx| {
-                                this.set_root(p);
-                                cx.notify();
-                            });
-                        }
+                    if let Ok(Ok(Some(mut paths))) = rx.await
+                        && let Some(p) = paths.pop()
+                    {
+                        let _ = this.update(cx, |this, cx| {
+                            this.set_root(p);
+                            cx.notify();
+                        });
                     }
                 })
                 .detach();
+            }),
+            Cmd::Copy | Cmd::Cut => {
+                if let Some(b) = self.buf_mut() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(b.copy_text()));
+                    if cmd == Cmd::Cut {
+                        b.cut();
+                    }
+                }
             }
+            Cmd::Paste => {
+                let text = cx.read_from_clipboard().and_then(|c| c.text());
+                if let (Some(b), Some(t)) = (self.buf_mut(), text) {
+                    b.paste(&t);
+                }
+            }
+            Cmd::Undo => self.buf_mut().map_or((), Buffer::undo),
+            Cmd::Redo => self.buf_mut().map_or((), Buffer::redo),
+            Cmd::SelectAll => self.buf_mut().map_or((), Buffer::select_all),
+        }
+        if matches!(cmd, Cmd::Cut | Cmd::Paste | Cmd::Undo | Cmd::Redo) {
+            self.status = None;
+            self.reveal_cursor();
         }
     }
+
+    // ---------- popovers ----------
 
     fn quick_open_results(&self, query: &str) -> Vec<(String, Vec<usize>)> {
         let mut hits: Vec<(u32, &String, Vec<usize>)> = self
@@ -519,15 +638,47 @@ impl Ki {
         };
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    // ---------- keyboard ----------
+
+    /// Every key press lands here: recording a shortcut, then popovers, then
+    /// shortcuts from the keymap, then the shortcuts list or the editor.
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let handled = if self.shortcuts.recording && self.on_shortcuts_tab() {
+            self.record_key(ev);
+            true
+        } else if self.popover_key(ev, window, cx) {
+            true
+        } else if let Some(cmd) = keymap::stroke(&ev.keystroke).and_then(|s| self.keymap.lookup(&s))
+        {
+            self.run(cmd, window, cx);
+            true
+        } else if self.popover != Popover::None {
+            true
+        } else if self.on_shortcuts_tab() {
+            self.shortcuts_key(ev.keystroke.key.as_str())
+        } else {
+            self.editor_key(ev)
+        };
+        if handled {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn popover_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let key = ev.keystroke.key.as_str();
         let plain = !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt;
         if key == "escape" && self.popover != Popover::None {
             self.popover = Popover::None;
-            return cx.notify();
+            return true;
         }
         let len = match &self.popover {
-            Popover::None => return,
+            Popover::None => return false,
             Popover::Project { .. } => self.project_items().len(),
             Popover::QuickOpen { query, .. } => self.quick_open_results(query).len(),
         };
@@ -547,23 +698,19 @@ impl Ki {
                 *sel = 0;
             }
             Popover::QuickOpen { query, sel } if plain => {
-                if let Some(ch) = ev
-                    .keystroke
-                    .key_char
-                    .as_deref()
-                    .filter(|c| !c.chars().any(char::is_control))
-                {
-                    query.push_str(ch);
-                    *sel = 0;
-                }
+                let Some(ch) = ev.keystroke.key_char.as_deref() else {
+                    return false;
+                };
+                query.push_str(ch);
+                *sel = 0;
             }
-            _ => return,
+            _ => return false,
         }
         if let Some(i) = chosen {
             match &self.popover {
                 Popover::Project { .. } => {
                     if let Some(a) = self.project_items().get(i).map(|x| x.0) {
-                        self.run_project_action(a, cx);
+                        self.run(a, window, cx);
                     }
                 }
                 Popover::QuickOpen { query, .. } => {
@@ -576,8 +723,155 @@ impl Ki {
                 Popover::None => {}
             }
         }
-        cx.stop_propagation();
-        cx.notify();
+        true
+    }
+
+    fn editor_key(&mut self, ev: &KeyDownEvent) -> bool {
+        let ks = &ev.keystroke;
+        let (shift, ctrl) = (ks.modifiers.shift, ks.modifiers.control);
+        // AltGr arrives as Ctrl+Alt and types characters like @ on many layouts.
+        let typing = ks.modifiers.control == ks.modifiers.alt && !ks.modifiers.platform;
+        let Some(b) = self.buf_mut() else {
+            return false;
+        };
+        match ks.key.as_str() {
+            "left" if ctrl => b.word(false, shift),
+            "right" if ctrl => b.word(true, shift),
+            "left" => b.left(shift),
+            "right" => b.right(shift),
+            "up" => b.vertical(-1, shift),
+            "down" => b.vertical(1, shift),
+            // ponytail: a page is a fixed 30 lines; measure the viewport if it feels off.
+            "pageup" => b.vertical(-30, shift),
+            "pagedown" => b.vertical(30, shift),
+            "home" if ctrl => b.doc_edge(false, shift),
+            "end" if ctrl => b.doc_edge(true, shift),
+            "home" => b.home(shift),
+            "end" => b.end(shift),
+            "backspace" => b.backspace(ctrl),
+            "delete" => b.delete(ctrl),
+            "enter" => b.newline(),
+            "tab" if !ctrl => b.tab(),
+            "escape" => b.move_to(b.cur, false),
+            _ => match ks.key_char.as_deref() {
+                Some(ch) if typing => b.type_text(ch),
+                _ => return false,
+            },
+        }
+        if b.dirty() {
+            self.status = None;
+        }
+        self.reveal_cursor();
+        true
+    }
+
+    // ---------- keyboard shortcuts tab ----------
+
+    fn on_shortcuts_tab(&self) -> bool {
+        self.active_tab()
+            .is_some_and(|t| matches!(t.doc, Doc::Shortcuts))
+    }
+
+    fn shortcuts_key(&mut self, key: &str) -> bool {
+        let s = &mut self.shortcuts;
+        match key {
+            "up" | "down" => {
+                s.sel = if key == "up" {
+                    s.sel.saturating_sub(1)
+                } else {
+                    (s.sel + 1).min(COMMANDS.len() - 1)
+                };
+                // Title and description come before the rows, then the notice if shown.
+                s.scroll
+                    .scroll_to_item(s.sel + 2 + s.notice.is_some() as usize);
+            }
+            "enter" | "space" => {
+                s.recording = true;
+                s.notice = None;
+            }
+            "backspace" | "delete" => {
+                let cmd = COMMANDS[s.sel].0;
+                self.set_shortcut(cmd, "")
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn record_key(&mut self, ev: &KeyDownEvent) {
+        if ev.keystroke.key == "escape" {
+            self.shortcuts.recording = false;
+            return;
+        }
+        let Some(keys) = keymap::stroke(&ev.keystroke) else {
+            return; // a modifier on its own: wait for the real key
+        };
+        if !keymap::bindable(&keys) {
+            self.shortcuts.notice =
+                Some("Use Ctrl, Alt or Win with a key, or an F key, so typing still works.".into());
+            return;
+        }
+        self.shortcuts.recording = false;
+        self.set_shortcut(COMMANDS[self.shortcuts.sel].0, &keys);
+    }
+
+    fn set_shortcut(&mut self, cmd: Cmd, keys: &str) {
+        let stolen = self.keymap.set(cmd, keys);
+        let label = |c: Cmd| COMMANDS.iter().find(|x| x.0 == c).unwrap().2;
+        self.shortcuts.notice = stolen.map(|c| {
+            format!(
+                "{} was used by {}. That command has no shortcut now.",
+                keymap::pretty(keys).join(" "),
+                label(c)
+            )
+        });
+        if let Err(e) = self.keymap.save() {
+            self.shortcuts.notice = Some(format!("Could not save shortcuts: {e}"));
+        }
+    }
+
+    fn reset_shortcuts(&mut self) {
+        self.keymap = Keymap::default();
+        self.shortcuts.notice = Some("All shortcuts are back to their defaults.".into());
+        if let Err(e) = self.keymap.save() {
+            self.shortcuts.notice = Some(format!("Could not save shortcuts: {e}"));
+        }
+    }
+
+    // ---------- mouse in the editor ----------
+
+    fn code_pos(&self, row: usize, x: Pixels) -> Option<Pos> {
+        let b = self.active_tab()?.buf()?;
+        let v = ((x - self.code_origin.get().x - u(GUTTER_W)) / self.cw).max(0.);
+        Some(Pos::new(row, b.lines.get(row)?.col_at(v)))
+    }
+
+    fn code_mouse_down(&mut self, row: usize, ev: &MouseDownEvent) {
+        let Some(p) = self.code_pos(row, ev.position.x) else {
+            return;
+        };
+        let b = self.buf_mut().unwrap();
+        match ev.click_count {
+            2 => b.select_word(p),
+            3 => {
+                b.move_to(Pos::new(row, 0), false);
+                b.move_to(Pos::new(row + 1, 0), true);
+                if b.cur.row == row {
+                    b.end(true);
+                }
+            }
+            _ => b.move_to(p, ev.modifiers.shift),
+        }
+        self.dragging = ev.click_count == 1;
+    }
+
+    fn code_mouse_drag(&mut self, row: usize, ev: &MouseMoveEvent) {
+        if !self.dragging || ev.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        if let Some(p) = self.code_pos(row, ev.position.x) {
+            self.buf_mut().unwrap().move_to(p, true);
+        }
     }
 
     // ---------- sidebar ----------
@@ -732,7 +1026,7 @@ impl Ki {
                     .hover(|s| s.bg(rgba(HOVER)))
                     .child(icon("search", TEXT_2))
                     .child(div().flex_1().child("Search files"))
-                    .child(kbd("Ctrl P"))
+                    .children(self.hint(Cmd::QuickOpen))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_quick_open();
                         cx.notify();
@@ -749,8 +1043,16 @@ impl Ki {
                         ElementId::NamedInteger("open".into(), i as u64),
                         self.active == Some(i),
                     )
-                    .child(icon(file_icon(&t.title), TEXT_3))
+                    .child(icon(
+                        if t.path().is_some() {
+                            file_icon(&t.title)
+                        } else {
+                            "keyboard"
+                        },
+                        TEXT_3,
+                    ))
                     .child(t.title.clone())
+                    .when(t.dirty(), |d| d.child(div().flex_1()).child(dot()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active = Some(i);
                         cx.notify();
@@ -767,7 +1069,9 @@ impl Ki {
                     "tree",
                     self.entries.len(),
                     cx.processor(move |this, range: Range<usize>, _window, cx| {
-                        let open = this.active_tab().map(|t| t.path.clone());
+                        let open = this
+                            .active_tab()
+                            .and_then(|t| t.path().map(Path::to_path_buf));
                         range
                             .map(|ix| {
                                 let e = &this.entries[ix];
@@ -832,15 +1136,17 @@ impl Ki {
                 .child(icon(name, TEXT_2))
         };
         let crumbs: Vec<String> = match self.active_tab() {
-            Some(t) => std::iter::once(self.root_name())
-                .chain(
-                    t.path
-                        .strip_prefix(&self.root)
-                        .unwrap_or(&t.path)
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned()),
-                )
-                .collect(),
+            Some(t) => match t.path() {
+                Some(p) => std::iter::once(self.root_name())
+                    .chain(
+                        p.strip_prefix(&self.root)
+                            .unwrap_or(p)
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned()),
+                    )
+                    .collect(),
+                None => vec![self.root_name(), t.title.to_string()],
+            },
             None => vec![self.root_name()],
         };
         let n = crumbs.len();
@@ -916,6 +1222,7 @@ impl Ki {
             .pt(u(8.))
             .children(self.tabs.iter().enumerate().map(|(i, t)| {
                 let on = self.active == Some(i);
+                let dirty = t.dirty();
                 div()
                     .id(ElementId::NamedInteger("tab".into(), i as u64))
                     .group("tab")
@@ -938,13 +1245,31 @@ impl Ki {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .relative()
                             .rounded(u(6.))
-                            .when(!on, |d| d.invisible().group_hover("tab", |s| s.visible()))
                             .hover(|s| s.bg(rgba(HOVER)))
-                            .child(icon_sized("x", if on { TEXT_STRONG } else { TEXT_2 }, 14.))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .when(dirty, |d| {
+                                d.child(dot().group_hover("tab", |s| s.invisible()))
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(dirty || !on, |d| {
+                                        d.invisible().group_hover("tab", |s| s.visible())
+                                    })
+                                    .child(icon_sized(
+                                        "x",
+                                        if on { TEXT_STRONG } else { TEXT_2 },
+                                        14.,
+                                    )),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.close(i);
+                                this.request_close(i, window, cx);
                                 cx.notify();
                             })),
                     )
@@ -975,55 +1300,320 @@ impl Ki {
                     .gap(u(8.))
                     .text_size(u(SMALL_SIZE))
                     .text_color(rgba(TEXT_3))
-                    .child(kbd("Ctrl P"))
-                    .child("Search files")
-                    .child(div().w(u(12.)))
-                    .child(kbd("Ctrl B"))
-                    .child("Toggle sidebar")
-                    .child(div().w(u(12.)))
-                    .child(kbd("Ctrl L"))
-                    .child("Agent"),
+                    .children(
+                        [
+                            (Cmd::QuickOpen, "Search files"),
+                            (Cmd::ToggleSidebar, "Sidebar"),
+                            (Cmd::ToggleAgent, "Agent"),
+                            (Cmd::Shortcuts, "Shortcuts"),
+                        ]
+                        .into_iter()
+                        .filter_map(|(c, label)| {
+                            self.hint(c).map(|k| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(u(8.))
+                                    .mx(u(6.))
+                                    .child(k)
+                                    .child(label)
+                            })
+                        }),
+                    ),
             )
             .into_any_element()
     }
 
     fn code_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let len = self.active_tab().map_or(0, |t| t.lines.len());
-        uniform_list(
-            "lines",
-            len,
-            cx.processor(|this, range: Range<usize>, _window, _cx| {
-                let lines = &this.active_tab().unwrap().lines;
-                range
-                    .map(|ix| {
-                        let row = div()
-                            .flex()
-                            .h(u(CODE_LINE))
-                            .items_center()
-                            .whitespace_nowrap();
-                        let l = &lines[ix];
-                        row.child(
-                            div()
-                                .w(u(GUTTER_W))
-                                .pr(u(22.))
-                                .flex_none()
-                                .text_right()
-                                .text_color(rgba(GUTTER))
-                                .child((ix + 1).to_string()),
+        let tab = self.active_tab().unwrap();
+        let len = tab.buf().map_or(0, |b| b.lines.len());
+        let origin = self.code_origin.clone();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                uniform_list(
+                    "lines",
+                    len,
+                    cx.processor(|this, range: Range<usize>, _window, cx| {
+                        let b = this.active_tab().unwrap().buf().unwrap();
+                        let (cw, gw) = (this.cw, u(GUTTER_W));
+                        let sel = b.sel();
+                        range
+                            .map(|ix| {
+                                let l = &b.lines[ix];
+                                let on = ix == b.cur.row;
+                                // Selected display columns on this row; a whole selected line
+                                // shows one extra cell for its newline.
+                                let span = sel
+                                    .filter(|(a, z)| (a.row..=z.row).contains(&ix))
+                                    .map(|(a, z)| {
+                                        let s = if ix == a.row { l.vcol(a.col) } else { 0 };
+                                        let e = if ix == z.row {
+                                            l.vcol(z.col)
+                                        } else {
+                                            l.vcol(l.len()) + 1
+                                        };
+                                        (s, e)
+                                    })
+                                    .filter(|(s, e)| e > s);
+                                div()
+                                    .id(ix)
+                                    .relative()
+                                    .w_full()
+                                    .h(u(CODE_LINE))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .cursor_text()
+                                    .when(on && sel.is_none(), |d| d.bg(rgba(CODE_ROW)))
+                                    .when_some(span, |d, (s, e)| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left(gw + cw * s as f32)
+                                                .w(cw * (e - s) as f32)
+                                                .bg(rgba(CODE_SELECT)),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .w(gw)
+                                            .pr(u(22.))
+                                            .flex_none()
+                                            .text_right()
+                                            .text_color(rgba(if on { TEXT_2 } else { GUTTER }))
+                                            .child((ix + 1).to_string()),
+                                    )
+                                    .child(
+                                        StyledText::new(l.display.clone())
+                                            .with_highlights(l.highlights.clone()),
+                                    )
+                                    .when(on && !b.readonly, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top(u(2.))
+                                                .bottom(u(2.))
+                                                .left(gw + cw * l.vcol(b.cur.col) as f32 - px(1.))
+                                                .w(px(2.))
+                                                .bg(rgba(TEXT_STRONG)),
+                                        )
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            this.code_mouse_down(ix, ev);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_mouse_move(cx.listener(
+                                        move |this, ev: &MouseMoveEvent, _, cx| {
+                                            if this.dragging {
+                                                this.code_mouse_drag(ix, ev);
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                            })
+                            .collect()
+                    }),
+                )
+                .track_scroll(&tab.scroll)
+                .flex_1()
+                .pt(u(10.))
+                .font_family(CODE_FONT)
+                .text_size(u(CODE_SIZE))
+                .text_color(rgba(CODE)),
+            )
+            // ponytail: no horizontal scroll yet; long lines are clipped at the card edge.
+            .child(
+                canvas(move |b, _, _| origin.set(b.origin), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+            .into_any_element()
+    }
+
+    fn shortcuts_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ui = &self.shortcuts;
+        let action = |id: ElementId, ic: &str, label: &'static str| {
+            div()
+                .id(id)
+                .h(u(28.))
+                .px(u(8.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(u(6.))
+                .rounded(u(R_ROW))
+                .cursor_pointer()
+                .text_size(u(SMALL_SIZE))
+                .text_color(rgba(TEXT_2))
+                .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT_STRONG)))
+                .child(icon_sized(ic, TEXT_2, ICON_SM))
+                .child(label)
+        };
+        let rows = COMMANDS.iter().enumerate().map(|(i, &(cmd, _, label, _))| {
+            let selected = i == ui.sel;
+            let recording = selected && ui.recording;
+            let keys = self.keymap.get(cmd);
+            let cell = if recording {
+                div()
+                    .h(u(28.))
+                    .px(u(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(u(R_ROW))
+                    .border_1()
+                    .border_color(rgba(FOCUS))
+                    .text_color(rgba(TEXT_STRONG))
+                    .child("Press the new shortcut. Esc cancels.")
+            } else if keys.is_empty() {
+                div().text_color(rgba(TEXT_3)).child("Add shortcut")
+            } else {
+                div()
+                    .flex()
+                    .gap(u(4.))
+                    .children(keymap::pretty(keys).into_iter().map(kbd))
+            };
+            div()
+                .id(ElementId::NamedInteger("sc".into(), i as u64))
+                .group("sc-row")
+                .max_w(u(860.))
+                .h(u(ITEM_H + 4.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(u(12.))
+                .px(u(12.))
+                .rounded(u(R_ROW))
+                .cursor_pointer()
+                .border_2()
+                .border_color(rgba(if selected { FOCUS } else { 0 }))
+                .text_color(rgba(if selected { TEXT_STRONG } else { TEXT }))
+                .hover(|s| s.bg(rgba(HOVER)))
+                .when(selected, |d| d.bg(rgba(SELECT)))
+                .child(div().w(u(260.)).flex_none().child(label))
+                .child(div().flex_1().child(cell))
+                .when(!self.keymap.is_default(cmd), |d| {
+                    d.child(
+                        action(
+                            ElementId::NamedInteger("sc-reset".into(), i as u64),
+                            "rotate-ccw",
+                            "Reset",
                         )
-                        .child(
-                            StyledText::new(l.text.clone()).with_highlights(l.highlights.clone()),
+                        .when(!selected, |d| {
+                            d.invisible().group_hover("sc-row", |s| s.visible())
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let default = COMMANDS[i].3;
+                            this.set_shortcut(cmd, default);
+                            cx.notify();
+                        })),
+                    )
+                })
+                .when(!keys.is_empty() && !recording, |d| {
+                    d.child(
+                        action(
+                            ElementId::NamedInteger("sc-remove".into(), i as u64),
+                            "x",
+                            "Remove",
+                        )
+                        .when(!selected, |d| {
+                            d.invisible().group_hover("sc-row", |s| s.visible())
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_shortcut(cmd, "");
+                            cx.notify();
+                        })),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.shortcuts.sel = i;
+                    this.shortcuts.recording = true;
+                    this.shortcuts.notice = None;
+                    cx.notify();
+                }))
+        });
+        // Rows are direct children of the scroller so the selected one can be scrolled to.
+        div()
+            .id("shortcuts")
+            .track_scroll(&self.shortcuts.scroll)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(u(24.))
+            .pt(u(20.))
+            .pb(u(24.))
+            .flex()
+            .flex_col()
+            .gap(u(2.))
+                    .child(
+                        div()
+                            .max_w(u(860.))
+                            .flex()
+                            .items_center()
+                            .gap(u(12.))
+                            .px(u(12.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(u(UI_SIZE + 6.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgba(TEXT_STRONG))
+                                    .child("Keyboard shortcuts"),
+                            )
+                            .child(action("sc-reset-all".into(), "rotate-ccw", "Reset all").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.reset_shortcuts();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .max_w(u(860.))
+                            .px(u(12.))
+                            .pt(u(4.))
+                            .pb(u(12.))
+                            .text_color(rgba(TEXT_2))
+                            .child(
+                                "Click a command, or select it with the arrow keys and press Enter, then press the keys you want. \
+                                 Backspace removes a shortcut. Commands without one can get one the same way.",
+                            ),
+                    )
+                    .when_some(ui.notice.clone(), |d, n| {
+                        d.child(
+                            div()
+                                .max_w(u(836.))
+                                .mx(u(12.))
+                                .mb(u(10.))
+                                .px(u(12.))
+                                .py(u(8.))
+                                .rounded(u(R_ROW))
+                                .bg(rgba(RAISED))
+                                .text_color(rgba(TEXT_STRONG))
+                                .child(n),
                         )
                     })
-                    .collect()
-            }),
-        )
-        .flex_1()
-        .pt(u(10.))
-        .font_family(CODE_FONT)
-        .text_size(u(CODE_SIZE))
-        .text_color(rgba(CODE))
-        .into_any_element()
+                    .children(rows)
+                    .child(
+                        div()
+                            .px(u(12.))
+                            .pt(u(14.))
+                            .text_size(u(SMALL_SIZE))
+                            .text_color(rgba(TEXT_3))
+                            .child(format!("Saved to {}", Keymap::file().display())),
+                    )
+            .into_any_element()
     }
 
     fn composer(&self) -> impl IntoElement {
@@ -1050,7 +1640,7 @@ impl Ki {
                         .gap(u(6.))
                         .text_size(u(SMALL_SIZE))
                         .text_color(rgba(TEXT_2))
-                        .when_some(self.active_tab(), |d, t| {
+                        .when_some(self.active_tab().filter(|t| t.path().is_some()), |d, t| {
                             d.child(
                                 div()
                                     .h(u(28.))
@@ -1113,7 +1703,7 @@ impl Ki {
                     .child(icon_sized("sparkles", TEXT_2, ICON_SM))
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child("Agent"))
                     .child(div().flex_1())
-                    .child(kbd("Ctrl L"))
+                    .children(self.hint(Cmd::ToggleAgent))
                     .child(icon_button("agent-close", "x").on_click(cx.listener(|this, _, _, cx| {
                         this.show_agent = false;
                         cx.notify();
@@ -1157,18 +1747,24 @@ impl Ki {
             })
             .child(div().flex_1())
             .when(zoom() != 100, |d| d.child(format!("Zoom {}%", zoom())))
-            .when_some(self.active_tab(), |d, t| {
-                d.child(format!("{} lines", t.lines.len()))
-                    .child("UTF-8")
-                    .child(language(&t.path))
-            })
+            .when_some(self.status.clone(), |d, s| d.child(s))
+            .when_some(
+                self.active_tab().and_then(|t| Some((t.path()?, t.buf()?))),
+                |d, (path, b)| {
+                    d.child(format!("Ln {}, Col {}", b.cur.row + 1, b.cur.col + 1))
+                        .child(format!("{} lines", b.lines.len()))
+                        .when(b.readonly, |d| d.child("Read only"))
+                        .child("UTF-8")
+                        .child(language(path))
+                },
+            )
     }
 
     fn main_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = if self.active_tab().is_some() {
-            self.code_view(cx)
-        } else {
-            self.empty_state()
+        let body = match self.active_tab().map(|t| &t.doc) {
+            Some(Doc::File { .. }) => self.code_view(cx),
+            Some(Doc::Shortcuts) => self.shortcuts_view(cx),
+            None => self.empty_state(),
         };
         div()
             .flex_1()
@@ -1288,21 +1884,21 @@ impl Ki {
                             ),
                     )
                     .children(self.project_items().into_iter().enumerate().map(
-                        |(i, (a, ic, label, key))| {
+                        |(i, (a, ic, label))| {
                             let item = Self::popover_item(
                                 ElementId::NamedInteger("proj".into(), i as u64),
                                 ic,
                                 label.into(),
                                 i == sel,
                             )
-                            .when_some(key, |d, k| d.child(kbd(k)))
+                            .children(self.hint(a))
                             .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.run_project_action(a, cx);
+                                move |this, _, window, cx| {
+                                    this.run(a, window, cx);
                                     cx.notify();
                                 },
                             ));
-                            if matches!(a, ProjectAction::OpenFolder) {
+                            if a == Cmd::Shortcuts {
                                 div()
                                     .child(div().h_px().mx(u(4.)).my(u(6.)).bg(rgba(LINE)))
                                     .child(item)
@@ -1498,41 +2094,22 @@ impl Ki {
 }
 
 impl Render for Ki {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ts = window.text_system();
+        let code_font = ts.resolve_font(&font(CODE_FONT));
+        self.cw = ts
+            .advance(code_font, u(CODE_SIZE), 'm')
+            .map_or(u(8.4), |s| s.width);
         div()
             .track_focus(&self.focus)
             .key_context("Ki")
-            .on_action(cx.listener(|this, _: &QuickOpen, _, cx| {
-                this.open_quick_open();
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                this.show_sidebar = !this.show_sidebar;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ToggleAgent, _, cx| {
-                this.show_agent = !this.show_agent;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
-                if let Some(i) = this.active {
-                    this.close(i);
-                    cx.notify();
-                }
-            }))
-            .on_action(cx.listener(|_, _: &ZoomIn, _, cx| {
-                set_zoom(zoom() + 10);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|_, _: &ZoomOut, _, cx| {
-                set_zoom(zoom().saturating_sub(10));
-                cx.notify();
-            }))
-            .on_action(cx.listener(|_, _: &ZoomReset, _, cx| {
-                set_zoom(100);
-                cx.notify();
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
+            .on_key_down(
+                cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.dragging = false),
+            )
             .relative()
             .size_full()
             .flex()
@@ -1554,16 +2131,6 @@ fn main() {
     let root = std::path::absolute(&root).unwrap_or(root);
 
     application().with_assets(Assets).run(move |cx: &mut App| {
-        cx.bind_keys([
-            KeyBinding::new("ctrl-p", QuickOpen, None),
-            KeyBinding::new("ctrl-b", ToggleSidebar, None),
-            KeyBinding::new("ctrl-l", ToggleAgent, None),
-            KeyBinding::new("ctrl-w", CloseTab, None),
-            KeyBinding::new("ctrl-=", ZoomIn, None),
-            KeyBinding::new("ctrl-+", ZoomIn, None),
-            KeyBinding::new("ctrl--", ZoomOut, None),
-            KeyBinding::new("ctrl-0", ZoomReset, None),
-        ]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -1584,6 +2151,17 @@ fn main() {
             |window, cx| {
                 let view = cx.new(|cx| Ki::new(root, cx));
                 view.read(cx).focus.clone().focus(window, cx);
+                let weak = view.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    weak.update(cx, |this, cx| {
+                        if !this.tabs.iter().any(Tab::dirty) {
+                            return true;
+                        }
+                        this.guard_unsaved(None, window, cx, |_, window, _| window.remove_window());
+                        false
+                    })
+                    .unwrap_or(true)
+                });
                 view
             },
         )

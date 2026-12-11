@@ -22,6 +22,9 @@ pub const TEXT_STRONG: u32 = 0xffffffff;
 pub const TEXT_2: u32 = 0xa1a1aaff;
 pub const TEXT_3: u32 = 0x8b8b93ff;
 pub const GUTTER: u32 = 0x6e6e6eff;
+/// Editor: current line and selected text.
+pub const CODE_ROW: u32 = 0xffffff08;
+pub const CODE_SELECT: u32 = 0x264f78ff;
 pub const CODE: u32 = 0xd6d6ddff;
 
 // Accent and states
