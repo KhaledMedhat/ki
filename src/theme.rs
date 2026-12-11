@@ -63,7 +63,6 @@ pub const TAB_H: f32 = 32.;
 pub const STATUS_H: f32 = 28.;
 pub const AGENT_W: f32 = 380.;
 pub const SIDEBAR_W: f32 = 280.;
-pub const RAIL_W: f32 = 48.;
 pub const GUTTER_W: f32 = 64.;
 pub const ICON: f32 = 18.;
 pub const ICON_SM: f32 = 15.;

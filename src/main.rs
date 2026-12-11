@@ -20,13 +20,13 @@ use std::{
 use caret::Caret;
 use editor::{Buffer, Pos};
 use gpui::{
-    AnyElement, App, AssetSource, Bounds, ClipboardItem, Context, CursorStyle, Div, ElementId,
-    ElementInputHandler, EntityInputHandler, FocusHandle, Font, FontWeight, HighlightStyle,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, Point,
-    PromptLevel, ScrollEvent, ScrollHandle, ScrollStrategy, ShapedLine, SharedString, Stateful,
-    StyledText, Svg, TextRun, TitlebarOptions, UTF16Selection, UniformListScrollHandle, Window,
-    WindowBounds, WindowControlArea, WindowOptions, anchored, canvas, deferred, div, font, point,
-    prelude::*, px, rgba, size, svg, uniform_list,
+    AnyElement, AnyView, App, AssetSource, Bounds, ClipboardItem, Context, CursorStyle, Div,
+    ElementId, ElementInputHandler, EntityInputHandler, FocusHandle, Font, FontWeight,
+    HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions,
+    Pixels, Point, PromptLevel, ScrollEvent, ScrollHandle, ScrollStrategy, ShapedLine,
+    SharedString, Stateful, StyledText, Svg, TextRun, TitlebarOptions, UTF16Selection,
+    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, anchored,
+    canvas, deferred, div, font, point, prelude::*, px, rgba, size, svg, uniform_list,
 };
 use gpui_platform::application;
 use keymap::{COMMANDS, Cmd, Keymap};
@@ -113,6 +113,54 @@ fn icon_button(id: impl Into<ElementId>, name: &str) -> Stateful<Div> {
         .cursor_pointer()
         .hover(|s| s.bg(rgba(HOVER)))
         .child(icon(name, TEXT_2))
+}
+
+fn panel_name(p: Panel) -> &'static str {
+    match p {
+        Panel::Files => "Files",
+        Panel::Search => "Search",
+        Panel::Git => "Source control",
+        Panel::Extensions => "Extensions",
+        Panel::Profile => "Profile",
+    }
+}
+
+/// The label shown when the pointer rests on an icon button, with its shortcut.
+struct Tip {
+    text: SharedString,
+    keys: Option<String>,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(u(8.))
+            .py(u(4.))
+            .px(u(8.))
+            .rounded(u(6.))
+            .bg(rgba(RAISED))
+            .border_1()
+            .border_color(rgba(LINE))
+            .shadow_md()
+            .font_family(UI_FONT)
+            .text_size(u(SMALL_SIZE))
+            .text_color(rgba(TEXT_STRONG))
+            .child(self.text.clone())
+            .when_some(self.keys.clone(), |d, k| d.child(kbd(k)))
+    }
+}
+
+fn tip(
+    text: impl Into<SharedString>,
+    keys: Option<String>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| {
+        let (text, keys) = (text.clone(), keys.clone());
+        cx.new(|_| Tip { text, keys }).into()
+    }
 }
 
 fn kbd(text: impl Into<SharedString>) -> Div {
@@ -580,6 +628,7 @@ fn open_terminal(dir: &Path, run: Option<&str>) {
 impl Ki {
     fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
         let git = git::status(&root);
+        let profile = git::profile(&root);
         Self {
             focus: cx.focus_handle(),
             entries: read_dir_sorted(&root, 0),
@@ -606,7 +655,7 @@ impl Ki {
             hits: None,
             git,
             commit_msg: String::new(),
-            profile: git::Profile::default(),
+            profile,
             shell: None,
             shell_err: None,
             show_term: false,
@@ -628,6 +677,7 @@ impl Ki {
         self.entries = read_dir_sorted(&root, 0);
         self.branch = git_branch(&root);
         self.git = git::status(&root);
+        self.profile = git::profile(&root);
         self.hits = None;
         self.files.clear();
         self.tabs.clear();
@@ -731,7 +781,12 @@ impl Ki {
 
     /// The shortcut for `cmd` as a key cap, if it has one.
     fn hint(&self, cmd: Cmd) -> Option<Div> {
-        self.keymap.get(cmd).first().map(|k| kbd(keymap::pretty(k)))
+        self.keys(cmd).map(kbd)
+    }
+
+    /// The first shortcut for a command, written out ("Ctrl Shift E").
+    fn keys(&self, cmd: Cmd) -> Option<String> {
+        self.keymap.get(cmd).first().map(|k| keymap::pretty(k))
     }
 
     // ---------- saving and unsaved changes ----------
@@ -1330,13 +1385,15 @@ impl Ki {
                                 cx.notify();
                             })),
                     )
-                    .child(icon_button("term-close", "x").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.show_term = false;
-                            this.term_focus = false;
-                            cx.notify();
-                        },
-                    ))),
+                    .child(
+                        icon_button("term-close", "x")
+                            .tooltip(tip("Close terminal", self.keys(Cmd::Terminal)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_term = false;
+                                this.term_focus = false;
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(
                 div()
@@ -1482,6 +1539,7 @@ impl Ki {
                                         "files",
                                     )
                                     .size(u(22.))
+                                    .tooltip(tip("Copy output", None))
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             cx.stop_propagation();
@@ -1501,6 +1559,7 @@ impl Ki {
                                         "rotate-ccw",
                                     )
                                     .size(u(22.))
+                                    .tooltip(tip("Run again", None))
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             cx.stop_propagation();
@@ -1538,16 +1597,6 @@ impl Ki {
             _ => {}
         }
         self.field = (p == Panel::Search).then_some(Field::Search);
-    }
-
-    /// A rail button: opens its panel, or hides the sidebar when it is already showing.
-    fn rail_click(&mut self, p: Panel) {
-        if self.show_sidebar && self.panel == p {
-            self.show_sidebar = false;
-            self.field = None;
-        } else {
-            self.show_panel(p);
-        }
     }
 
     fn field_text(&mut self, f: Field) -> &mut String {
@@ -2110,31 +2159,25 @@ impl Ki {
             .flex()
             .flex_col()
             .pt(u(8.))
-            .px(u(10.))
-            .pb(u(10.))
-            .gap(u(2.))
-            // top row
+            .pl(u(8.))
+            .pr(u(8.))
+            .pb(u(STATUS_H))
+            // top row: menus, hide sidebar, and room to drag the window
             .child(
                 div()
                     .h(u(BAR_H))
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(u(6.))
-                    .px(u(4.))
+                    .gap(u(2.))
+                    .child(self.menu_button(cx))
                     .child(
-                        icon_button("toggle-sidebar", "panel-left").on_click(cx.listener(
-                            |this, _, _, cx| {
+                        icon_button("toggle-sidebar", "panel-left")
+                            .tooltip(tip("Hide sidebar", self.keys(Cmd::ToggleSidebar)))
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_sidebar = false;
                                 cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgba(TEXT_STRONG))
-                            .child(self.panel_title()),
+                            })),
                     )
                     .child(
                         div()
@@ -2143,13 +2186,37 @@ impl Ki {
                             .window_control_area(WindowControlArea::Drag),
                     ),
             )
-            .map(|d| match self.panel {
-                Panel::Files => self.files_panel(d, cx),
-                Panel::Search => self.search_panel(d, cx),
-                Panel::Git => self.git_panel(d, cx),
-                Panel::Extensions => self.extensions_panel(d),
-                Panel::Profile => self.profile_panel(d, cx),
-            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .rounded(u(R_CARD))
+                    .bg(rgba(CARD))
+                    .border_1()
+                    .border_color(rgba(LINE))
+                    .child(self.sidebar_tabs(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .px(u(8.))
+                            .pt(u(6.))
+                            .gap(u(2.))
+                            .map(|d| match self.panel {
+                                Panel::Files => self.files_panel(d, cx),
+                                Panel::Search => self.search_panel(d, cx),
+                                Panel::Git => self.git_panel(d, cx),
+                                Panel::Extensions => self.extensions_panel(d),
+                                Panel::Profile => self.profile_panel(d, cx),
+                            }),
+                    )
+                    .child(self.sidebar_footer(cx)),
+            )
     }
 
     fn files_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
@@ -2396,13 +2463,13 @@ impl Ki {
             .pl(u(8.))
             .pr(u(6.))
             .when(!self.show_sidebar, |d| {
-                d.child(
-                    icon_button("show-sidebar", "panel-left").on_click(cx.listener(
-                        |this, _, _, cx| {
+                d.child(self.menu_button(cx)).child(
+                    icon_button("show-sidebar", "panel-left")
+                        .tooltip(tip("Show sidebar", self.keys(Cmd::ToggleSidebar)))
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.show_sidebar = true;
                             cx.notify();
-                        },
-                    )),
+                        })),
                 )
             })
             .children(crumbs.into_iter().enumerate().flat_map(move |(i, c)| {
@@ -2428,13 +2495,16 @@ impl Ki {
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(
-                icon_button("top-search", "search").on_click(cx.listener(|this, _, _, cx| {
-                    this.open_quick_open("");
-                    cx.notify();
-                })),
+                icon_button("top-search", "search")
+                    .tooltip(tip("Go to file", self.keys(Cmd::QuickOpen)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_quick_open("");
+                        cx.notify();
+                    })),
             )
             .child(
                 icon_button("top-agent", "sparkles")
+                    .tooltip(tip("Agent", self.keys(Cmd::ToggleAgent)))
                     .when(self.show_agent, |d| d.bg(rgba(SELECT)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_agent = !this.show_agent;
@@ -2443,6 +2513,7 @@ impl Ki {
             )
             .child(
                 icon_button("top-terminal", "terminal")
+                    .tooltip(tip("Terminal", self.keys(Cmd::Terminal)))
                     .when(self.show_term, |d| d.bg(rgba(SELECT)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_terminal(cx);
@@ -2453,16 +2524,6 @@ impl Ki {
             .child(control("win-min", "minus", WindowControlArea::Min, false))
             .child(control("win-max", "square", WindowControlArea::Max, false))
             .child(control("win-close", "x", WindowControlArea::Close, true))
-    }
-
-    fn panel_title(&self) -> &'static str {
-        match self.panel {
-            Panel::Files => "Files",
-            Panel::Search => "Search",
-            Panel::Git => "Source control",
-            Panel::Extensions => "Extensions",
-            Panel::Profile => "Profile",
-        }
     }
 
     /// A one-line text box in the sidebar. Click to type; Enter submits, Esc leaves.
@@ -2715,6 +2776,7 @@ impl Ki {
                                 .invisible()
                                 .group_hover("git-row", |s| s.visible())
                                 .hover(|s| s.bg(rgba(SELECT)))
+                                .tooltip(tip(if is_staged { "Unstage" } else { "Stage" }, None))
                                 .child(icon_sized(
                                     if is_staged { "minus" } else { "plus" },
                                     TEXT_2,
@@ -2776,12 +2838,12 @@ impl Ki {
                     )
                 })
                 .child(
-                    icon_button("git-refresh", "rotate-ccw").on_click(cx.listener(
-                        |this, _, _, cx| {
+                    icon_button("git-refresh", "rotate-ccw")
+                        .tooltip(tip("Refresh", None))
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.git = git::status(&this.root);
                             cx.notify();
-                        },
-                    )),
+                        })),
                 ),
         )
         .child(div().px(u(2.)).pt(u(4.)).child(self.text_field(
@@ -2937,53 +2999,23 @@ impl Ki {
             )
     }
 
-    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// ☰: the menus, opened below the button.
+    fn menu_button(&self, cx: &mut Context<Self>) -> Div {
         let menu = match self.popover {
             Popover::Menu { menu, sel } => Some((menu, sel)),
             _ => None,
         };
         let menus = menu.map(|(m, sel)| self.menus_card(m, sel, cx).into_any_element());
-        let btn = |id: &'static str, ic: &'static str, active: bool| {
-            div()
-                .id(id)
-                .size(u(40.))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .rounded(u(R_ROW))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(HOVER)))
-                .when(active, |d| d.bg(rgba(SELECT)))
-                .child(icon_sized(
-                    ic,
-                    if active { TEXT_STRONG } else { TEXT_2 },
-                    20.,
-                ))
-        };
-        let panel_btn = |id: &'static str, ic: &'static str, p: Panel| {
-            btn(id, ic, self.show_sidebar && self.panel == p).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.rail_click(p);
-                    cx.notify();
-                },
-            ))
-        };
-        let changes = self.git.changes.len();
         div()
-            .w(u(RAIL_W))
-            .h_full()
+            .relative()
             .flex_none()
-            .flex()
-            .flex_col()
-            .items_center()
-            .pt(u(8.))
-            .pb(u(10.))
-            .gap(u(4.))
             .child(
-                div()
-                    .relative()
-                    .child(btn("rail-menu", "menu", menu.is_some()).on_mouse_down(
+                icon_button("menu", "menu")
+                    .map(|d| match menu {
+                        Some(_) => d.bg(rgba(SELECT)),
+                        None => d.tooltip(tip("Menu", None)),
+                    })
+                    .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.popover = match menu {
@@ -2992,62 +3024,158 @@ impl Ki {
                             };
                             cx.notify();
                         }),
-                    ))
-                    .when_some(menus, |d, card| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left(u(46.))
-                                .child(deferred(anchored().snap_to_window().child(card))),
-                        )
-                    }),
+                    ),
             )
-            .child(div().h(u(6.)))
-            .child(panel_btn("rail-files", "files", Panel::Files))
-            .child(panel_btn("rail-search", "search", Panel::Search))
+            .when_some(menus, |d, card| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(u(BUTTON + 6.))
+                        .left_0()
+                        .child(deferred(anchored().snap_to_window().child(card))),
+                )
+            })
+    }
+
+    /// The panel tabs at the top of the sidebar card.
+    fn sidebar_tabs(&self, cx: &mut Context<Self>) -> Div {
+        let changes = self.git.changes.len();
+        let tab = |id: &'static str, ic: &'static str, p: Panel, cmd: Cmd| {
+            let on = self.panel == p;
+            div()
+                .relative()
+                .child(
+                    div()
+                        .id(id)
+                        .h(u(32.))
+                        .w(u(40.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(u(R_ROW))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(HOVER)))
+                        .when(on, |d| d.bg(rgba(SELECT)))
+                        .child(icon(ic, if on { TEXT_STRONG } else { TEXT_2 }))
+                        .tooltip(tip(panel_name(p), self.keys(cmd)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.show_panel(p);
+                            cx.notify();
+                        })),
+                )
+                // the selected tab gets a short bar under it
+                .when(on, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .bottom(u(-7.))
+                            .left(u(12.))
+                            .w(u(16.))
+                            .h(u(2.))
+                            .rounded_full()
+                            .bg(rgba(TEXT_STRONG)),
+                    )
+                })
+        };
+        let badge = div()
+            .absolute()
+            .top(u(1.))
+            .right(u(2.))
+            .min_w(u(15.))
+            .h(u(15.))
+            .px(u(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(rgba(FOCUS))
+            .text_size(u(10.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgba(0x0b0b0bff))
+            .child(if changes > 99 {
+                "99+".into()
+            } else {
+                changes.to_string()
+            });
+        div()
+            .h(u(46.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(u(2.))
+            .px(u(6.))
+            .border_b_1()
+            .border_color(rgba(LINE))
+            .child(tab("tab-files", "files", Panel::Files, Cmd::ShowFiles))
+            .child(tab("tab-search", "search", Panel::Search, Cmd::ShowSearch))
+            .child(
+                tab("tab-git", "git-compare", Panel::Git, Cmd::ShowGit)
+                    .when(changes > 0, |d| d.child(badge)),
+            )
+            .child(tab(
+                "tab-ext",
+                "blocks",
+                Panel::Extensions,
+                Cmd::ShowExtensions,
+            ))
+    }
+
+    /// Who commits are made as, and settings, at the bottom of the sidebar card.
+    fn sidebar_footer(&self, cx: &mut Context<Self>) -> Div {
+        let on = self.panel == Panel::Profile;
+        let name = self
+            .profile
+            .name
+            .clone()
+            .unwrap_or_else(|| "Profile".into());
+        div()
+            .h(u(48.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(u(4.))
+            .px(u(6.))
+            .border_t_1()
+            .border_color(rgba(LINE))
             .child(
                 div()
-                    .relative()
-                    .child(panel_btn("rail-git", "git-compare", Panel::Git))
-                    .when(changes > 0, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(u(2.))
-                                .right(u(1.))
-                                .min_w(u(16.))
-                                .h(u(16.))
-                                .px(u(4.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(rgba(FOCUS))
-                                .text_size(u(10.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgba(0x0b0b0bff))
-                                .child(if changes > 99 {
-                                    "99+".into()
-                                } else {
-                                    changes.to_string()
-                                }),
-                        )
-                    }),
-            )
-            .child(panel_btn("rail-ext", "blocks", Panel::Extensions))
-            .child(
-                div()
+                    .id("profile")
                     .flex_1()
-                    .w_full()
-                    .window_control_area(WindowControlArea::Drag),
+                    .min_w_0()
+                    .h(u(36.))
+                    .flex()
+                    .items_center()
+                    .gap(u(8.))
+                    .px(u(6.))
+                    .rounded(u(R_ROW))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(HOVER)))
+                    .when(on, |d| d.bg(rgba(SELECT)))
+                    .child(
+                        div()
+                            .size(u(24.))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(rgba(RAISED))
+                            .child(icon_sized("circle-user", TEXT_2, 16.)),
+                    )
+                    .child(clip(name).text_color(rgba(if on { TEXT_STRONG } else { TEXT })))
+                    .tooltip(tip("Profile", None))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_panel(Panel::Profile);
+                        cx.notify();
+                    })),
             )
-            .child(panel_btn("rail-profile", "circle-user", Panel::Profile))
             .child(
-                btn("rail-settings", "settings", false).on_click(cx.listener(|this, _, _, cx| {
-                    this.open_shortcuts();
-                    cx.notify();
-                })),
+                icon_button("settings", "settings")
+                    .tooltip(tip("Keyboard shortcuts", self.keys(Cmd::Shortcuts)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_shortcuts();
+                        cx.notify();
+                    })),
             )
     }
 
@@ -3169,6 +3297,7 @@ impl Ki {
     }
 
     fn tabs_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let close_keys = self.keys(Cmd::CloseTab);
         div()
             .flex()
             .flex_none()
@@ -3197,6 +3326,7 @@ impl Ki {
                         div()
                             .id(ElementId::NamedInteger("close".into(), i as u64))
                             .size(u(22.))
+                            .tooltip(tip("Close tab", close_keys.clone()))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -3800,7 +3930,7 @@ impl Ki {
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child("Agent"))
                     .child(div().flex_1())
                     .children(self.hint(Cmd::ToggleAgent))
-                    .child(icon_button("agent-close", "x").on_click(cx.listener(|this, _, _, cx| {
+                    .child(icon_button("agent-close", "x").tooltip(tip("Close agent", self.keys(Cmd::ToggleAgent))).on_click(cx.listener(|this, _, _, cx| {
                         this.show_agent = false;
                         cx.notify();
                     }))),
@@ -4486,7 +4616,6 @@ impl Render for Ki {
                     cx.notify();
                 }
             }))
-            .child(self.rail(cx))
             .when(self.show_sidebar, |d| d.child(self.sidebar(cx)))
             .child(self.main_area(cx))
             .children(self.popover_layer(cx))

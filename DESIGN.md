@@ -33,7 +33,8 @@ Rows 30px, popover items 36px, tabs 32px, bars 40px, status 28px. Radius: rows 8
 
 - **Project card** (sidebar top): opens the project popover (terminal, cargo run, reveal, open folder). Arrow keys + Enter, Esc closes, focus ring on the keyboard item.
 - **Quick open** (Ctrl P): centred popover over a scrim, typed query, fuzzy matches highlighted in FOCUS, ↑ ↓ Enter Esc.
-- **Activity rail** (48 px, far left): ☰ menus at the top, then Files, Search, Source control (badge = changed files) and Extensions; Profile and Settings at the bottom. Clicking the active panel's button hides the sidebar. The sidebar header names the panel.
+- **Sidebar card** (280 px, floating like the editor card, no activity rail): above it ☰ menus and the hide-sidebar button. Inside, a row of icon tabs (Files, Search, Source control with a badge for changed files, Extensions), the selected one with a fill and a short white bar under it. The footer holds Profile (git name) and Settings (keyboard shortcuts). With the sidebar hidden, ☰ and show-sidebar move to the top bar.
+- **Tooltips** on every icon button: the action's name and its first shortcut, from the keymap (so rebinding updates them). Raised fill, 1 px line, small text.
 - **Menus** (☰ or Alt + first letter): File, Edit, View, Terminal, Help as a list with each one's items beside it. ↑ ↓ move, → or Enter opens a menu, ← goes back, Esc or a click outside closes. Items show their first shortcut; ones that can't act now (Save with no file, cargo run without Cargo.toml) are greyed.
 - **Search** (Ctrl Shift F): find in files, case-insensitive, Enter to search, up to 1000 hits; click a hit to open the file at that line.
 - **Source control** (Ctrl Shift G): the git command line underneath. Branch, Push when ahead of upstream, commit message box (Enter commits), Staged changes and Changes with + / − on hover and VS Code's letter colours. Not a repository: Initialize repository.
