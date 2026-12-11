@@ -115,6 +115,16 @@ fn kbd(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+/// Text that ends in an ellipsis when its container is too narrow.
+fn clip(text: impl IntoElement) -> Div {
+    div().min_w_0().flex_shrink(1.).truncate().child(text)
+}
+
+/// Like `clip`, but cuts the start, so a path keeps its last folders.
+fn clip_path(text: impl IntoElement) -> Div {
+    clip(text).text_ellipsis_start()
+}
+
 /// The unsaved-changes dot.
 fn dot() -> Div {
     div()
@@ -1099,7 +1109,7 @@ impl Ki {
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgba(TEXT_STRONG))
-                                    .child(self.root_name()),
+                                    .child(clip(self.root_name())),
                             )
                             .child(
                                 div()
@@ -1113,7 +1123,7 @@ impl Ki {
                                         d.child(icon_sized("git-branch", TEXT_2, 13.))
                                             .child(format!("{b} ·"))
                                     })
-                                    .child(self.root.display().to_string()),
+                                    .child(clip_path(self.root.display().to_string())),
                             ),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1165,7 +1175,7 @@ impl Ki {
                         },
                         TEXT_3,
                     ))
-                    .child(t.title.clone())
+                    .child(clip(t.title.clone()))
                     .when(t.dirty(), |d| d.child(div().flex_1()).child(dot()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active = Some(i);
@@ -1221,7 +1231,7 @@ impl Ki {
                                     .hover(|s| s.bg(rgba(HOVER)))
                                     .when(open.as_ref() == Some(&e.path), |d| d.bg(rgba(SELECT)))
                                     .child(lead)
-                                    .child(e.name.clone())
+                                    .child(clip(e.name.clone()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.click_entry(ix);
                                         cx.notify();
@@ -1288,6 +1298,8 @@ impl Ki {
                     div()
                         .text_color(rgba(if last { TEXT_STRONG } else { TEXT_2 }))
                         .when(last, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .min_w_0()
+                        .truncate()
                         .child(c)
                         .into_any_element(),
                 ];
@@ -1351,7 +1363,7 @@ impl Ki {
                     .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
                     .hover(|s| s.bg(rgba(HOVER)))
                     .when(on, |d| d.bg(rgba(RAISED)))
-                    .child(t.title.clone())
+                    .child(clip(t.title.clone()).max_w(u(200.)))
                     .child(
                         div()
                             .id(ElementId::NamedInteger("close".into(), i as u64))
@@ -1721,7 +1733,7 @@ impl Ki {
                 .text_color(rgba(if selected { TEXT_STRONG } else { TEXT }))
                 .hover(|s| s.bg(rgba(HOVER)))
                 .when(selected, |d| d.bg(rgba(SELECT)))
-                .child(div().w(u(240.)).flex_none().child(label))
+                .child(clip(label).w(u(240.)).flex_none())
                 .child(div().flex_1().child(cell))
                 .when(!self.keymap.is_default(cmd) && !recording, |d| {
                     d.child(reveal(
@@ -1866,7 +1878,7 @@ impl Ki {
                                     .rounded(u(R_ROW))
                                     .bg(rgba(RAISED))
                                     .child(icon_sized("at-sign", TEXT_2, ICON_SM))
-                                    .child(t.title.clone()),
+                                    .child(clip(t.title.clone()).max_w(u(160.))),
                             )
                         })
                         .child(
@@ -1962,7 +1974,7 @@ impl Ki {
             })
             .child(div().flex_1())
             .when(zoom() != 100, |d| d.child(format!("Zoom {}%", zoom())))
-            .when_some(self.status.clone(), |d, s| d.child(s))
+            .when_some(self.status.clone(), |d, s| d.child(clip(s)))
             .when_some(
                 self.active_tab().and_then(|t| Some((t.path()?, t.buf()?))),
                 |d, (path, b)| {
@@ -2037,7 +2049,7 @@ impl Ki {
             .hover(|s| s.bg(rgba(HOVER)))
             .when(selected, |d| d.bg(rgba(SELECT)))
             .child(icon(ic, TEXT_2))
-            .child(div().flex_1().child(label))
+            .child(clip(label).flex_1())
     }
 
     fn popover_card() -> Div {
@@ -2088,13 +2100,13 @@ impl Ki {
                                         div()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgba(TEXT_STRONG))
-                                            .child(self.root_name()),
+                                            .child(clip(self.root_name())),
                                     )
                                     .child(
                                         div()
                                             .text_size(u(TINY_SIZE))
                                             .text_color(rgba(TEXT_2))
-                                            .child(self.root.display().to_string()),
+                                            .child(clip_path(self.root.display().to_string())),
                                     ),
                             ),
                     )
@@ -2226,13 +2238,15 @@ impl Ki {
                                                 .hover(|s| s.bg(rgba(HOVER)))
                                                 .when(i == sel, |d| d.bg(rgba(SELECT)))
                                                 .child(icon(file_icon(&name), TEXT_2))
-                                                .child(StyledText::new(name).with_highlights(hl))
+                                                .child(clip(
+                                                    StyledText::new(name).with_highlights(hl),
+                                                ))
                                                 .child(
                                                     div()
                                                         .flex_1()
                                                         .text_size(u(SMALL_SIZE))
                                                         .text_color(rgba(TEXT_3))
-                                                        .child(dir),
+                                                        .child(clip_path(dir)),
                                                 )
                                                 .when(i == sel, |d| d.child(kbd("Enter")))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
