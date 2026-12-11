@@ -10,7 +10,6 @@ pub enum Cat {
     Appearance,
     Terminal,
     Files,
-    Intel,
     Shortcuts,
 }
 
@@ -19,7 +18,6 @@ pub const CATS: &[(Cat, &str, &str)] = &[
     (Cat::Appearance, "Appearance", "panel-left"),
     (Cat::Terminal, "Terminal", "terminal"),
     (Cat::Files, "Files and git", "git-branch"),
-    (Cat::Intel, "Code intelligence", "sparkles"),
     (Cat::Shortcuts, "Keyboard shortcuts", "keyboard"),
 ];
 
@@ -37,7 +35,6 @@ pub enum Key {
     FollowDisk,
     GitGutter,
     TreeColours,
-    Intel,
     AutoComplete,
     Hover,
 }
@@ -87,9 +84,8 @@ pub const DEFS: &[Def] = &[
     Def { key: Key::FollowDisk, id: "files.follow_disk", cat: Cat::Files, label: "Follow changes on disk", about: "Refresh the file tree and git, and reload open files without unsaved changes, when files change outside KI", kind: Kind::Toggle, default: 1. },
     Def { key: Key::GitGutter, id: "git.gutter", cat: Cat::Files, label: "Change marks beside line numbers", about: "Mark lines added, changed or removed since the last commit", kind: Kind::Toggle, default: 1. },
     Def { key: Key::TreeColours, id: "git.tree_colours", cat: Cat::Files, label: "Git colours in the file tree", about: "Colour changed files and show their git letter", kind: Kind::Toggle, default: 1. },
-    Def { key: Key::Intel, id: "intel.enabled", cat: Cat::Intel, label: "Rust code intelligence", about: "Run rust-analyzer for problems, hover, go to definition, completion and rename", kind: Kind::Toggle, default: 1. },
-    Def { key: Key::AutoComplete, id: "intel.complete_while_typing", cat: Cat::Intel, label: "Suggest while typing", about: "Open completions on their own when you type a name, . or :: (Ctrl Space always works)", kind: Kind::Toggle, default: 1. },
-    Def { key: Key::Hover, id: "intel.hover", cat: Cat::Intel, label: "Hover cards", about: "Show the type, docs and problems of the code under the resting mouse", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::AutoComplete, id: "intel.complete_while_typing", cat: Cat::Editor, label: "Suggest while typing", about: "Open completions on their own when you type a name, . or :: (Ctrl Space always works)", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::Hover, id: "intel.hover", cat: Cat::Editor, label: "Hover cards", about: "Show the type, docs and problems of the code under the resting mouse", kind: Kind::Toggle, default: 1. },
 ];
 
 pub struct Settings {

@@ -1,0 +1,458 @@
+//! Built-in language servers: which one serves a file, and getting it the first time.
+//! A server already on PATH is used as it is; otherwise KI downloads it (with node or a Java
+//! runtime when it needs one) into `%LOCALAPPDATA%\ki\servers`, once.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub struct Server {
+    pub name: &'static str,
+    exts: &'static [&'static str],
+    get: Get,
+}
+
+enum Get {
+    /// `bin`.exe on PATH, else from the latest GitHub release asset whose name holds `asset`.
+    Github {
+        repo: &'static str,
+        asset: &'static str,
+        bin: &'static str,
+        args: &'static [&'static str],
+    },
+    /// npm packages, run with node: the `bin` script of package `pkgs[0]`, or a native
+    /// program in them when `bin` ends in .exe.
+    Npm {
+        pkgs: &'static [&'static str],
+        bin: &'static str,
+        args: &'static [&'static str],
+    },
+    /// gopls, built with the Go toolchain.
+    Go,
+    /// Eclipse JDT LS, run with Java 21 or newer.
+    Java,
+}
+
+const HTML_CSS_JSON: &[&str] = &["vscode-langservers-extracted"];
+
+#[rustfmt::skip]
+pub static SERVERS: &[Server] = &[
+    Server { name: "rust-analyzer", exts: &["rs"], get: Get::Github { repo: "rust-lang/rust-analyzer", asset: "x86_64-pc-windows-msvc.zip", bin: "rust-analyzer", args: &[] } },
+    Server { name: "clangd", exts: &["c", "h", "cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "m", "mm"], get: Get::Github { repo: "clangd/clangd", asset: "clangd-windows-", bin: "clangd", args: &[] } },
+    Server { name: "TypeScript", exts: &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"], get: Get::Npm { pkgs: &["typescript"], bin: "tsc.exe", args: &["--lsp", "--stdio"] } },
+    Server { name: "Pyright", exts: &["py", "pyi"], get: Get::Npm { pkgs: &["pyright"], bin: "pyright-langserver", args: &["--stdio"] } },
+    Server { name: "gopls", exts: &["go"], get: Get::Go },
+    Server { name: "Java", exts: &["java"], get: Get::Java },
+    Server { name: "HTML", exts: &["html", "htm"], get: Get::Npm { pkgs: HTML_CSS_JSON, bin: "vscode-html-language-server", args: &["--stdio"] } },
+    Server { name: "CSS", exts: &["css", "scss", "less"], get: Get::Npm { pkgs: HTML_CSS_JSON, bin: "vscode-css-language-server", args: &["--stdio"] } },
+    Server { name: "JSON", exts: &["json", "jsonc"], get: Get::Npm { pkgs: HTML_CSS_JSON, bin: "vscode-json-language-server", args: &["--stdio"] } },
+    Server { name: "YAML", exts: &["yaml", "yml"], get: Get::Npm { pkgs: &["yaml-language-server"], bin: "yaml-language-server", args: &["--stdio"] } },
+    Server { name: "Bash", exts: &["sh", "bash"], get: Get::Npm { pkgs: &["bash-language-server"], bin: "bash-language-server", args: &["start"] } },
+    Server { name: "Lua", exts: &["lua"], get: Get::Github { repo: "LuaLS/lua-language-server", asset: "win32-x64.zip", bin: "lua-language-server", args: &[] } },
+    Server { name: "Taplo", exts: &["toml"], get: Get::Github { repo: "tamasfe/taplo", asset: "taplo-windows-x86_64.zip", bin: "taplo", args: &["lsp", "stdio"] } },
+    Server { name: "Marksman", exts: &["md", "markdown"], get: Get::Github { repo: "artempyanykh/marksman", asset: "marksman.exe", bin: "marksman", args: &["server"] } },
+];
+
+fn ext(p: &Path) -> String {
+    p.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// The server for a file, by its extension.
+pub fn for_path(p: &Path) -> Option<&'static Server> {
+    let e = ext(p);
+    SERVERS.iter().find(|s| s.exts.contains(&e.as_str()))
+}
+
+/// The LSP language id of a file.
+pub fn language_id(p: &Path) -> String {
+    match ext(p).as_str() {
+        "rs" => "rust",
+        "h" | "c" => "c",
+        "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" => "cpp",
+        "m" => "objective-c",
+        "mm" => "objective-cpp",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "typescriptreact",
+        "js" | "mjs" | "cjs" => "javascript",
+        "jsx" => "javascriptreact",
+        "py" | "pyi" => "python",
+        "htm" => "html",
+        "yml" => "yaml",
+        "sh" | "bash" => "shellscript",
+        "md" => "markdown",
+        e => return e.to_string(), // go, java, html, css, scss, less, json, jsonc, lua, toml
+    }
+    .into()
+}
+
+pub struct Cmd {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("ki")
+        .join("servers")
+}
+
+fn which(exe: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(exe))
+        .find(|p| p.is_file())
+}
+
+impl Server {
+    /// The folder KI keeps this server in.
+    fn dir(&self) -> PathBuf {
+        home().join(match &self.get {
+            Get::Github { bin, .. } => bin,
+            Get::Npm { pkgs, .. } => pkgs[0],
+            Get::Go => "gopls",
+            Get::Java => "jdtls",
+        })
+    }
+
+    /// True when starting needs a download first.
+    pub fn needs_download(&self) -> bool {
+        let on_path = match &self.get {
+            Get::Github { bin, .. } => which(&format!("{bin}.exe")).is_some(),
+            Get::Go => which("gopls.exe").is_some(),
+            _ => false,
+        };
+        !on_path && !self.dir().join(".ok").is_file()
+    }
+
+    /// How to start the server, downloading it first if need be. Blocks: run it on a thread.
+    pub fn command(&self, root: &Path) -> Result<Cmd, String> {
+        let dir = self.dir();
+        let strs = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        match &self.get {
+            Get::Github {
+                repo,
+                asset,
+                bin,
+                args,
+            } => {
+                let exe = format!("{bin}.exe");
+                let program = match which(&exe) {
+                    Some(p) => p,
+                    None => {
+                        install(&dir, |d| {
+                            let url = github_asset(repo, asset)?;
+                            if url.ends_with(".exe") {
+                                fetch(&url, &d.join(&exe))
+                            } else {
+                                let file = d.join("download");
+                                fetch(&url, &file)?;
+                                unpack(&file, d)?;
+                                let _ = std::fs::remove_file(file);
+                                Ok(())
+                            }
+                        })?;
+                        find(&dir, &exe).ok_or(format!("{exe} missing from the download"))?
+                    }
+                };
+                Ok(Cmd {
+                    program,
+                    args: strs(args),
+                })
+            }
+            Get::Npm { pkgs, bin, args } => {
+                let node = node()?;
+                install(&dir, |d| {
+                    let npm = node
+                        .parent()
+                        .unwrap_or(Path::new(""))
+                        .join(r"node_modules\npm\bin\npm-cli.js");
+                    run(Command::new(&node)
+                        .arg(npm)
+                        .args(["install", "--no-audit", "--no-fund", "--prefix"])
+                        .arg(d)
+                        .args(*pkgs))
+                })?;
+                // TypeScript 7 is native and speaks LSP itself.
+                if bin.ends_with(".exe") {
+                    return Ok(Cmd {
+                        program: find(&dir, bin)
+                            .ok_or(format!("{bin} missing from the download"))?,
+                        args: strs(args),
+                    });
+                }
+                let mut a = vec![npm_bin(&dir, pkgs[0], bin)?.to_string_lossy().into_owned()];
+                a.extend(strs(args));
+                Ok(Cmd {
+                    program: node,
+                    args: a,
+                })
+            }
+            Get::Go => {
+                let program = match which("gopls.exe") {
+                    Some(p) => p,
+                    None => {
+                        let go =
+                            which("go.exe").ok_or("Go code needs the Go toolchain (go.dev/dl)")?;
+                        install(&dir, |d| {
+                            run(Command::new(&go)
+                                .args(["install", "golang.org/x/tools/gopls@latest"])
+                                .env("GOBIN", d))
+                        })?;
+                        dir.join("gopls.exe")
+                    }
+                };
+                Ok(Cmd {
+                    program,
+                    args: vec![],
+                })
+            }
+            Get::Java => {
+                let java = java()?;
+                install(&dir, |d| {
+                    let file = d.join("download");
+                    fetch(
+                        "https://download.eclipse.org/jdtls/snapshots/jdt-language-server-latest.tar.gz",
+                        &file,
+                    )?;
+                    unpack(&file, d)?;
+                    let _ = std::fs::remove_file(file);
+                    Ok(())
+                })?;
+                let launcher = std::fs::read_dir(dir.join("plugins"))
+                    .map_err(|e| e.to_string())?
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| {
+                        let n = p.file_name().unwrap_or_default().to_string_lossy();
+                        n.starts_with("org.eclipse.equinox.launcher_") && n.ends_with(".jar")
+                    })
+                    .ok_or("jdtls launcher missing")?;
+                // One workspace folder per project, as jdtls wants.
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                root.hash(&mut h);
+                let data = home().join("jdtls-data").join(format!("{:x}", h.finish()));
+                let mut args = strs(&[
+                    "-Declipse.application=org.eclipse.jdt.ls.core.id1",
+                    "-Dosgi.bundles.defaultStartLevel=4",
+                    "-Declipse.product=org.eclipse.jdt.ls.core.product",
+                    "-Xmx1G",
+                    "--add-modules=ALL-SYSTEM",
+                    "--add-opens",
+                    "java.base/java.util=ALL-UNNAMED",
+                    "--add-opens",
+                    "java.base/java.lang=ALL-UNNAMED",
+                ]);
+                let s = |p: PathBuf| p.to_string_lossy().into_owned();
+                args.extend([
+                    "-jar".into(),
+                    s(launcher),
+                    "-configuration".into(),
+                    s(dir.join("config_win")),
+                    "-data".into(),
+                    s(data),
+                ]);
+                Ok(Cmd {
+                    program: java,
+                    args,
+                })
+            }
+        }
+    }
+}
+
+/// Fills `dir` with `work` unless an earlier run finished it.
+fn install(dir: &Path, work: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let ok = dir.join(".ok");
+    if ok.is_file() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    work(dir)?;
+    std::fs::write(ok, "").map_err(|e| e.to_string())
+}
+
+/// node.exe: on PATH, else KI's own copy of the current LTS.
+fn node() -> Result<PathBuf, String> {
+    if let Some(p) = which("node.exe") {
+        return Ok(p);
+    }
+    let dir = home().join("node");
+    install(&dir, |d| {
+        let index: serde_json::Value =
+            serde_json::from_str(&fetch_text("https://nodejs.org/dist/index.json")?)
+                .map_err(|e| e.to_string())?;
+        let v = index
+            .as_array()
+            .and_then(|a| a.iter().find(|r| r["lts"].is_string()))
+            .and_then(|r| r["version"].as_str())
+            .ok_or("no Node.js release found")?;
+        let file = d.join("node.zip");
+        fetch(
+            &format!("https://nodejs.org/dist/{v}/node-{v}-win-x64.zip"),
+            &file,
+        )?;
+        unpack(&file, d)?;
+        let _ = std::fs::remove_file(file);
+        Ok(())
+    })?;
+    find(&dir, "node.exe").ok_or("node.exe missing from the download".into())
+}
+
+/// java.exe 21 or newer: on PATH, else KI's own Temurin runtime.
+fn java() -> Result<PathBuf, String> {
+    if let Some(p) = which("java.exe") {
+        let out = Command::new(&p).arg("-version").output();
+        let text = out.map(|o| String::from_utf8_lossy(&o.stderr).into_owned());
+        if text.is_ok_and(|t| java_major(&t) >= 21) {
+            return Ok(p);
+        }
+    }
+    let dir = home().join("jre");
+    install(&dir, |d| {
+        let file = d.join("jre.zip");
+        fetch(
+            "https://api.adoptium.net/v3/binary/latest/21/ga/windows/x64/jre/hotspot/normal/eclipse",
+            &file,
+        )?;
+        unpack(&file, d)?;
+        let _ = std::fs::remove_file(file);
+        Ok(())
+    })?;
+    find(&dir, "java.exe").ok_or("java.exe missing from the download".into())
+}
+
+/// The major version in `java -version` output (`"21.0.2"`, or `"1.8.0"` for 8).
+fn java_major(text: &str) -> u32 {
+    let v = text.split('"').nth(1).unwrap_or("");
+    let mut parts = v.split('.').filter_map(|p| p.parse::<u32>().ok());
+    match parts.next() {
+        Some(1) => parts.next().unwrap_or(0),
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+/// The script `bin` of package `pkg`, from its package.json.
+fn npm_bin(dir: &Path, pkg: &str, bin: &str) -> Result<PathBuf, String> {
+    let root = dir.join("node_modules").join(pkg);
+    let json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("package.json")).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let rel = json["bin"][bin]
+        .as_str()
+        .or(json["bin"].as_str())
+        .ok_or(format!("{pkg} has no {bin}"))?;
+    Ok(root.join(rel))
+}
+
+/// The download link of the latest release asset whose name holds `part`.
+fn github_asset(repo: &str, part: &str) -> Result<String, String> {
+    let v: serde_json::Value = serde_json::from_str(&fetch_text(&format!(
+        "https://api.github.com/repos/{repo}/releases/latest"
+    ))?)
+    .map_err(|e| e.to_string())?;
+    v["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["name"].as_str().is_some_and(|n| n.contains(part)))
+        .and_then(|a| a["browser_download_url"].as_str())
+        .map(str::to_string)
+        .ok_or(format!("no {part} in {repo}'s latest release"))
+}
+
+/// Windows' own curl and tar (not Git's, which may come first on PATH).
+fn system(exe: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into());
+    Path::new(&root).join("System32").join(exe)
+}
+
+fn run(cmd: &mut Command) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // no console window
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(err
+        .lines()
+        .rfind(|l| !l.trim().is_empty())
+        .unwrap_or("failed")
+        .trim()
+        .into())
+}
+
+fn fetch(url: &str, to: &Path) -> Result<(), String> {
+    run(Command::new(system("curl.exe"))
+        .args(["-fsSL", "--retry", "2", "-o"])
+        .arg(to)
+        .arg(url))
+    .map_err(|e| format!("download failed: {e}"))
+}
+
+fn fetch_text(url: &str) -> Result<String, String> {
+    let out = Command::new(system("curl.exe"))
+        .args(["-fsSL", url])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("could not reach {url}"));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn unpack(file: &Path, dir: &Path) -> Result<(), String> {
+    run(Command::new(system("tar.exe"))
+        .arg("-xf")
+        .arg(file)
+        .arg("-C")
+        .arg(dir))
+}
+
+/// The first file called `name` under `dir`.
+fn find(dir: &Path, name: &str) -> Option<PathBuf> {
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(d).ok()?.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+            } else if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name)) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_find_their_server() {
+        let name = |f: &str| for_path(Path::new(f)).map(|s| s.name);
+        assert_eq!(name("a/main.rs"), Some("rust-analyzer"));
+        assert_eq!(name("App.TSX"), Some("TypeScript"));
+        assert_eq!(name("x.hpp"), Some("clangd"));
+        assert_eq!(name("notes.txt"), None);
+        assert_eq!(language_id(Path::new("a.tsx")), "typescriptreact");
+        assert_eq!(language_id(Path::new("a.go")), "go");
+    }
+
+    #[test]
+    fn java_versions() {
+        assert_eq!(java_major(r#"openjdk version "21.0.2" 2024-01-16"#), 21);
+        assert_eq!(java_major(r#"java version "1.8.0_391""#), 8);
+        assert_eq!(java_major("nonsense"), 0);
+    }
+}

@@ -1,4 +1,4 @@
-//! A small language-server client (JSON-RPC over stdio), used for rust-analyzer.
+//! A small language-server client (JSON-RPC over stdio).
 //! Requests carry an id; replies and server notifications come back through `poll`.
 
 use std::{
@@ -21,6 +21,8 @@ pub struct Client {
     rx: mpsc::Receiver<Value>,
     next_id: u64,
     pub ready: bool,
+    /// The server wants to be asked for problems (textDocument/diagnostic).
+    pub pull: bool,
     /// Requests sent before the server finished starting.
     queued: Vec<Value>,
 }
@@ -33,9 +35,10 @@ impl Drop for Client {
 
 impl Client {
     /// Starts `program` for the folder `root` and asks it to initialize.
-    pub fn start(program: &str, root: &Path) -> Result<Self, String> {
+    pub fn start(program: &Path, args: &[String], root: &Path) -> Result<Self, String> {
         let mut cmd = Command::new(program);
-        cmd.current_dir(root)
+        cmd.args(args)
+            .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -44,7 +47,9 @@ impl Client {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // no console window
         }
-        let mut child = cmd.spawn().map_err(|e| format!("{program}: {e}"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("{}: {e}", program.display()))?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let (tx, rx) = mpsc::channel();
@@ -62,6 +67,7 @@ impl Client {
             rx,
             next_id: 1,
             ready: false,
+            pull: false,
             queued: vec![],
         };
         let uri = uri(root);
@@ -79,7 +85,8 @@ impl Client {
                         "hover": { "contentFormat": ["markdown", "plaintext"] },
                         "definition": {},
                         "rename": { "prepareSupport": false },
-                        "publishDiagnostics": {}
+                        "publishDiagnostics": {},
+                        "diagnostic": {}
                     },
                     "workspace": { "workspaceEdit": { "documentChanges": true } }
                 }
@@ -138,6 +145,8 @@ impl Client {
                 }),
                 (Some(0), None) => {
                     self.ready = true;
+                    let p = &v["result"]["capabilities"]["diagnosticProvider"];
+                    self.pull = p.is_object() || p == true;
                     self.send(&json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
                     for q in std::mem::take(&mut self.queued) {
                         self.send(&q);

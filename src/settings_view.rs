@@ -88,17 +88,13 @@ impl Ki {
             }
             Key::Zoom => set_zoom(s.get(Key::Zoom) as u32),
             Key::SidebarWidth => self.sidebar_w = s.get(Key::SidebarWidth),
-            // Off stops the server; on starts it again with the next Rust file.
-            Key::Intel => self.intel = Default::default(),
             _ => {}
         }
     }
 
     pub(crate) fn apply_all_settings(&mut self) {
         for d in DEFS {
-            if d.key != Key::Intel {
-                self.apply_setting(d.key);
-            }
+            self.apply_setting(d.key);
         }
     }
 
@@ -467,7 +463,9 @@ impl Ki {
                         .when(missing, |d| d.opacity(0.45))
                         .hover(|d| d.bg(rgba(HOVER)))
                         .child(*name)
-                        .when(missing, |d| d.tooltip(tip("Not installed on this computer", None)))
+                        .when(missing, |d| {
+                            d.tooltip(tip("Not installed on this computer", None))
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.change_setting(k, i as f32);

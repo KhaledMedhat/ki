@@ -1,6 +1,8 @@
-//! Code intelligence from rust-analyzer: problems, hover, go to definition, completion
-//! and rename. The state lives in `Ki::intel`; the server runs only once a Rust file is open.
+//! Code intelligence: problems, hover, go to definition, completion and rename, from the
+//! built-in language servers (`servers.rs`). The state lives in `Ki::intel`; a server starts
+//! (downloading itself the first time) once a file of its language is open.
 
+use std::sync::mpsc;
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -12,6 +14,8 @@ enum Wait {
     Definition,
     Completion(Pos),
     Rename,
+    /// Pulled problems of a file.
+    Problems(PathBuf),
 }
 
 pub struct Completion {
@@ -28,23 +32,35 @@ pub struct Hover {
     blocks: Vec<(bool, String)>,
 }
 
-#[derive(Default)]
-pub struct Intel {
-    client: Option<lsp::Client>,
-    tried: bool,
-    pub err: Option<String>,
+/// One language server's life.
+enum State {
+    /// Being found or downloaded on a thread (true: downloading).
+    Getting(mpsc::Receiver<Result<servers::Cmd, String>>, bool),
+    On(Running),
+    Off(String),
+}
+
+struct Running {
+    client: lsp::Client,
     /// Per open file, the buffer's edit count the server last saw.
     sent: HashMap<PathBuf, u64>,
     wait: HashMap<u64, Wait>,
-    /// Problems per file (lowercased path).
-    diags: HashMap<String, Vec<lsp::Diag>>,
     /// Running server tasks ("Indexing") by token.
     progress: HashMap<String, String>,
+}
+
+#[derive(Default)]
+pub struct Intel {
+    /// By server name.
+    servers: HashMap<&'static str, State>,
+    looping: bool,
+    /// Problems per file (lowercased path): pushed by the server, and pulled from it.
+    diags: HashMap<String, [Vec<lsp::Diag>; 2]>,
     /// Where the mouse rests, since when, and whether hover was asked for.
     hover_at: Option<(Pos, Instant, bool)>,
     hover: Option<Hover>,
     completion: Option<Completion>,
-    complete_id: u64,
+    complete_id: (&'static str, u64),
     pub rename_to: String,
     rename_at: Option<(PathBuf, Pos)>,
 }
@@ -53,30 +69,33 @@ fn key(p: &Path) -> String {
     lsp::file_key(p)
 }
 
-fn is_rust(p: &Path) -> bool {
-    p.extension().is_some_and(|e| e == "rs")
-}
-
 fn ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+fn server_name(p: &Path) -> Option<&'static str> {
+    servers::for_path(p).map(|s| s.name)
+}
+
 impl Ki {
-    /// Starts rust-analyzer the first time a Rust file is open.
+    /// Starts the server of every open file's language that isn't running yet.
     pub(crate) fn ensure_lsp(&mut self, cx: &mut Context<Self>) {
-        if self.intel.tried
-            || !self.settings.on(settings::Key::Intel)
-            || !self.tabs.iter().any(|t| t.path().is_some_and(is_rust))
-        {
-            return;
-        }
-        self.intel.tried = true;
-        match lsp::Client::start("rust-analyzer", &self.root) {
-            Ok(c) => self.intel.client = Some(c),
-            Err(e) => {
-                self.intel.err = Some(format!("No code intelligence: {e}"));
-                return;
+        for t in &self.tabs {
+            let Some(s) = t.path().and_then(servers::for_path) else {
+                continue;
+            };
+            if self.intel.servers.contains_key(s.name) {
+                continue;
             }
+            let (tx, rx) = mpsc::channel();
+            let root = self.root.clone();
+            std::thread::spawn(move || tx.send(s.command(&root)));
+            self.intel
+                .servers
+                .insert(s.name, State::Getting(rx, s.needs_download()));
+        }
+        if self.intel.servers.is_empty() || std::mem::replace(&mut self.intel.looping, true) {
+            return;
         }
         cx.spawn(async move |this, cx| {
             loop {
@@ -84,9 +103,6 @@ impl Ki {
                     .timer(Duration::from_millis(40))
                     .await;
                 let Ok(true) = this.update(cx, |this, cx| {
-                    if this.intel.client.is_none() {
-                        return false;
-                    }
                     if this.lsp_tick() {
                         cx.notify();
                     }
@@ -99,21 +115,48 @@ impl Ki {
         .detach();
     }
 
-    /// Sends changed text and takes in what the server said. True if anything shows differently.
+    /// Starts servers that are ready, sends changed text and takes in what the servers said.
+    /// True if anything shows differently.
     fn lsp_tick(&mut self) -> bool {
-        self.lsp_sync();
-        let Some(c) = &mut self.intel.client else {
-            return false;
-        };
-        if !c.alive() {
-            self.intel.client = None;
-            self.intel.err = Some("rust-analyzer stopped".into());
-            return true;
+        let mut changed = false;
+        for (name, st) in self.intel.servers.iter_mut() {
+            let next = match st {
+                State::Getting(rx, _) => match rx.try_recv() {
+                    Ok(Ok(cmd)) => Some(
+                        match lsp::Client::start(&cmd.program, &cmd.args, &self.root) {
+                            Ok(client) => State::On(Running {
+                                client,
+                                sent: HashMap::new(),
+                                wait: HashMap::new(),
+                                progress: HashMap::new(),
+                            }),
+                            Err(e) => State::Off(format!("{name}: {e}")),
+                        },
+                    ),
+                    Ok(Err(e)) => Some(State::Off(format!("{name}: {e}"))),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(State::Off(format!("{name} could not start")))
+                    }
+                    Err(mpsc::TryRecvError::Empty) => None,
+                },
+                State::On(r) => (!r.client.alive()).then(|| State::Off(format!("{name} stopped"))),
+                _ => None,
+            };
+            if let Some(n) = next {
+                *st = n;
+                changed = true;
+            }
         }
-        let msgs = c.poll();
-        let mut changed = !msgs.is_empty();
-        for m in msgs {
-            self.lsp_msg(m);
+        self.lsp_sync();
+        let mut msgs = vec![];
+        for (&name, st) in self.intel.servers.iter_mut() {
+            if let State::On(r) = st {
+                msgs.extend(r.client.poll().into_iter().map(|m| (name, m)));
+            }
+        }
+        changed |= !msgs.is_empty();
+        for (name, m) in msgs {
+            self.lsp_msg(name, m);
         }
         if let Some((p, t, false)) = self.intel.hover_at
             && t.elapsed() >= Duration::from_millis(450)
@@ -124,66 +167,94 @@ impl Ki {
         changed
     }
 
-    /// Tells the server which Rust files are open and what they hold now.
+    /// Tells each server which of its files are open and what they hold now.
     pub(crate) fn lsp_sync(&mut self) {
-        let Some(c) = &mut self.intel.client else {
-            return;
-        };
-        let sent = &mut self.intel.sent;
-        let mut open = vec![];
-        for t in &self.tabs {
-            let Doc::File { path, buf } = &t.doc else {
+        for (&name, st) in self.intel.servers.iter_mut() {
+            let State::On(r) = st else {
                 continue;
             };
-            if !is_rust(path) {
-                continue;
+            let mut open = vec![];
+            for t in &self.tabs {
+                let Doc::File { path, buf } = &t.doc else {
+                    continue;
+                };
+                if server_name(path) != Some(name) {
+                    continue;
+                }
+                open.push(path.clone());
+                let uri = lsp::uri(path);
+                match r.sent.get(path) {
+                    Some(&e) if e == buf.edits => continue,
+                    Some(_) => r.client.notify(
+                        "textDocument/didChange",
+                        json!({ "textDocument": { "uri": uri, "version": buf.edits },
+                                "contentChanges": [{ "text": buf.text_lf() }] }),
+                    ),
+                    None => r.client.notify(
+                        "textDocument/didOpen",
+                        json!({ "textDocument": { "uri": uri,
+                                "languageId": servers::language_id(path),
+                                "version": buf.edits, "text": buf.text_lf() } }),
+                    ),
+                }
+                r.sent.insert(path.clone(), buf.edits);
+                if r.client.pull {
+                    let id = r.client.request(
+                        "textDocument/diagnostic",
+                        json!({ "textDocument": { "uri": uri } }),
+                    );
+                    r.wait.insert(id, Wait::Problems(path.clone()));
+                }
             }
-            open.push(path.clone());
-            let uri = lsp::uri(path);
-            match sent.get(path) {
-                Some(&e) if e == buf.edits => continue,
-                Some(_) => c.notify(
-                    "textDocument/didChange",
-                    json!({ "textDocument": { "uri": uri, "version": buf.edits },
-                            "contentChanges": [{ "text": buf.text_lf() }] }),
-                ),
-                None => c.notify(
-                    "textDocument/didOpen",
-                    json!({ "textDocument": { "uri": uri, "languageId": "rust",
-                            "version": buf.edits, "text": buf.text_lf() } }),
-                ),
-            }
-            sent.insert(path.clone(), buf.edits);
+            let client = &mut r.client;
+            r.sent.retain(|p, _| {
+                let keep = open.contains(p);
+                if !keep {
+                    client.notify(
+                        "textDocument/didClose",
+                        json!({ "textDocument": { "uri": lsp::uri(p) } }),
+                    );
+                }
+                keep
+            });
         }
-        sent.retain(|p, _| {
-            let keep = open.contains(p);
-            if !keep {
-                c.notify(
-                    "textDocument/didClose",
-                    json!({ "textDocument": { "uri": lsp::uri(p) } }),
-                );
-            }
-            keep
-        });
+    }
+
+    /// The running server for `path`.
+    fn running(&mut self, path: &Path) -> Option<&mut Running> {
+        match self.intel.servers.get_mut(server_name(path)?)? {
+            State::On(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// The open file has a running server.
+    fn active_served(&self) -> bool {
+        self.active_tab()
+            .and_then(Tab::path)
+            .and_then(server_name)
+            .and_then(|n| self.intel.servers.get(n))
+            .is_some_and(|s| matches!(s, State::On(_)))
     }
 
     pub(crate) fn lsp_saved(&mut self, path: &Path) {
-        if let Some(c) = &mut self.intel.client
-            && is_rust(path)
-        {
-            c.notify(
+        if let Some(r) = self.running(path) {
+            r.client.notify(
                 "textDocument/didSave",
                 json!({ "textDocument": { "uri": lsp::uri(path) } }),
             );
         }
     }
 
-    fn lsp_msg(&mut self, m: lsp::Msg) {
+    fn lsp_msg(&mut self, name: &'static str, m: lsp::Msg) {
+        let Some(State::On(r)) = self.intel.servers.get_mut(name) else {
+            return;
+        };
         match m {
             lsp::Msg::Note { method, params } => match method.as_str() {
                 "textDocument/publishDiagnostics" => {
                     if let Some((p, d)) = lsp::diagnostics(&params) {
-                        self.intel.diags.insert(key(&p), d);
+                        self.intel.diags.entry(key(&p)).or_default()[0] = d;
                     }
                 }
                 "$/progress" => {
@@ -192,17 +263,17 @@ impl Ki {
                     match v["kind"].as_str() {
                         Some("begin") => {
                             let title = v["title"].as_str().unwrap_or("Working").to_string();
-                            self.intel.progress.insert(token, title);
+                            r.progress.insert(token, title);
                         }
                         Some("end") => {
-                            self.intel.progress.remove(&token);
+                            r.progress.remove(&token);
                         }
                         _ => {}
                     }
                 }
                 _ => {}
             },
-            lsp::Msg::Reply { id, result } => match self.intel.wait.remove(&id) {
+            lsp::Msg::Reply { id, result } => match r.wait.remove(&id) {
                 Some(Wait::Hover(p)) => {
                     if let Some(h) = &mut self.intel.hover
                         && h.pos == p
@@ -214,7 +285,7 @@ impl Ki {
                     Some((p, (l, c))) => self.goto16(p, l, c),
                     None => self.status = Some("No definition found".into()),
                 },
-                Some(Wait::Completion(start)) if id == self.intel.complete_id => {
+                Some(Wait::Completion(start)) if (name, id) == self.intel.complete_id => {
                     let items = lsp::completion_items(&result);
                     self.intel.completion = (!items.is_empty()).then_some(Completion {
                         start,
@@ -224,29 +295,42 @@ impl Ki {
                     self.follow_completion();
                 }
                 Some(Wait::Rename) => self.apply_workspace_edit(&result),
+                Some(Wait::Problems(p)) => {
+                    // "unchanged" replies have no items: keep what is there.
+                    if let Some(items) = result.get("items") {
+                        let v = json!({ "uri": lsp::uri(&p), "diagnostics": items });
+                        if let Some((_, d)) = lsp::diagnostics(&v) {
+                            self.intel.diags.entry(key(&p)).or_default()[1] = d;
+                        }
+                    }
+                }
                 _ => {}
             },
         }
     }
 
-    /// Asks about position `p` of the open Rust file. None if there is no server or file.
-    fn lsp_at(&mut self, w: Wait, method: &str, p: Pos, more: Value) -> Option<u64> {
+    /// Asks the open file's server about position `p`. None if there is no server or file.
+    fn lsp_at(
+        &mut self,
+        w: Wait,
+        method: &str,
+        p: Pos,
+        more: Value,
+    ) -> Option<(&'static str, u64)> {
         self.lsp_sync();
         let t = self.active_tab()?;
-        let (path, b) = (t.path()?, t.buf()?);
-        if !is_rust(path) {
-            return None;
-        }
+        let (path, b) = (t.path()?.to_path_buf(), t.buf()?);
         let mut params = json!({
-            "textDocument": { "uri": lsp::uri(path) },
+            "textDocument": { "uri": lsp::uri(&path) },
             "position": { "line": p.row, "character": lsp::col16(&b.lines.get(p.row)?.text, p.col) },
         });
         if let (Some(o), Value::Object(m)) = (params.as_object_mut(), more) {
             o.extend(m);
         }
-        let id = self.intel.client.as_mut()?.request(method, params);
-        self.intel.wait.insert(id, w);
-        Some(id)
+        let r = self.running(&path)?;
+        let id = r.client.request(method, params);
+        r.wait.insert(id, w);
+        Some((server_name(&path)?, id))
     }
 
     /// Opens `path` at `line` and UTF-16 column `c16`.
@@ -277,14 +361,24 @@ impl Ki {
         }
     }
 
+    /// What the open file's server is up to, unless it is running.
+    fn server_note(&self) -> Option<String> {
+        let path = self.active_tab()?.path()?;
+        let Some(name) = server_name(path) else {
+            return Some(format!("No code intelligence for {} files", language(path)));
+        };
+        match self.intel.servers.get(name)? {
+            State::Getting(_, true) => Some(format!("Downloading {name}…")),
+            State::Getting(_, false) => Some(format!("Starting {name}…")),
+            State::Off(e) => Some(e.clone()),
+            State::On(_) => None,
+        }
+    }
+
     fn no_server(&mut self) {
-        self.status = Some(
-            self.intel
-                .err
-                .clone()
-                .unwrap_or_else(|| "Code intelligence works in Rust files".into())
-                .into(),
-        );
+        if let Some(n) = self.server_note() {
+            self.status = Some(n.into());
+        }
     }
 
     pub(crate) fn go_to_definition(&mut self) {
@@ -334,6 +428,7 @@ impl Ki {
             .get(&key(path))
             .into_iter()
             .flatten()
+            .flatten()
             .filter(|d| d.start <= here && here <= d.end)
             .map(|d| (d.severity, d.message.clone()))
             .collect()
@@ -341,7 +436,7 @@ impl Ki {
 
     /// The mouse moved over code row `row`. True if a card went away.
     pub(crate) fn hover_move(&mut self, row: usize, x: Pixels, window: &Window) -> bool {
-        if self.intel.client.is_none() || !self.settings.on(settings::Key::Hover) {
+        if !self.active_served() || !self.settings.on(settings::Key::Hover) {
             return false;
         }
         let Some(p) = self.code_pos(row, x, window) else {
@@ -390,14 +485,14 @@ impl Ki {
             cur,
             json!({}),
         ) {
-            Some(id) => self.intel.complete_id = id,
+            Some(at) => self.intel.complete_id = at,
             None => self.no_server(),
         }
     }
 
     /// Text was typed into the file: keep the completion list in step, or open one.
     pub(crate) fn after_typing(&mut self, text: &str) {
-        if self.intel.client.is_none() {
+        if !self.active_served() {
             return;
         }
         self.hide_hover();
@@ -410,7 +505,9 @@ impl Ki {
         let word = b.word_start();
         let starts_word = chars.get(word.col).is_some_and(|c| !c.is_ascii_digit());
         let typed_ident = !text.is_empty() && text.chars().all(ident);
-        let trigger = text == "." || (text == ":" && before(2) == Some(':'));
+        let trigger = text == "."
+            || (text == ":" && before(2) == Some(':'))
+            || (text == ">" && before(2) == Some('-'));
         let auto = self.settings.on(settings::Key::AutoComplete);
         if auto && ((typed_ident && starts_word && self.intel.completion.is_none()) || trigger) {
             self.request_completion();
@@ -508,7 +605,7 @@ impl Ki {
         let Some((path, b)) = self.active_tab().and_then(|t| Some((t.path()?, t.buf()?))) else {
             return;
         };
-        if self.intel.client.is_none() || !is_rust(path) {
+        if !self.active_served() {
             return self.no_server();
         }
         let start = b.word_start();
@@ -598,6 +695,7 @@ impl Ki {
             .get(&key(path))
             .into_iter()
             .flatten()
+            .flatten()
             .filter(|d| {
                 (d.severity <= 2 || d.faded) && d.start.0 < range.end && d.end.0 >= range.start
             })
@@ -613,11 +711,16 @@ impl Ki {
 
     /// Error and warning counts over the project, and what the server is busy with.
     pub(crate) fn intel_status(&self) -> (usize, usize, Option<String>) {
-        let all = self.intel.diags.values().flatten();
+        let all = self.intel.diags.values().flatten().flatten();
         let errors = all.clone().filter(|d| d.severity == 1).count();
         let warnings = all.filter(|d| d.severity == 2).count();
-        let busy = self.intel.progress.values().next().cloned();
-        (errors, warnings, busy.or_else(|| self.intel.err.clone()))
+        let busy = self.intel.servers.values().find_map(|s| match s {
+            State::On(r) => r.progress.values().next().cloned(),
+            _ => None,
+        });
+        // Notes about other files' servers stay out of the way; "no server" too.
+        let note = self.server_note().filter(|n| !n.starts_with("No code"));
+        (errors, warnings, busy.or(note))
     }
 
     /// The completion list, to hang under the cursor.

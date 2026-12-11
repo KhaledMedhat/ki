@@ -6,6 +6,7 @@ mod git;
 mod intel;
 mod keymap;
 mod lsp;
+mod servers;
 mod settings;
 mod settings_view;
 mod syntax;
@@ -850,12 +851,37 @@ fn language(path: &Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "rs" => "Rust",
         "toml" => "TOML",
-        "md" => "Markdown",
-        "json" => "JSON",
-        "html" => "HTML",
+        "md" | "markdown" => "Markdown",
+        "json" | "jsonc" => "JSON",
+        "html" | "htm" => "HTML",
         "css" => "CSS",
-        "js" | "mjs" => "JavaScript",
-        "ts" => "TypeScript",
+        "scss" => "SCSS",
+        "less" => "Less",
+        "js" | "mjs" | "cjs" => "JavaScript",
+        "jsx" => "JavaScript JSX",
+        "ts" | "mts" | "cts" => "TypeScript",
+        "tsx" => "TypeScript JSX",
+        "py" | "pyi" => "Python",
+        "c" => "C",
+        "h" => "C Header",
+        "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" => "C++",
+        "cs" => "C#",
+        "java" => "Java",
+        "kt" | "kts" => "Kotlin",
+        "go" => "Go",
+        "lua" => "Lua",
+        "rb" => "Ruby",
+        "php" => "PHP",
+        "swift" => "Swift",
+        "dart" => "Dart",
+        "zig" => "Zig",
+        "sh" | "bash" => "Shell",
+        "ps1" => "PowerShell",
+        "yaml" | "yml" => "YAML",
+        "xml" => "XML",
+        "sql" => "SQL",
+        "vue" => "Vue",
+        "svelte" => "Svelte",
         "svg" => "SVG",
         _ => "Plain Text",
     }
@@ -879,9 +905,80 @@ fn open_terminal(dir: &Path, run: Option<&str>) {
     if let Some(cmd) = run {
         ps = format!("{ps}; {cmd}");
     }
-    let _ = Command::new("cmd")
-        .args(["/C", "start", "", "powershell", "-NoExit", "-Command", &ps])
-        .spawn();
+    spawn_free(Command::new("cmd").args([
+        "/C",
+        "start",
+        "",
+        "powershell",
+        "-NoExit",
+        "-Command",
+        &ps,
+    ]));
+}
+
+/// Starts a program that should outlive KI (outside KI's job, if Windows lets it).
+fn spawn_free(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if cmd.creation_flags(0x0100_0000).spawn().is_ok() {
+            return; // CREATE_BREAKAWAY_FROM_JOB
+        }
+        cmd.creation_flags(0);
+    }
+    let _ = cmd.spawn();
+}
+
+/// Puts KI in a job that ends with it, so language servers and shells never outlive KI,
+/// even when it is killed.
+#[cfg(windows)]
+fn tie_children_to_ki() -> bool {
+    use std::ffi::c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Limits {
+        per_process_time: i64,
+        per_job_time: i64,
+        flags: u32,
+        min_ws: usize,
+        max_ws: usize,
+        active: u32,
+        affinity: usize,
+        priority: u32,
+        scheduling: u32,
+        io: [u64; 6],
+        process_memory: usize,
+        job_memory: usize,
+        peak_process: usize,
+        peak_job: usize,
+    }
+    unsafe extern "system" {
+        fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *const c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+    }
+    let limits = Limits {
+        flags: 0x2000 | 0x0800, // kill on job close, breakaway allowed
+        ..Default::default()
+    };
+    // SAFETY: plain Win32 calls; the job handle stays open until KI exits, on purpose.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        !job.is_null()
+            && SetInformationJobObject(
+                job,
+                9,
+                (&raw const limits).cast(),
+                size_of::<Limits>() as u32,
+            ) != 0
+            && AssignProcessToJobObject(job, GetCurrentProcess()) != 0
+    }
 }
 
 impl Ki {
@@ -1336,7 +1433,7 @@ impl Ki {
             Cmd::ExternalTerminal => open_terminal(&self.root, None),
             Cmd::CargoRun => self.term_run("cargo run", cx),
             Cmd::Reveal => {
-                let _ = Command::new("explorer").arg(&self.root).spawn();
+                spawn_free(Command::new("explorer").arg(&self.root));
             }
             Cmd::OpenFolder => self.guard_unsaved(None, window, cx, |_, _, cx| {
                 let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -1711,7 +1808,10 @@ impl Ki {
         if self.shell.is_some() {
             return;
         }
-        let kind = self.next_shell.take().unwrap_or_else(|| self.default_shell());
+        let kind = self
+            .next_shell
+            .take()
+            .unwrap_or_else(|| self.default_shell());
         match terminal::Shell::spawn(&self.root, 100, 20, kind) {
             Ok(s) => {
                 self.shell = Some(s);
@@ -1997,7 +2097,12 @@ impl Ki {
                             .child(k.label())
                             .child(div().flex_1())
                             .when(k == default, |d| {
-                                d.child(div().text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3)).child("Default"))
+                                d.child(
+                                    div()
+                                        .text_size(u(TINY_SIZE))
+                                        .text_color(rgba(TEXT_3))
+                                        .child("Default"),
+                                )
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.term_new_kind(k, cx);
@@ -5826,6 +5931,8 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().expect("no current dir"));
     let root = std::path::absolute(&root).unwrap_or(root);
+    #[cfg(windows)]
+    tie_children_to_ki();
 
     application().with_assets(Assets).run(move |cx: &mut App| {
         cx.on_window_closed(|cx, _| {
@@ -5869,6 +5976,12 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn ki_gets_its_job() {
+        assert!(super::tie_children_to_ki());
+    }
+
     use super::*;
 
     #[test]
