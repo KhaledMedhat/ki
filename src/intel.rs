@@ -1,7 +1,7 @@
 //! Code intelligence from rust-analyzer: problems, hover, go to definition, completion
 //! and rename. The state lives in `Ki::intel`; the server runs only once a Rust file is open.
 
-use std::{collections::HashMap, time::Instant};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 

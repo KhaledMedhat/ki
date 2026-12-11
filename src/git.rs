@@ -138,6 +138,86 @@ fn web_url(remote: &str) -> String {
     }
 }
 
+/// The file `rel` (relative to the project) as of the last commit, as lines.
+pub fn head_lines(root: &Path, rel: &Path) -> Option<Vec<String>> {
+    let spec = format!("HEAD:{}", rel.to_string_lossy().replace('\\', "/"));
+    let text = git(root, &["show", &spec]).ok()?;
+    // The editor keeps the final newline aside, not as an empty last line.
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    Some(
+        text.split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+            .collect(),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mark {
+    Added,
+    Modified,
+    /// Lines were removed just below this one.
+    Deleted,
+}
+
+/// Gutter marks for `now` against `base`: (row in `now`, mark).
+pub fn line_marks(base: &[String], now: &[&str]) -> Vec<(usize, Mark)> {
+    // Same start and end are common; only the middle needs a real diff.
+    let pre = base.iter().zip(now).take_while(|(a, b)| a == *b).count();
+    let max_suf = base.len().min(now.len()) - pre;
+    let suf = base
+        .iter()
+        .rev()
+        .zip(now.iter().rev())
+        .take(max_suf)
+        .take_while(|(a, b)| a == *b)
+        .count();
+    let (b, n) = (&base[pre..base.len() - suf], &now[pre..now.len() - suf]);
+    // Matched (base, now) index pairs in the middle, by longest common subsequence.
+    // ponytail: O(n·m) table, capped; past the cap the whole middle counts as changed.
+    let mut pairs = vec![];
+    if b.len() * n.len() <= 4_000_000 {
+        let w = n.len() + 1;
+        let mut t = vec![0u32; (b.len() + 1) * w];
+        for i in (0..b.len()).rev() {
+            for j in (0..n.len()).rev() {
+                t[i * w + j] = if b[i] == n[j] {
+                    t[(i + 1) * w + j + 1] + 1
+                } else {
+                    t[(i + 1) * w + j].max(t[i * w + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < b.len() && j < n.len() {
+            if b[i] == n[j] {
+                pairs.push((i, j));
+                (i, j) = (i + 1, j + 1);
+            } else if t[(i + 1) * w + j] >= t[i * w + j + 1] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    }
+    pairs.push((b.len(), n.len()));
+    let mut out = vec![];
+    let (mut bi, mut ni) = (0, 0);
+    for (pb, pn) in pairs {
+        let (gone, new) = (pb - bi, pn - ni);
+        let kind = if gone == 0 {
+            Mark::Added
+        } else {
+            Mark::Modified
+        };
+        out.extend((ni..pn).map(|r| (pre + r, kind)));
+        if new == 0 && gone > 0 {
+            out.push(((pre + ni).saturating_sub(1), Mark::Deleted));
+        }
+        (bi, ni) = (pb + 1, pn + 1);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +255,28 @@ mod tests {
         assert_eq!(
             web_url("https://github.com/me/ki.git"),
             "https://github.com/me/ki"
+        );
+    }
+
+    #[test]
+    fn marks_added_modified_deleted() {
+        let base: Vec<String> = ["a", "b", "c", "d", "e"].map(String::from).to_vec();
+        assert_eq!(line_marks(&base, &["a", "b", "c", "d", "e"]), vec![]);
+        assert_eq!(
+            line_marks(&base, &["a", "x", "b", "c", "d", "e"]),
+            vec![(1, Mark::Added)]
+        );
+        assert_eq!(
+            line_marks(&base, &["a", "B", "c", "d", "e"]),
+            vec![(1, Mark::Modified)]
+        );
+        assert_eq!(
+            line_marks(&base, &["a", "b", "e"]),
+            vec![(1, Mark::Deleted)]
+        );
+        assert_eq!(
+            line_marks(&base, &["b", "c", "d", "e"]),
+            vec![(0, Mark::Deleted)]
         );
     }
 }

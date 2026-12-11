@@ -13,6 +13,7 @@ mod theme;
 use std::{
     borrow::Cow,
     cell::Cell,
+    collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
     process::Command,
@@ -119,6 +120,15 @@ fn icon_button(id: impl Into<ElementId>, name: &str) -> Stateful<Div> {
         .cursor_pointer()
         .hover(|s| s.bg(rgba(HOVER)))
         .child(icon(name, TEXT_2))
+}
+
+/// VS Code's colour for a git status letter.
+fn letter_colour(l: char) -> u32 {
+    match l {
+        'A' | 'U' => GIT_ADDED,
+        'D' => GIT_DELETED,
+        _ => GIT_MODIFIED,
+    }
 }
 
 fn panel_name(p: Panel) -> &'static str {
@@ -493,6 +503,12 @@ struct Ki {
     term_loop: bool,
     /// rust-analyzer and what it found.
     intel: intel::Intel,
+    /// Files as of the last commit (None: not tracked), and gutter marks per file
+    /// with the edit count they were made for.
+    heads: HashMap<PathBuf, Option<Vec<String>>>,
+    marks: HashMap<PathBuf, (u64, Vec<(usize, git::Mark)>)>,
+    /// The git status the two above belong to.
+    git_seen: git::Status,
 }
 
 /// A terminal tab that is not showing.
@@ -810,6 +826,9 @@ impl Ki {
             find_case: false,
             side_drag: None,
             intel: Default::default(),
+            heads: HashMap::new(),
+            marks: HashMap::new(),
+            git_seen: git::Status::default(),
         }
     }
 
@@ -825,6 +844,64 @@ impl Ki {
         self.watcher = watch(&root);
         self.intel = Default::default();
         self.root = root;
+    }
+
+    /// Git colour of a tree row: a file's own status letter, or a dot for a folder
+    /// holding changes.
+    fn tree_change(&self, path: &Path, dir: bool) -> Option<(char, u32)> {
+        let rel = path
+            .strip_prefix(&self.root)
+            .ok()?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if dir {
+            let pre = format!("{rel}/");
+            let any = self.git.changes.iter().any(|c| c.path.starts_with(&pre));
+            return any.then_some(('•', GIT_MODIFIED));
+        }
+        let c = self.git.changes.iter().find(|c| c.path == rel)?;
+        let l = c.unstaged.or(c.staged)?;
+        Some((l, letter_colour(l)))
+    }
+
+    /// Keeps the open file's gutter marks in step with its text and the last commit.
+    fn refresh_marks(&mut self) {
+        // ponytail: a new commit shows up as a changed status; a checkout that leaves the
+        // status identical keeps old marks until the next edit-free status change.
+        if self.git != self.git_seen {
+            self.heads.clear();
+            self.marks.clear();
+            self.git_seen = self.git.clone();
+        }
+        if !self.git.repo {
+            return;
+        }
+        let Some((path, edits)) = self
+            .active_tab()
+            .and_then(|t| Some((t.path()?.to_path_buf(), t.buf()?.edits)))
+        else {
+            return;
+        };
+        if self.marks.get(&path).is_some_and(|m| m.0 == edits) {
+            return;
+        }
+        let root = &self.root;
+        let head = self.heads.entry(path.clone()).or_insert_with(|| {
+            path.strip_prefix(root)
+                .ok()
+                .and_then(|r| git::head_lines(root, r))
+        });
+        let Some(t) = self.active.map(|i| &self.tabs[i]) else {
+            return;
+        };
+        let m = match (head, t.buf()) {
+            (Some(head), Some(b)) => {
+                let now: Vec<&str> = b.lines.iter().map(|l| &*l.text).collect();
+                git::line_marks(head, &now)
+            }
+            _ => vec![],
+        };
+        self.marks.insert(path, (edits, m));
     }
 
     /// Files changed on disk: refresh the tree, git and open tabs. True if anything did.
@@ -3063,6 +3140,7 @@ impl Ki {
                         range
                             .map(|ix| {
                                 let e = &this.entries[ix];
+                                let change = this.tree_change(&e.path, e.is_dir);
                                 let lead = if e.is_dir {
                                     icon(
                                         if e.expanded {
@@ -3087,15 +3165,25 @@ impl Ki {
                                     .rounded(u(R_ROW))
                                     .cursor_pointer()
                                     .whitespace_nowrap()
-                                    .text_color(rgba(if open.as_ref() == Some(&e.path) {
-                                        TEXT_STRONG
-                                    } else {
-                                        TEXT
+                                    .text_color(rgba(match change {
+                                        Some((_, c)) => c,
+                                        None if open.as_ref() == Some(&e.path) => TEXT_STRONG,
+                                        None => TEXT,
                                     }))
                                     .hover(|s| s.bg(rgba(HOVER)))
                                     .when(open.as_ref() == Some(&e.path), |d| d.bg(rgba(SELECT)))
                                     .child(lead)
                                     .child(clip(e.name.clone()))
+                                    .child(div().flex_1())
+                                    .when_some(change, |d, (l, _)| {
+                                        d.child(div().flex_none().text_size(u(TINY_SIZE)).child(
+                                            if e.is_dir {
+                                                "•".into()
+                                            } else {
+                                                l.to_string()
+                                            },
+                                        ))
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.click_entry(ix);
                                         cx.notify();
@@ -3465,11 +3553,7 @@ impl Ki {
                 .enumerate()
                 .map(|(i, c)| {
                     let letter = if is_staged { c.staged } else { c.unstaged }.unwrap_or('M');
-                    let colour = match letter {
-                        'A' | 'U' => GIT_ADDED,
-                        'D' => GIT_DELETED,
-                        _ => GIT_MODIFIED,
-                    };
+                    let colour = letter_colour(letter);
                     let name_start = c.path.rfind('/').map_or(0, |p| p + 1);
                     let path = c.path.clone();
                     let full = self.root.join(&c.path);
@@ -4109,6 +4193,15 @@ impl Ki {
                         let sel = b.sel();
                         // ponytail: finds every match on each paint; cache per edit if big files lag.
                         let diags = this.row_diags(&range);
+                        let marks: Vec<(usize, git::Mark)> = t
+                            .path()
+                            .and_then(|p| this.marks.get(p))
+                            .map_or(vec![], |m| {
+                                m.1.iter()
+                                    .filter(|(r, _)| range.contains(r))
+                                    .copied()
+                                    .collect()
+                            });
                         let matches: Vec<(Pos, Pos)> = this
                             .find_matches()
                             .into_iter()
@@ -4251,9 +4344,30 @@ impl Ki {
                                     .when(on && sel.is_none(), |d| d.bg(rgba(CODE_ROW)))
                                     .child(
                                         div()
+                                            .relative()
                                             .w(gw)
                                             .pr(u(22.))
                                             .flex_none()
+                                            .children(marks.iter().filter(|m| m.0 == ix).map(
+                                                |&(_, m)| {
+                                                    let d = div().absolute().right(u(8.));
+                                                    match m {
+                                                        git::Mark::Deleted => d
+                                                            .bottom(u(-3.))
+                                                            .h(u(6.))
+                                                            .w(u(8.))
+                                                            .rounded(u(3.))
+                                                            .bg(rgba(GIT_DELETED)),
+                                                        _ => d.top_0().bottom_0().w(u(3.)).bg(
+                                                            rgba(if m == git::Mark::Added {
+                                                                GIT_ADDED
+                                                            } else {
+                                                                GIT_MODIFIED
+                                                            }),
+                                                        ),
+                                                    }
+                                                },
+                                            ))
                                             .flex()
                                             .items_center()
                                             .justify_end()
@@ -5359,6 +5473,7 @@ impl Render for Ki {
             self.reveal_cursor_h(window);
         }
         self.ensure_lsp(cx);
+        self.refresh_marks();
         div()
             .track_focus(&self.focus)
             .key_context("Ki")
