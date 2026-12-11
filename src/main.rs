@@ -59,6 +59,7 @@ const ASSETS: &[(&str, &[u8])] = embed!(
     "icons/file.svg",
     "icons/keyboard.svg",
     "icons/rotate-ccw.svg",
+    "icons/command.svg",
 );
 
 struct Assets;
@@ -254,6 +255,7 @@ struct Ki {
     popover: Popover,
     keymap: Keymap,
     shortcuts: ShortcutsUi,
+    qo_scroll: ScrollHandle, // Go to file / command list
     /// Message in the status bar ("Saved main.rs").
     status: Option<SharedString>,
     /// Width of one code character, measured each frame.
@@ -400,6 +402,7 @@ impl Ki {
             popover: Popover::None,
             keymap: Keymap::load(),
             shortcuts: ShortcutsUi::default(),
+            qo_scroll: ScrollHandle::new(),
             status: None,
             cw: px(8.),
             code_bounds: Rc::default(),
@@ -607,7 +610,8 @@ impl Ki {
     fn run(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         self.popover = Popover::None;
         match cmd {
-            Cmd::QuickOpen => self.open_quick_open(),
+            Cmd::QuickOpen => self.open_quick_open(""),
+            Cmd::Palette => self.open_quick_open(">"),
             Cmd::Shortcuts => self.open_shortcuts(),
             Cmd::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
             Cmd::ToggleAgent => self.show_agent = !self.show_agent,
@@ -687,12 +691,27 @@ impl Ki {
             .collect()
     }
 
-    fn open_quick_open(&mut self) {
+    /// Commands matching what follows the palette's ">", in list order until something is typed.
+    fn palette_results(&self, query: &str) -> Vec<(Cmd, &'static str, Vec<usize>)> {
+        let cargo = self.root.join("Cargo.toml").exists();
+        let mut hits: Vec<(u32, Cmd, &'static str, Vec<usize>)> = COMMANDS
+            .iter()
+            .filter(|c| c.0 != Cmd::Palette && (c.0 != Cmd::CargoRun || cargo))
+            .filter_map(|c| fuzzy::score(query.trim(), c.2).map(|(s, p)| (s, c.0, c.2, p)))
+            .collect();
+        if !query.trim().is_empty() {
+            hits.sort_by_key(|h| h.0);
+        }
+        hits.into_iter().map(|(_, c, l, p)| (c, l, p)).collect()
+    }
+
+    /// Go to file, or the command palette when `prefix` is ">".
+    fn open_quick_open(&mut self, prefix: &str) {
         if self.files.is_empty() {
             self.files = walk(&self.root);
         }
         self.popover = Popover::QuickOpen {
-            query: String::new(),
+            query: prefix.into(),
             sel: 0,
         };
     }
@@ -713,7 +732,9 @@ impl Ki {
         {
             true
         } else if self.popover != Popover::None {
-            true
+            // Swallow everything but typing, which goes on to the input handler and the query.
+            let m = &ev.keystroke.modifiers;
+            ev.keystroke.key_char.is_none() || m.control || m.alt
         } else if self.on_shortcuts_tab() {
             self.shortcuts_key(ev.keystroke.key.as_str())
         } else {
@@ -769,17 +790,22 @@ impl Ki {
         let len = match &self.popover {
             Popover::None => return false,
             Popover::Project { .. } => self.project_items().len(),
-            Popover::QuickOpen { query, .. } => self.quick_open_results(query).len(),
+            Popover::QuickOpen { query, .. } => match query.strip_prefix('>') {
+                Some(q) => self.palette_results(q).len(),
+                None => self.quick_open_results(query).len(),
+            },
         };
         // With a file open, the editor's input handler delivers typed characters.
         let has_input = self.active_tab().is_some_and(|t| t.buf().is_some());
         let mut chosen = None;
         match &mut self.popover {
             Popover::Project { sel } | Popover::QuickOpen { sel, .. } if key == "down" => {
-                *sel = (*sel + 1).min(len.saturating_sub(1))
+                *sel = (*sel + 1).min(len.saturating_sub(1));
+                self.qo_scroll.scroll_to_item(*sel);
             }
             Popover::Project { sel } | Popover::QuickOpen { sel, .. } if key == "up" => {
-                *sel = sel.saturating_sub(1)
+                *sel = sel.saturating_sub(1);
+                self.qo_scroll.scroll_to_item(*sel);
             }
             Popover::Project { sel } | Popover::QuickOpen { sel, .. } if key == "enter" => {
                 chosen = Some(*sel)
@@ -804,6 +830,11 @@ impl Ki {
                 Popover::Project { .. } => {
                     if let Some(a) = self.project_items().get(i).map(|x| x.0) {
                         self.run(a, window, cx);
+                    }
+                }
+                Popover::QuickOpen { query, .. } if query.starts_with('>') => {
+                    if let Some((cmd, ..)) = self.palette_results(&query[1..]).into_iter().nth(i) {
+                        self.run(cmd, window, cx);
                     }
                 }
                 Popover::QuickOpen { query, .. } => {
@@ -1205,7 +1236,7 @@ impl Ki {
                     .child(div().flex_1().child("Search files"))
                     .children(self.hint(Cmd::QuickOpen))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_quick_open();
+                        this.open_quick_open("");
                         cx.notify();
                     })),
             )
@@ -1369,7 +1400,7 @@ impl Ki {
             )
             .child(
                 icon_button("top-search", "search").on_click(cx.listener(|this, _, _, cx| {
-                    this.open_quick_open();
+                    this.open_quick_open("");
                     cx.notify();
                 })),
             )
@@ -2209,8 +2240,14 @@ impl Ki {
             }
             Popover::QuickOpen { query, sel } => {
                 let sel = *sel;
-                let results = self.quick_open_results(query);
-                let empty = results.is_empty();
+                let commands = query.strip_prefix('>').map(|q| self.palette_results(q));
+                let results = if commands.is_some() {
+                    vec![]
+                } else {
+                    self.quick_open_results(query)
+                };
+                let empty = commands.as_ref().map_or(results.is_empty(), Vec::is_empty);
+                let is_palette = commands.is_some();
                 div()
                     .absolute()
                     .top(u(56.))
@@ -2232,14 +2269,21 @@ impl Ki {
                                     .border_b_1()
                                     .border_color(rgba(LINE))
                                     .text_size(u(15.))
-                                    .child(icon("search", TEXT_2))
+                                    .child(icon(
+                                        if commands.is_some() {
+                                            "command"
+                                        } else {
+                                            "search"
+                                        },
+                                        TEXT_2,
+                                    ))
                                     .child(if query.is_empty() {
                                         div()
                                             .flex()
                                             .items_center()
                                             .text_color(rgba(TEXT_3))
                                             .child(div().w(u(2.)).h(u(20.)).bg(rgba(TEXT_STRONG)))
-                                            .child("Type a file name")
+                                            .child("Type a file name, or > for commands")
                                     } else {
                                         div()
                                             .flex()
@@ -2251,6 +2295,10 @@ impl Ki {
                             )
                             .child(
                                 div()
+                                    .id("qo-list")
+                                    .max_h(u(ITEM_H * MAX_RESULTS as f32 + 12.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.qo_scroll)
                                     .p(u(6.))
                                     .when(empty, |d| {
                                         d.child(
@@ -2260,7 +2308,11 @@ impl Ki {
                                                 .flex()
                                                 .items_center()
                                                 .text_color(rgba(TEXT_3))
-                                                .child("No matching files"),
+                                                .child(if commands.is_some() {
+                                                    "No matching commands"
+                                                } else {
+                                                    "No matching files"
+                                                }),
                                         )
                                     })
                                     .children(results.into_iter().enumerate().map(
@@ -2325,6 +2377,56 @@ impl Ki {
                                                     cx.notify();
                                                 }))
                                         },
+                                    ))
+                                    .children(commands.into_iter().flatten().enumerate().map(
+                                        |(i, (cmd, label, pos))| {
+                                            let hl: Vec<(Range<usize>, HighlightStyle)> = pos
+                                                .iter()
+                                                .map(|&p| {
+                                                    let len = label[p..]
+                                                        .chars()
+                                                        .next()
+                                                        .map_or(1, char::len_utf8);
+                                                    (
+                                                        p..p + len,
+                                                        HighlightStyle {
+                                                            color: Some(rgba(FOCUS).into()),
+                                                            font_weight: Some(FontWeight::BOLD),
+                                                            ..Default::default()
+                                                        },
+                                                    )
+                                                })
+                                                .collect();
+                                            div()
+                                                .id(ElementId::NamedInteger("cmd".into(), i as u64))
+                                                .h(u(ITEM_H))
+                                                .flex()
+                                                .items_center()
+                                                .gap(u(12.))
+                                                .px(u(10.))
+                                                .rounded(u(R_ROW))
+                                                .cursor_pointer()
+                                                .text_color(rgba(if i == sel {
+                                                    TEXT_STRONG
+                                                } else {
+                                                    TEXT
+                                                }))
+                                                .hover(|s| s.bg(rgba(HOVER)))
+                                                .when(i == sel, |d| d.bg(rgba(SELECT)))
+                                                .child(
+                                                    clip(
+                                                        StyledText::new(label).with_highlights(hl),
+                                                    )
+                                                    .flex_1(),
+                                                )
+                                                .children(self.hint(cmd))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.run(cmd, window, cx);
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                        },
                                     )),
                             )
                             .child(
@@ -2352,7 +2454,7 @@ impl Ki {
                                             .items_center()
                                             .gap(u(6.))
                                             .child(kbd("Enter"))
-                                            .child("open"),
+                                            .child(if is_palette { "run" } else { "open" }),
                                     )
                                     .child(
                                         div()

@@ -11,6 +11,7 @@ use gpui::Keystroke;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
     QuickOpen,
+    Palette,
     Shortcuts,
     ToggleSidebar,
     ToggleAgent,
@@ -35,6 +36,7 @@ pub enum Cmd {
 #[rustfmt::skip]
 pub const COMMANDS: &[(Cmd, &str, &str, &[&str])] = &[
     (Cmd::QuickOpen, "quick_open", "Go to file", &["ctrl-p"]),
+    (Cmd::Palette, "command_palette", "Show all commands", &["ctrl-shift-p"]),
     (Cmd::Shortcuts, "shortcuts", "Keyboard shortcuts", &["ctrl-,", "ctrl-k ctrl-s"]),
     (Cmd::ToggleSidebar, "toggle_sidebar", "Toggle sidebar", &["ctrl-b"]),
     (Cmd::ToggleAgent, "toggle_agent", "Toggle agent panel", &["ctrl-l"]),
