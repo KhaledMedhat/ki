@@ -51,6 +51,7 @@ pub const ROW_H: f32 = 30.; // tree, open editors, menu rows: big enough to hit
 pub const ITEM_H: f32 = 36.; // popover items
 pub const TAB_H: f32 = 32.;
 pub const STATUS_H: f32 = 28.;
+pub const AGENT_W: f32 = 380.;
 pub const SIDEBAR_W: f32 = 280.;
 pub const GUTTER_W: f32 = 64.;
 pub const ICON: f32 = 18.;

@@ -1,6 +1,6 @@
 # KI Design — v2 "Floating workspace"
 
-Operate-mode desktop app. Colours from **Cursor Dark**; structure after **T3 Code**: a flush sidebar on the canvas, the editor as one rounded card, popovers for actions, a floating composer. Accessibility first: 14px type, 30px rows, visible focus rings, everything reachable by keyboard, Ctrl +/- zoom.
+Operate-mode desktop app. Colours from **Cursor Dark**; structure after **T3 Code**: a flush sidebar on the canvas, the editor as one rounded card, popovers for actions, and an agent panel that can be shown or hidden. Accessibility first: 14px type, 30px rows, visible focus rings, everything reachable by keyboard, Ctrl +/- zoom.
 
 Tokens: `src/theme.rs`. Spec: `design/ki-ui-v2.src.html` (`node design/build-spec.mjs ki-ui-v2`), frames in `design/v2-frame*.png`.
 
@@ -27,19 +27,19 @@ Segoe UI 14px (13 secondary, 12 hints). Cascadia Mono 14px on 22px lines. Semibo
 
 ## Shape and spacing
 
-Rows 30px, popover items 36px, tabs 32px, bars 40px, status 28px. Radius: rows 8, cards 12, popovers 14, composer 16. Sidebar 280px. Buttons 32px. Icons Lucide 18px / 1.5 stroke.
+Rows 30px, popover items 36px, tabs 32px, bars 40px, status 28px. Radius: rows 8, cards 12, popovers 14, composer 16. Sidebar 280px, agent panel 380px. Buttons 32px. Icons Lucide 18px / 1.5 stroke.
 
 ## Components
 
 - **Project card** (sidebar top): opens the project popover (terminal, cargo run, reveal, open folder). Arrow keys + Enter, Esc closes, focus ring on the keyboard item.
 - **Quick open** (Ctrl P): centred popover over a scrim, typed query, fuzzy matches highlighted in FOCUS, ↑ ↓ Enter Esc.
 - **Tabs**: pills; close button visible on the active tab and on hover.
-- **Composer**: floats at the bottom of the editor card; the agent is not built yet and it says so.
+- **Agent panel**: its own card to the right of the editor, hidden by default. Toggle it with Ctrl L, the sparkles button in the top bar, or close it with its x. The composer sits at the bottom of the panel and never covers code. The agent is not built yet and the panel says so.
 - **Empty state** teaches the two key shortcuts.
 
 ## Keys
 
-Ctrl P quick open · Ctrl B sidebar · Ctrl W close tab · Ctrl = / Ctrl - / Ctrl 0 zoom.
+Ctrl P quick open · Ctrl B sidebar · Ctrl L agent · Ctrl W close tab · Ctrl = / Ctrl - / Ctrl 0 zoom.
 
 ## Logo
 

@@ -16,8 +16,8 @@ pub enum Kind {
 const KEYWORDS: &[&str] = &[
     "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
     "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
-    "ref", "return", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where",
-    "while",
+    "ref", "return", "static", "struct", "super", "trait", "true", "type", "unsafe", "use",
+    "where", "while",
 ];
 
 pub fn highlight_rust(line: &str) -> Vec<(Range<usize>, Kind)> {
@@ -54,7 +54,9 @@ pub fn highlight_rust(line: &str) -> Vec<(Range<usize>, Kind)> {
                 Some(Kind::Keyword)
             } else if word == "self" || word == "Self" {
                 Some(Kind::SelfKw)
-            } else if matches!(next, Some(b'(') | Some(b'!')) || word.as_bytes()[0].is_ascii_uppercase() {
+            } else if matches!(next, Some(b'(') | Some(b'!'))
+                || word.as_bytes()[0].is_ascii_uppercase()
+            {
                 Some(Kind::Function) // Cursor Dark colours calls, macros and types alike
             } else {
                 None
@@ -77,7 +79,10 @@ mod tests {
     #[test]
     fn highlights_a_rust_line() {
         let line = r#"let n = foo(1, "a\"b"); // hi"#;
-        let got: Vec<_> = highlight_rust(line).into_iter().map(|(r, k)| (&line[r], k)).collect();
+        let got: Vec<_> = highlight_rust(line)
+            .into_iter()
+            .map(|(r, k)| (&line[r], k))
+            .collect();
         assert_eq!(
             got,
             [
@@ -88,6 +93,10 @@ mod tests {
                 ("// hi", Kind::Comment),
             ]
         );
-        assert!(highlight_rust("é self").iter().any(|(_, k)| *k == Kind::SelfKw));
+        assert!(
+            highlight_rust("é self")
+                .iter()
+                .any(|(_, k)| *k == Kind::SelfKw)
+        );
     }
 }

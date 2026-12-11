@@ -23,7 +23,18 @@ const IGNORED: &[&str] = &[".git", "target", "node_modules"];
 const MAX_FILES: usize = 20_000;
 const MAX_RESULTS: usize = 12;
 
-actions!(ki, [QuickOpen, ToggleSidebar, CloseTab, ZoomIn, ZoomOut, ZoomReset]);
+actions!(
+    ki,
+    [
+        QuickOpen,
+        ToggleSidebar,
+        ToggleAgent,
+        CloseTab,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset
+    ]
+);
 
 // ---------- assets (icons are Lucide, ISC licence: assets/icons/LICENSE) ----------
 
@@ -32,16 +43,32 @@ macro_rules! embed {
 }
 const ASSETS: &[(&str, &[u8])] = embed!(
     "brand/ki.svg",
-    "icons/search.svg", "icons/git-branch.svg", "icons/play.svg", "icons/chevron-right.svg",
-    "icons/chevron-down.svg", "icons/x.svg", "icons/minus.svg", "icons/square.svg", "icons/panel-left.svg",
-    "icons/arrow-up.svg", "icons/at-sign.svg", "icons/sparkles.svg", "icons/terminal.svg",
-    "icons/folder-search.svg", "icons/folder-open.svg", "icons/file-code.svg", "icons/file.svg",
+    "icons/search.svg",
+    "icons/git-branch.svg",
+    "icons/play.svg",
+    "icons/chevron-right.svg",
+    "icons/chevron-down.svg",
+    "icons/x.svg",
+    "icons/minus.svg",
+    "icons/square.svg",
+    "icons/panel-left.svg",
+    "icons/arrow-up.svg",
+    "icons/at-sign.svg",
+    "icons/sparkles.svg",
+    "icons/terminal.svg",
+    "icons/folder-search.svg",
+    "icons/folder-open.svg",
+    "icons/file-code.svg",
+    "icons/file.svg",
 );
 
 struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        Ok(ASSETS.iter().find(|(p, _)| *p == path).map(|(_, b)| Cow::Borrowed(*b)))
+        Ok(ASSETS
+            .iter()
+            .find(|(p, _)| *p == path)
+            .map(|(_, b)| Cow::Borrowed(*b)))
     }
     fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
         Ok(ASSETS.iter().map(|(p, _)| (*p).into()).collect())
@@ -51,7 +78,11 @@ impl AssetSource for Assets {
 // ---------- small building blocks ----------
 
 fn icon_sized(name: &str, color: u32, s: f32) -> Svg {
-    svg().path(format!("icons/{name}.svg")).size(u(s)).flex_none().text_color(rgba(color))
+    svg()
+        .path(format!("icons/{name}.svg"))
+        .size(u(s))
+        .flex_none()
+        .text_color(rgba(color))
 }
 fn icon(name: &str, color: u32) -> Svg {
     icon_sized(name, color, ICON)
@@ -88,13 +119,28 @@ fn kbd(text: &'static str) -> Div {
 }
 
 fn ki_mark(w: f32, color: u32) -> Svg {
-    svg().path("brand/ki.svg").w(u(w)).h(u(w * 256. / 304.)).flex_none().text_color(rgba(color))
+    svg()
+        .path("brand/ki.svg")
+        .w(u(w))
+        .h(u(w * 256. / 304.))
+        .flex_none()
+        .text_color(rgba(color))
 }
 
 fn file_icon(name: &str) -> &'static str {
-    const CODE: &[&str] = &["rs", "ts", "tsx", "js", "mjs", "jsx", "py", "go", "c", "h", "cpp", "cs", "java", "html", "css", "json", "toml", "yml", "yaml", "sh", "ps1"];
-    let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("");
-    if CODE.contains(&ext) { "file-code" } else { "file" }
+    const CODE: &[&str] = &[
+        "rs", "ts", "tsx", "js", "mjs", "jsx", "py", "go", "c", "h", "cpp", "cs", "java", "html",
+        "css", "json", "toml", "yml", "yaml", "sh", "ps1",
+    ];
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    if CODE.contains(&ext) {
+        "file-code"
+    } else {
+        "file"
+    }
 }
 
 // ---------- model ----------
@@ -142,6 +188,7 @@ struct Ki {
     tabs: Vec<Tab>,
     active: Option<usize>,
     show_sidebar: bool,
+    show_agent: bool,
     popover: Popover,
 }
 
@@ -150,7 +197,9 @@ fn visible(name: &str) -> bool {
 }
 
 fn read_dir_sorted(dir: &Path, depth: usize) -> Vec<Entry> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
     let mut v: Vec<Entry> = rd
         .flatten()
         .filter(|e| visible(&e.file_name().to_string_lossy()))
@@ -178,7 +227,10 @@ fn toggle_dir(entries: &mut Vec<Entry>, ix: usize) {
         let kids = read_dir_sorted(&e.path, depth + 1);
         entries.splice(ix + 1..ix + 1, kids);
     } else {
-        let end = entries[ix + 1..].iter().position(|c| c.depth <= depth).map_or(entries.len(), |p| ix + 1 + p);
+        let end = entries[ix + 1..]
+            .iter()
+            .position(|c| c.depth <= depth)
+            .map_or(entries.len(), |p| ix + 1 + p);
         entries.drain(ix + 1..end);
     }
 }
@@ -188,7 +240,9 @@ fn walk(root: &Path) -> Vec<String> {
     let mut out = vec![];
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let path = e.path();
@@ -225,7 +279,10 @@ fn style_for(kind: Kind) -> HighlightStyle {
 }
 
 fn read_lines(path: &Path) -> Vec<Line> {
-    let plain = |t: String| Line { text: t.into(), highlights: vec![] };
+    let plain = |t: String| Line {
+        text: t.into(),
+        highlights: vec![],
+    };
     let text = match std::fs::read(path) {
         Ok(bytes) if bytes.contains(&0) => return vec![plain("(binary file)".into())],
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
@@ -237,11 +294,17 @@ fn read_lines(path: &Path) -> Vec<Line> {
         .map(|l| {
             let t = l.replace('\t', "    ");
             let highlights = if rust {
-                syntax::highlight_rust(&t).into_iter().map(|(r, k)| (r, style_for(k))).collect()
+                syntax::highlight_rust(&t)
+                    .into_iter()
+                    .map(|(r, k)| (r, style_for(k)))
+                    .collect()
             } else {
                 vec![]
             };
-            Line { text: t.into(), highlights }
+            Line {
+                text: t.into(),
+                highlights,
+            }
         })
         .collect();
     if lines.is_empty() {
@@ -252,7 +315,12 @@ fn read_lines(path: &Path) -> Vec<Line> {
 
 fn git_branch(root: &Path) -> Option<String> {
     let head = std::fs::read_to_string(root.join(".git/HEAD")).ok()?;
-    Some(head.trim().strip_prefix("ref: refs/heads/").unwrap_or("detached").to_string())
+    Some(
+        head.trim()
+            .strip_prefix("ref: refs/heads/")
+            .unwrap_or("detached")
+            .to_string(),
+    )
 }
 
 fn language(path: &Path) -> &'static str {
@@ -272,16 +340,25 @@ fn language(path: &Path) -> &'static str {
 
 /// Which tab is active after closing `closed`, given `len` tabs remain.
 fn active_after_close(active: usize, closed: usize, len: usize) -> Option<usize> {
-    (len > 0).then(|| active.saturating_sub((closed < active) as usize).min(len - 1))
+    (len > 0).then(|| {
+        active
+            .saturating_sub((closed < active) as usize)
+            .min(len - 1)
+    })
 }
 
 /// Opens a PowerShell window in `dir`, optionally running a command.
 fn open_terminal(dir: &Path, run: Option<&str>) {
-    let mut ps = format!("Set-Location -LiteralPath '{}'", dir.display().to_string().replace('\'', "''"));
+    let mut ps = format!(
+        "Set-Location -LiteralPath '{}'",
+        dir.display().to_string().replace('\'', "''")
+    );
     if let Some(cmd) = run {
         ps = format!("{ps}; {cmd}");
     }
-    let _ = Command::new("cmd").args(["/C", "start", "", "powershell", "-NoExit", "-Command", &ps]).spawn();
+    let _ = Command::new("cmd")
+        .args(["/C", "start", "", "powershell", "-NoExit", "-Command", &ps])
+        .spawn();
 }
 
 impl Ki {
@@ -295,6 +372,7 @@ impl Ki {
             tabs: vec![],
             active: None,
             show_sidebar: true,
+            show_agent: false,
             popover: Popover::None,
         }
     }
@@ -321,14 +399,25 @@ impl Ki {
             self.active = Some(i);
             return;
         }
-        let title = path.file_name().unwrap_or_default().to_string_lossy().into_owned().into();
-        self.tabs.push(Tab { lines: read_lines(&path), path, title });
+        let title = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+            .into();
+        self.tabs.push(Tab {
+            lines: read_lines(&path),
+            path,
+            title,
+        });
         self.active = Some(self.tabs.len() - 1);
     }
 
     fn close(&mut self, i: usize) {
         self.tabs.remove(i);
-        self.active = self.active.and_then(|a| active_after_close(a, i, self.tabs.len()));
+        self.active = self
+            .active
+            .and_then(|a| active_after_close(a, i, self.tabs.len()));
     }
 
     fn active_tab(&self) -> Option<&Tab> {
@@ -336,18 +425,44 @@ impl Ki {
     }
 
     fn root_name(&self) -> String {
-        self.root.file_name().unwrap_or_default().to_string_lossy().into_owned()
+        self.root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
     }
 
     // ---------- popovers ----------
 
-    fn project_items(&self) -> Vec<(ProjectAction, &'static str, &'static str, Option<&'static str>)> {
-        let mut v = vec![(ProjectAction::Terminal, "terminal", "Open terminal here", None)];
+    fn project_items(
+        &self,
+    ) -> Vec<(
+        ProjectAction,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+    )> {
+        let mut v = vec![(
+            ProjectAction::Terminal,
+            "terminal",
+            "Open terminal here",
+            None,
+        )];
         if self.root.join("Cargo.toml").exists() {
             v.push((ProjectAction::CargoRun, "play", "Run cargo run", None));
         }
-        v.push((ProjectAction::Reveal, "folder-search", "Reveal in File Explorer", None));
-        v.push((ProjectAction::OpenFolder, "folder-open", "Open another folder…", Some("Ctrl O")));
+        v.push((
+            ProjectAction::Reveal,
+            "folder-search",
+            "Reveal in File Explorer",
+            None,
+        ));
+        v.push((
+            ProjectAction::OpenFolder,
+            "folder-open",
+            "Open another folder…",
+            Some("Ctrl O"),
+        ));
         v
     }
 
@@ -388,14 +503,20 @@ impl Ki {
             .filter_map(|f| fuzzy::score(query, f).map(|(s, p)| (s, f, p)))
             .collect();
         hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.len().cmp(&b.1.len())));
-        hits.into_iter().take(MAX_RESULTS).map(|(_, f, p)| (f.clone(), p)).collect()
+        hits.into_iter()
+            .take(MAX_RESULTS)
+            .map(|(_, f, p)| (f.clone(), p))
+            .collect()
     }
 
     fn open_quick_open(&mut self) {
         if self.files.is_empty() {
             self.files = walk(&self.root);
         }
-        self.popover = Popover::QuickOpen { query: String::new(), sel: 0 };
+        self.popover = Popover::QuickOpen {
+            query: String::new(),
+            sel: 0,
+        };
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -415,14 +536,23 @@ impl Ki {
             Popover::Project { sel } | Popover::QuickOpen { sel, .. } if key == "down" => {
                 *sel = (*sel + 1).min(len.saturating_sub(1))
             }
-            Popover::Project { sel } | Popover::QuickOpen { sel, .. } if key == "up" => *sel = sel.saturating_sub(1),
-            Popover::Project { sel } | Popover::QuickOpen { sel, .. } if key == "enter" => chosen = Some(*sel),
+            Popover::Project { sel } | Popover::QuickOpen { sel, .. } if key == "up" => {
+                *sel = sel.saturating_sub(1)
+            }
+            Popover::Project { sel } | Popover::QuickOpen { sel, .. } if key == "enter" => {
+                chosen = Some(*sel)
+            }
             Popover::QuickOpen { query, sel } if key == "backspace" => {
                 query.pop();
                 *sel = 0;
             }
             Popover::QuickOpen { query, sel } if plain => {
-                if let Some(ch) = ev.keystroke.key_char.as_deref().filter(|c| !c.chars().any(char::is_control)) {
+                if let Some(ch) = ev
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .filter(|c| !c.chars().any(char::is_control))
+                {
                     query.push_str(ch);
                     *sel = 0;
                 }
@@ -506,12 +636,26 @@ impl Ki {
                     .items_center()
                     .gap(u(6.))
                     .px(u(4.))
-                    .child(icon_button("toggle-sidebar", "panel-left").on_click(cx.listener(|this, _, _, cx| {
-                        this.show_sidebar = false;
-                        cx.notify();
-                    })))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child("KI"))
-                    .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag)),
+                    .child(
+                        icon_button("toggle-sidebar", "panel-left").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.show_sidebar = false;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgba(TEXT_STRONG))
+                            .child("KI"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
+                    ),
             )
             // project card -> project popover
             .child(
@@ -543,7 +687,12 @@ impl Ki {
                             .flex()
                             .flex_col()
                             .min_w_0()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child(self.root_name()))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgba(TEXT_STRONG))
+                                    .child(self.root_name()),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -553,7 +702,8 @@ impl Ki {
                                     .text_color(rgba(TEXT_2))
                                     .whitespace_nowrap()
                                     .when_some(self.branch.clone(), |d, b| {
-                                        d.child(icon_sized("git-branch", TEXT_2, 13.)).child(format!("{b} ·"))
+                                        d.child(icon_sized("git-branch", TEXT_2, 13.))
+                                            .child(format!("{b} ·"))
                                     })
                                     .child(self.root.display().to_string()),
                             ),
@@ -590,19 +740,28 @@ impl Ki {
             )
             // open editors
             .when(!self.tabs.is_empty(), |d| {
-                d.child(section("Open editors", div().child(self.tabs.len().to_string()).into_any_element()))
-                    .children(self.tabs.iter().enumerate().map(|(i, t)| {
-                        row(ElementId::NamedInteger("open".into(), i as u64), self.active == Some(i))
-                            .child(icon(file_icon(&t.title), TEXT_3))
-                            .child(t.title.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.active = Some(i);
-                                cx.notify();
-                            }))
+                d.child(section(
+                    "Open editors",
+                    div().child(self.tabs.len().to_string()).into_any_element(),
+                ))
+                .children(self.tabs.iter().enumerate().map(|(i, t)| {
+                    row(
+                        ElementId::NamedInteger("open".into(), i as u64),
+                        self.active == Some(i),
+                    )
+                    .child(icon(file_icon(&t.title), TEXT_3))
+                    .child(t.title.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active = Some(i);
+                        cx.notify();
                     }))
+                }))
             })
             // files
-            .child(section("Files", icon_sized("chevron-down", TEXT_2, ICON_SM).into_any_element()))
+            .child(section(
+                "Files",
+                icon_sized("chevron-down", TEXT_2, ICON_SM).into_any_element(),
+            ))
             .child(
                 uniform_list(
                     "tree",
@@ -613,7 +772,14 @@ impl Ki {
                             .map(|ix| {
                                 let e = &this.entries[ix];
                                 let lead = if e.is_dir {
-                                    icon(if e.expanded { "chevron-down" } else { "chevron-right" }, TEXT_2)
+                                    icon(
+                                        if e.expanded {
+                                            "chevron-down"
+                                        } else {
+                                            "chevron-right"
+                                        },
+                                        TEXT_2,
+                                    )
                                 } else {
                                     icon(file_icon(&e.name), TEXT_3)
                                 };
@@ -629,7 +795,11 @@ impl Ki {
                                     .rounded(u(R_ROW))
                                     .cursor_pointer()
                                     .whitespace_nowrap()
-                                    .text_color(rgba(if open.as_ref() == Some(&e.path) { TEXT_STRONG } else { TEXT }))
+                                    .text_color(rgba(if open.as_ref() == Some(&e.path) {
+                                        TEXT_STRONG
+                                    } else {
+                                        TEXT
+                                    }))
                                     .hover(|s| s.bg(rgba(HOVER)))
                                     .when(open.as_ref() == Some(&e.path), |d| d.bg(rgba(SELECT)))
                                     .child(lead)
@@ -663,7 +833,13 @@ impl Ki {
         };
         let crumbs: Vec<String> = match self.active_tab() {
             Some(t) => std::iter::once(self.root_name())
-                .chain(t.path.strip_prefix(&self.root).unwrap_or(&t.path).components().map(|c| c.as_os_str().to_string_lossy().into_owned()))
+                .chain(
+                    t.path
+                        .strip_prefix(&self.root)
+                        .unwrap_or(&t.path)
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned()),
+                )
                 .collect(),
             None => vec![self.root_name()],
         };
@@ -677,31 +853,54 @@ impl Ki {
             .pl(u(8.))
             .pr(u(6.))
             .when(!self.show_sidebar, |d| {
-                d.child(icon_button("show-sidebar", "panel-left").on_click(cx.listener(|this, _, _, cx| {
-                    this.show_sidebar = true;
-                    cx.notify();
-                })))
+                d.child(
+                    icon_button("show-sidebar", "panel-left").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.show_sidebar = true;
+                            cx.notify();
+                        },
+                    )),
+                )
             })
             .children(crumbs.into_iter().enumerate().flat_map(move |(i, c)| {
                 let last = i + 1 == n;
-                let mut v = vec![div()
-                    .text_color(rgba(if last { TEXT_STRONG } else { TEXT_2 }))
-                    .when(last, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .child(c)
-                    .into_any_element()];
+                let mut v = vec![
+                    div()
+                        .text_color(rgba(if last { TEXT_STRONG } else { TEXT_2 }))
+                        .when(last, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .child(c)
+                        .into_any_element(),
+                ];
                 if !last {
                     v.push(icon_sized("chevron-right", TEXT_3, 14.).into_any_element());
                 }
                 v
             }))
-            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
-            .child(icon_button("top-search", "search").on_click(cx.listener(|this, _, _, cx| {
-                this.open_quick_open();
-                cx.notify();
-            })))
-            .child(icon_button("top-terminal", "terminal").on_click(cx.listener(|this, _, _, _| {
-                open_terminal(&this.root, None);
-            })))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                icon_button("top-search", "search").on_click(cx.listener(|this, _, _, cx| {
+                    this.open_quick_open();
+                    cx.notify();
+                })),
+            )
+            .child(
+                icon_button("top-agent", "sparkles")
+                    .when(self.show_agent, |d| d.bg(rgba(SELECT)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_agent = !this.show_agent;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                icon_button("top-terminal", "terminal").on_click(cx.listener(|this, _, _, _| {
+                    open_terminal(&this.root, None);
+                })),
+            )
             .child(div().w(u(8.)))
             .child(control("win-min", "minus", WindowControlArea::Min, false))
             .child(control("win-max", "square", WindowControlArea::Max, false))
@@ -709,47 +908,53 @@ impl Ki {
     }
 
     fn tabs_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div().flex().flex_none().gap(u(4.)).px(u(8.)).pt(u(8.)).children(self.tabs.iter().enumerate().map(|(i, t)| {
-            let on = self.active == Some(i);
-            div()
-                .id(ElementId::NamedInteger("tab".into(), i as u64))
-                .group("tab")
-                .h(u(TAB_H))
-                .flex()
-                .items_center()
-                .gap(u(8.))
-                .pl(u(12.))
-                .pr(u(6.))
-                .rounded(u(R_ROW))
-                .cursor_pointer()
-                .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
-                .hover(|s| s.bg(rgba(HOVER)))
-                .when(on, |d| d.bg(rgba(RAISED)))
-                .child(t.title.clone())
-                .child(
-                    div()
-                        .id(ElementId::NamedInteger("close".into(), i as u64))
-                        .size(u(22.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(u(6.))
-                        .when(!on, |d| d.invisible().group_hover("tab", |s| s.visible()))
-                        .hover(|s| s.bg(rgba(HOVER)))
-                        .child(icon_sized("x", if on { TEXT_STRONG } else { TEXT_2 }, 14.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.close(i);
+        div()
+            .flex()
+            .flex_none()
+            .gap(u(4.))
+            .px(u(8.))
+            .pt(u(8.))
+            .children(self.tabs.iter().enumerate().map(|(i, t)| {
+                let on = self.active == Some(i);
+                div()
+                    .id(ElementId::NamedInteger("tab".into(), i as u64))
+                    .group("tab")
+                    .h(u(TAB_H))
+                    .flex()
+                    .items_center()
+                    .gap(u(8.))
+                    .pl(u(12.))
+                    .pr(u(6.))
+                    .rounded(u(R_ROW))
+                    .cursor_pointer()
+                    .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
+                    .hover(|s| s.bg(rgba(HOVER)))
+                    .when(on, |d| d.bg(rgba(RAISED)))
+                    .child(t.title.clone())
+                    .child(
+                        div()
+                            .id(ElementId::NamedInteger("close".into(), i as u64))
+                            .size(u(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(u(6.))
+                            .when(!on, |d| d.invisible().group_hover("tab", |s| s.visible()))
+                            .hover(|s| s.bg(rgba(HOVER)))
+                            .child(icon_sized("x", if on { TEXT_STRONG } else { TEXT_2 }, 14.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close(i);
+                                cx.notify();
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if i < this.tabs.len() {
+                            this.active = Some(i);
                             cx.notify();
-                        })),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if i < this.tabs.len() {
-                        this.active = Some(i);
-                        cx.notify();
-                    }
-                }))
-        }))
+                        }
+                    }))
+            }))
     }
 
     fn empty_state(&self) -> AnyElement {
@@ -774,24 +979,29 @@ impl Ki {
                     .child("Search files")
                     .child(div().w(u(12.)))
                     .child(kbd("Ctrl B"))
-                    .child("Toggle sidebar"),
+                    .child("Toggle sidebar")
+                    .child(div().w(u(12.)))
+                    .child(kbd("Ctrl L"))
+                    .child("Agent"),
             )
             .into_any_element()
     }
 
     fn code_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        // Extra empty rows at the end so the last lines can scroll above the composer.
-        const TAIL: usize = 6;
         let len = self.active_tab().map_or(0, |t| t.lines.len());
         uniform_list(
             "lines",
-            len + TAIL,
+            len,
             cx.processor(|this, range: Range<usize>, _window, _cx| {
                 let lines = &this.active_tab().unwrap().lines;
                 range
                     .map(|ix| {
-                        let row = div().flex().h(u(CODE_LINE)).items_center().whitespace_nowrap();
-                        let Some(l) = lines.get(ix) else { return row };
+                        let row = div()
+                            .flex()
+                            .h(u(CODE_LINE))
+                            .items_center()
+                            .whitespace_nowrap();
+                        let l = &lines[ix];
                         row.child(
                             div()
                                 .w(u(GUTTER_W))
@@ -801,7 +1011,9 @@ impl Ki {
                                 .text_color(rgba(GUTTER))
                                 .child((ix + 1).to_string()),
                         )
-                        .child(StyledText::new(l.text.clone()).with_highlights(l.highlights.clone()))
+                        .child(
+                            StyledText::new(l.text.clone()).with_highlights(l.highlights.clone()),
+                        )
                     })
                     .collect()
             }),
@@ -815,9 +1027,8 @@ impl Ki {
     }
 
     fn composer(&self) -> impl IntoElement {
-        div().absolute().bottom(u(16.)).left_0().right_0().flex().justify_center().child(
+        div().flex_none().p(u(8.)).child(
             div()
-                .w(u(720.))
                 .pt(u(12.))
                 .pb(u(10.))
                 .pl(u(16.))
@@ -826,8 +1037,12 @@ impl Ki {
                 .bg(rgba(OVERLAY))
                 .border_1()
                 .border_color(rgba(LINE_STRONG))
-                .shadow_lg()
-                .child(div().h(u(26.)).text_color(rgba(TEXT_3)).child("Ask KI anything. The agent arrives in a later version."))
+                .child(
+                    div()
+                        .h(u(26.))
+                        .text_color(rgba(TEXT_3))
+                        .child("Ask KI anything"),
+                )
                 .child(
                     div()
                         .flex()
@@ -874,6 +1089,58 @@ impl Ki {
         )
     }
 
+    fn agent_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(u(AGENT_W))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(u(R_CARD))
+            .bg(rgba(CARD))
+            .border_1()
+            .border_color(rgba(LINE))
+            .child(
+                div()
+                    .h(u(TAB_H + 8.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(8.))
+                    .pl(u(14.))
+                    .pr(u(6.))
+                    .pt(u(4.))
+                    .child(icon_sized("sparkles", TEXT_2, ICON_SM))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child("Agent"))
+                    .child(div().flex_1())
+                    .child(kbd("Ctrl L"))
+                    .child(icon_button("agent-close", "x").on_click(cx.listener(|this, _, _, cx| {
+                        this.show_agent = false;
+                        cx.notify();
+                    }))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(u(8.))
+                    .px(u(32.))
+                    .child(icon_sized("sparkles", TEXT_3, 28.))
+                    .child(div().text_color(rgba(TEXT_2)).child("The agent arrives in a later version"))
+                    .child(
+                        div()
+                            .text_center()
+                            .text_size(u(SMALL_SIZE))
+                            .text_color(rgba(TEXT_3))
+                            .child("It will read your open file and project, and propose edits you can accept or reject."),
+                    ),
+            )
+            .child(self.composer())
+    }
+
     fn status_bar(&self) -> impl IntoElement {
         let item = || div().flex().items_center().gap(u(5.));
         div()
@@ -885,16 +1152,24 @@ impl Ki {
             .px(u(8.))
             .text_size(u(TINY_SIZE))
             .text_color(rgba(TEXT_3))
-            .when_some(self.branch.clone(), |d, b| d.child(item().child(icon_sized("git-branch", TEXT_3, 14.)).child(b)))
+            .when_some(self.branch.clone(), |d, b| {
+                d.child(item().child(icon_sized("git-branch", TEXT_3, 14.)).child(b))
+            })
             .child(div().flex_1())
             .when(zoom() != 100, |d| d.child(format!("Zoom {}%", zoom())))
             .when_some(self.active_tab(), |d, t| {
-                d.child(format!("{} lines", t.lines.len())).child("UTF-8").child(language(&t.path))
+                d.child(format!("{} lines", t.lines.len()))
+                    .child("UTF-8")
+                    .child(language(&t.path))
             })
     }
 
     fn main_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = if self.active_tab().is_some() { self.code_view(cx) } else { self.empty_state() };
+        let body = if self.active_tab().is_some() {
+            self.code_view(cx)
+        } else {
+            self.empty_state()
+        };
         div()
             .flex_1()
             .min_w_0()
@@ -907,21 +1182,30 @@ impl Ki {
             .child(self.top_bar(cx))
             .child(
                 div()
-                    .relative()
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .rounded(u(R_CARD))
-                    .bg(rgba(CARD))
-                    .border_1()
-                    .border_color(rgba(LINE))
-                    .when(!self.tabs.is_empty(), |d| d.child(self.tabs_row(cx)))
-                    .child(body)
-                    .child(self.composer()),
+                    .gap(u(8.))
+                    .child(self.editor_card(body, cx))
+                    .when(self.show_agent, |d| d.child(self.agent_panel(cx))),
             )
             .child(self.status_bar())
+    }
+
+    fn editor_card(&self, body: AnyElement, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(u(R_CARD))
+            .bg(rgba(CARD))
+            .border_1()
+            .border_color(rgba(LINE))
+            .when(!self.tabs.is_empty(), |d| d.child(self.tabs_row(cx)))
+            .child(body)
     }
 
     // ---------- popover layers ----------
@@ -989,23 +1273,45 @@ impl Ki {
                             .child(
                                 div()
                                     .min_w_0()
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child(self.root_name()))
-                                    .child(div().text_size(u(TINY_SIZE)).text_color(rgba(TEXT_2)).child(self.root.display().to_string())),
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgba(TEXT_STRONG))
+                                            .child(self.root_name()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(u(TINY_SIZE))
+                                            .text_color(rgba(TEXT_2))
+                                            .child(self.root.display().to_string()),
+                                    ),
                             ),
                     )
-                    .children(self.project_items().into_iter().enumerate().map(|(i, (a, ic, label, key))| {
-                        let item = Self::popover_item(ElementId::NamedInteger("proj".into(), i as u64), ic, label.into(), i == sel)
+                    .children(self.project_items().into_iter().enumerate().map(
+                        |(i, (a, ic, label, key))| {
+                            let item = Self::popover_item(
+                                ElementId::NamedInteger("proj".into(), i as u64),
+                                ic,
+                                label.into(),
+                                i == sel,
+                            )
                             .when_some(key, |d, k| d.child(kbd(k)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.run_project_action(a, cx);
-                                cx.notify();
-                            }));
-                        if matches!(a, ProjectAction::OpenFolder) {
-                            div().child(div().h_px().mx(u(4.)).my(u(6.)).bg(rgba(LINE))).child(item).into_any_element()
-                        } else {
-                            item.into_any_element()
-                        }
-                    }))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.run_project_action(a, cx);
+                                    cx.notify();
+                                },
+                            ));
+                            if matches!(a, ProjectAction::OpenFolder) {
+                                div()
+                                    .child(div().h_px().mx(u(4.)).my(u(6.)).bg(rgba(LINE)))
+                                    .child(item)
+                                    .into_any_element()
+                            } else {
+                                item.into_any_element()
+                            }
+                        },
+                    ))
                     .into_any_element()
             }
             Popover::QuickOpen { query, sel } => {
@@ -1035,53 +1341,96 @@ impl Ki {
                                     .text_size(u(15.))
                                     .child(icon("search", TEXT_2))
                                     .child(if query.is_empty() {
-                                        div().flex().items_center().text_color(rgba(TEXT_3)).child(div().w(u(2.)).h(u(20.)).bg(rgba(TEXT_STRONG))).child("Type a file name")
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .text_color(rgba(TEXT_3))
+                                            .child(div().w(u(2.)).h(u(20.)).bg(rgba(TEXT_STRONG)))
+                                            .child("Type a file name")
                                     } else {
-                                        div().flex().items_center().text_color(rgba(TEXT_STRONG)).child(query.clone()).child(div().w(u(2.)).h(u(20.)).bg(rgba(TEXT_STRONG)))
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .text_color(rgba(TEXT_STRONG))
+                                            .child(query.clone())
+                                            .child(div().w(u(2.)).h(u(20.)).bg(rgba(TEXT_STRONG)))
                                     }),
                             )
                             .child(
                                 div()
                                     .p(u(6.))
-                                    .when(empty, |d| d.child(div().h(u(ITEM_H)).px(u(10.)).flex().items_center().text_color(rgba(TEXT_3)).child("No matching files")))
-                                    .children(results.into_iter().enumerate().map(|(i, (rel, pos))| {
-                                        let name_start = rel.rfind('/').map_or(0, |p| p + 1);
-                                        let name = rel[name_start..].to_string();
-                                        let dir = if name_start > 0 { rel[..name_start - 1].to_string() } else { String::new() };
-                                        let hl: Vec<(Range<usize>, HighlightStyle)> = pos
-                                            .iter()
-                                            .filter(|&&p| p >= name_start)
-                                            .map(|&p| {
-                                                let len = rel[p..].chars().next().map_or(1, char::len_utf8);
-                                                (
-                                                    p - name_start..p - name_start + len,
-                                                    HighlightStyle { color: Some(rgba(FOCUS).into()), font_weight: Some(FontWeight::BOLD), ..Default::default() },
+                                    .when(empty, |d| {
+                                        d.child(
+                                            div()
+                                                .h(u(ITEM_H))
+                                                .px(u(10.))
+                                                .flex()
+                                                .items_center()
+                                                .text_color(rgba(TEXT_3))
+                                                .child("No matching files"),
+                                        )
+                                    })
+                                    .children(results.into_iter().enumerate().map(
+                                        |(i, (rel, pos))| {
+                                            let name_start = rel.rfind('/').map_or(0, |p| p + 1);
+                                            let name = rel[name_start..].to_string();
+                                            let dir = if name_start > 0 {
+                                                rel[..name_start - 1].to_string()
+                                            } else {
+                                                String::new()
+                                            };
+                                            let hl: Vec<(Range<usize>, HighlightStyle)> = pos
+                                                .iter()
+                                                .filter(|&&p| p >= name_start)
+                                                .map(|&p| {
+                                                    let len = rel[p..]
+                                                        .chars()
+                                                        .next()
+                                                        .map_or(1, char::len_utf8);
+                                                    (
+                                                        p - name_start..p - name_start + len,
+                                                        HighlightStyle {
+                                                            color: Some(rgba(FOCUS).into()),
+                                                            font_weight: Some(FontWeight::BOLD),
+                                                            ..Default::default()
+                                                        },
+                                                    )
+                                                })
+                                                .collect();
+                                            let full = self.root.join(&rel);
+                                            div()
+                                                .id(ElementId::NamedInteger("qo".into(), i as u64))
+                                                .h(u(ITEM_H))
+                                                .flex()
+                                                .items_center()
+                                                .gap(u(12.))
+                                                .px(u(10.))
+                                                .rounded(u(R_ROW))
+                                                .cursor_pointer()
+                                                .text_color(rgba(if i == sel {
+                                                    TEXT_STRONG
+                                                } else {
+                                                    TEXT
+                                                }))
+                                                .hover(|s| s.bg(rgba(HOVER)))
+                                                .when(i == sel, |d| d.bg(rgba(SELECT)))
+                                                .child(icon(file_icon(&name), TEXT_2))
+                                                .child(StyledText::new(name).with_highlights(hl))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .text_size(u(SMALL_SIZE))
+                                                        .text_color(rgba(TEXT_3))
+                                                        .child(dir),
                                                 )
-                                            })
-                                            .collect();
-                                        let full = self.root.join(&rel);
-                                        div()
-                                            .id(ElementId::NamedInteger("qo".into(), i as u64))
-                                            .h(u(ITEM_H))
-                                            .flex()
-                                            .items_center()
-                                            .gap(u(12.))
-                                            .px(u(10.))
-                                            .rounded(u(R_ROW))
-                                            .cursor_pointer()
-                                            .text_color(rgba(if i == sel { TEXT_STRONG } else { TEXT }))
-                                            .hover(|s| s.bg(rgba(HOVER)))
-                                            .when(i == sel, |d| d.bg(rgba(SELECT)))
-                                            .child(icon(file_icon(&name), TEXT_2))
-                                            .child(StyledText::new(name).with_highlights(hl))
-                                            .child(div().flex_1().text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)).child(dir))
-                                            .when(i == sel, |d| d.child(kbd("Enter")))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.popover = Popover::None;
-                                                this.open(full.clone());
-                                                cx.notify();
-                                            }))
-                                    })),
+                                                .when(i == sel, |d| d.child(kbd("Enter")))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.popover = Popover::None;
+                                                    this.open(full.clone());
+                                                    cx.notify();
+                                                }))
+                                        },
+                                    )),
                             )
                             .child(
                                 div()
@@ -1093,9 +1442,31 @@ impl Ki {
                                     .border_color(rgba(LINE))
                                     .text_size(u(TINY_SIZE))
                                     .text_color(rgba(TEXT_3))
-                                    .child(div().flex().items_center().gap(u(6.)).child(kbd("↑")).child(kbd("↓")).child("move"))
-                                    .child(div().flex().items_center().gap(u(6.)).child(kbd("Enter")).child("open"))
-                                    .child(div().flex().items_center().gap(u(6.)).child(kbd("Esc")).child("close")),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(u(6.))
+                                            .child(kbd("↑"))
+                                            .child(kbd("↓"))
+                                            .child("move"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(u(6.))
+                                            .child(kbd("Enter"))
+                                            .child("open"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(u(6.))
+                                            .child(kbd("Esc"))
+                                            .child("close"),
+                                    ),
                             ),
                     )
                     .into_any_element()
@@ -1112,10 +1483,13 @@ impl Ki {
                         .inset_0()
                         .occlude()
                         .when(dim, |d| d.bg(rgba(SCRIM)))
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                            this.popover = Popover::None;
-                            cx.notify();
-                        })),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.popover = Popover::None;
+                                cx.notify();
+                            }),
+                        ),
                 )
                 .child(card)
                 .into_any_element(),
@@ -1134,6 +1508,10 @@ impl Render for Ki {
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.show_sidebar = !this.show_sidebar;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAgent, _, cx| {
+                this.show_agent = !this.show_agent;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
@@ -1179,6 +1557,7 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("ctrl-p", QuickOpen, None),
             KeyBinding::new("ctrl-b", ToggleSidebar, None),
+            KeyBinding::new("ctrl-l", ToggleAgent, None),
             KeyBinding::new("ctrl-w", CloseTab, None),
             KeyBinding::new("ctrl-=", ZoomIn, None),
             KeyBinding::new("ctrl-+", ZoomIn, None),
@@ -1195,7 +1574,11 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions { title: Some("KI".into()), appears_transparent: true, ..Default::default() }),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("KI".into()),
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             |window, cx| {
@@ -1228,7 +1611,11 @@ mod tests {
         let before = entries.len();
         let src = entries.iter().position(|e| &*e.name == "src").unwrap();
         toggle_dir(&mut entries, src);
-        assert!(entries.iter().any(|e| &*e.name == "main.rs" && e.depth == 1));
+        assert!(
+            entries
+                .iter()
+                .any(|e| &*e.name == "main.rs" && e.depth == 1)
+        );
         toggle_dir(&mut entries, src);
         assert_eq!(entries.len(), before);
     }
@@ -1237,11 +1624,19 @@ mod tests {
     fn walk_finds_sources_and_skips_ignored() {
         let files = walk(Path::new(env!("CARGO_MANIFEST_DIR")));
         assert!(files.iter().any(|f| f == "src/main.rs"));
-        assert!(!files.iter().any(|f| f.starts_with("target/") || f.starts_with(".git/")));
+        assert!(
+            !files
+                .iter()
+                .any(|f| f.starts_with("target/") || f.starts_with(".git/"))
+        );
     }
 
     #[test]
     fn every_embedded_asset_is_an_svg() {
-        assert!(ASSETS.iter().all(|(_, b)| std::str::from_utf8(b).unwrap().contains("<svg")));
+        assert!(
+            ASSETS
+                .iter()
+                .all(|(_, b)| std::str::from_utf8(b).unwrap().contains("<svg"))
+        );
     }
 }
