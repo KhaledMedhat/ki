@@ -10,7 +10,16 @@ use crate::{
     theme::*,
 };
 
-const TAB: usize = 4;
+static TAB_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4);
+
+/// Columns per tab stop (Settings, Tab size).
+fn tab() -> usize {
+    TAB_SIZE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_tab_size(n: usize) {
+    TAB_SIZE.store(n.clamp(1, 16), std::sync::atomic::Ordering::Relaxed);
+}
 const MAX_UNDO: usize = 1000;
 /// Bigger files are shown without colours.
 const MAX_HIGHLIGHT: usize = 2 << 20;
@@ -82,7 +91,7 @@ impl Line {
             let mut s = String::new();
             for c in text.chars() {
                 if c == '\t' {
-                    let n = TAB - s.chars().count() % TAB;
+                    let n = tab() - s.chars().count() % tab();
                     s.extend(std::iter::repeat_n(' ', n));
                 } else {
                     s.push(c);
@@ -107,12 +116,13 @@ impl Line {
 
     /// Display column where char `col` starts.
     pub fn vcol(&self, col: usize) -> usize {
-        self.text.chars().take(col).fold(
-            0,
-            |v, c| {
-                if c == '\t' { v + TAB - v % TAB } else { v + 1 }
-            },
-        )
+        self.text.chars().take(col).fold(0, |v, c| {
+            if c == '\t' {
+                v + tab() - v % tab()
+            } else {
+                v + 1
+            }
+        })
     }
 
     /// Byte offset in `display` where char `col` starts.
@@ -133,7 +143,7 @@ impl Line {
     pub fn col_at(&self, v: f32) -> usize {
         let mut x = 0;
         for (i, c) in self.text.chars().enumerate() {
-            let w = if c == '\t' { TAB - x % TAB } else { 1 };
+            let w = if c == '\t' { tab() - x % tab() } else { 1 };
             if v < x as f32 + w as f32 / 2. {
                 return i;
             }
@@ -306,6 +316,14 @@ impl Buffer {
                 row += 1;
             }
         }
+    }
+
+    /// Lays the lines out again (after the tab size changed).
+    pub fn relayout(&mut self) {
+        for l in &mut self.lines {
+            *l = Line::new(l.text.clone());
+        }
+        self.rehighlight();
     }
 
     /// The lines joined with plain newlines.
@@ -711,7 +729,7 @@ impl Buffer {
 
     pub fn tab(&mut self) {
         let v = self.lines[self.cur.row].vcol(self.cur.col);
-        self.replace_sel(&" ".repeat(TAB - v % TAB), true);
+        self.replace_sel(&" ".repeat(tab() - v % tab()), true);
     }
 
     pub fn backspace(&mut self, word: bool) {

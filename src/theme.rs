@@ -84,6 +84,36 @@ pub fn zoom() -> u32 {
 pub fn set_zoom(pct: u32) {
     ZOOM.store(pct.clamp(70, 200), Ordering::Relaxed);
 }
+// Code and terminal text sizes, changed in Settings; stored as f32 bits.
+static CODE_PX: AtomicU32 = AtomicU32::new(0);
+static TERM_PX: AtomicU32 = AtomicU32::new(0);
+fn read(a: &AtomicU32, default: f32) -> f32 {
+    match a.load(Ordering::Relaxed) {
+        0 => default,
+        b => f32::from_bits(b),
+    }
+}
+pub fn code_size() -> f32 {
+    read(&CODE_PX, CODE_SIZE)
+}
+/// Line height keeps the default's proportion (22 for 14).
+pub fn code_line() -> f32 {
+    (code_size() * CODE_LINE / CODE_SIZE).round()
+}
+pub fn term_size() -> f32 {
+    read(&TERM_PX, TERM_SIZE)
+}
+pub fn term_line() -> f32 {
+    (term_size() * TERM_LINE / TERM_SIZE).round()
+}
+pub fn set_text_sizes(code: f32, term: f32) {
+    CODE_PX.store(code.to_bits(), Ordering::Relaxed);
+    TERM_PX.store(term.to_bits(), Ordering::Relaxed);
+}
+/// Changes whenever laid-out code widths would.
+pub fn layout_key() -> u32 {
+    zoom() * 1000 + code_size() as u32
+}
 /// A design size in pixels at the current zoom.
 pub fn u(v: f32) -> Pixels {
     px(v * zoom() as f32 / 100.)

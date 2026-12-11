@@ -64,7 +64,10 @@ fn ident(c: char) -> bool {
 impl Ki {
     /// Starts rust-analyzer the first time a Rust file is open.
     pub(crate) fn ensure_lsp(&mut self, cx: &mut Context<Self>) {
-        if self.intel.tried || !self.tabs.iter().any(|t| t.path().is_some_and(is_rust)) {
+        if self.intel.tried
+            || !self.settings.on(settings::Key::Intel)
+            || !self.tabs.iter().any(|t| t.path().is_some_and(is_rust))
+        {
             return;
         }
         self.intel.tried = true;
@@ -338,7 +341,7 @@ impl Ki {
 
     /// The mouse moved over code row `row`. True if a card went away.
     pub(crate) fn hover_move(&mut self, row: usize, x: Pixels, window: &Window) -> bool {
-        if self.intel.client.is_none() {
+        if self.intel.client.is_none() || !self.settings.on(settings::Key::Hover) {
             return false;
         }
         let Some(p) = self.code_pos(row, x, window) else {
@@ -408,7 +411,8 @@ impl Ki {
         let starts_word = chars.get(word.col).is_some_and(|c| !c.is_ascii_digit());
         let typed_ident = !text.is_empty() && text.chars().all(ident);
         let trigger = text == "." || (text == ":" && before(2) == Some(':'));
-        if (typed_ident && starts_word && self.intel.completion.is_none()) || trigger {
+        let auto = self.settings.on(settings::Key::AutoComplete);
+        if auto && ((typed_ident && starts_word && self.intel.completion.is_none()) || trigger) {
             self.request_completion();
         }
     }

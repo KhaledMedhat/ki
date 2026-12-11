@@ -1,0 +1,213 @@
+//! Editor settings: what each one is, its value, and `%APPDATA%\ki\settings.json`.
+
+use std::path::PathBuf;
+
+use serde_json::{Map, Value};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cat {
+    Editor,
+    Appearance,
+    Terminal,
+    Files,
+    Intel,
+    Shortcuts,
+}
+
+pub const CATS: &[(Cat, &str, &str)] = &[
+    (Cat::Editor, "Editor", "file-code"),
+    (Cat::Appearance, "Appearance", "panel-left"),
+    (Cat::Terminal, "Terminal", "terminal"),
+    (Cat::Files, "Files and git", "git-branch"),
+    (Cat::Intel, "Code intelligence", "sparkles"),
+    (Cat::Shortcuts, "Keyboard shortcuts", "keyboard"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub enum Key {
+    FontSize,
+    TabSize,
+    LineNumbers,
+    CurrentLine,
+    Zoom,
+    SidebarWidth,
+    TermFontSize,
+    FollowDisk,
+    GitGutter,
+    TreeColours,
+    Intel,
+    AutoComplete,
+    Hover,
+}
+
+pub enum Kind {
+    Toggle,
+    Number {
+        min: f32,
+        max: f32,
+        step: f32,
+        unit: &'static str,
+    },
+}
+
+pub struct Def {
+    pub key: Key,
+    pub id: &'static str,
+    pub cat: Cat,
+    pub label: &'static str,
+    pub about: &'static str,
+    pub kind: Kind,
+    pub default: f32,
+}
+
+const fn num(min: f32, max: f32, step: f32, unit: &'static str) -> Kind {
+    Kind::Number {
+        min,
+        max,
+        step,
+        unit,
+    }
+}
+
+/// Every setting, in the order of `Key`.
+#[rustfmt::skip]
+pub const DEFS: &[Def] = &[
+    Def { key: Key::FontSize, id: "editor.font_size", cat: Cat::Editor, label: "Font size", about: "Size of the code text", kind: num(10., 28., 1., "px"), default: 14. },
+    Def { key: Key::TabSize, id: "editor.tab_size", cat: Cat::Editor, label: "Tab size", about: "Spaces the Tab key inserts, and how wide a tab character is drawn", kind: num(2., 8., 1., "spaces"), default: 4. },
+    Def { key: Key::LineNumbers, id: "editor.line_numbers", cat: Cat::Editor, label: "Line numbers", about: "Show the number of each line beside the code", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::CurrentLine, id: "editor.highlight_current_line", cat: Cat::Editor, label: "Highlight current line", about: "Give the line with the cursor a faint background", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::Zoom, id: "appearance.zoom", cat: Cat::Appearance, label: "Zoom", about: "Size of the whole window's text and controls (Ctrl + and Ctrl -)", kind: num(70., 200., 10., "%"), default: 100. },
+    Def { key: Key::SidebarWidth, id: "appearance.sidebar_width", cat: Cat::Appearance, label: "Sidebar width", about: "Width of the sidebar; you can also drag its edge", kind: num(200., 600., 20., "px"), default: 280. },
+    Def { key: Key::TermFontSize, id: "terminal.font_size", cat: Cat::Terminal, label: "Font size", about: "Size of the terminal text", kind: num(10., 24., 1., "px"), default: 13. },
+    Def { key: Key::FollowDisk, id: "files.follow_disk", cat: Cat::Files, label: "Follow changes on disk", about: "Refresh the file tree and git, and reload open files without unsaved changes, when files change outside KI", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::GitGutter, id: "git.gutter", cat: Cat::Files, label: "Change marks beside line numbers", about: "Mark lines added, changed or removed since the last commit", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::TreeColours, id: "git.tree_colours", cat: Cat::Files, label: "Git colours in the file tree", about: "Colour changed files and show their git letter", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::Intel, id: "intel.enabled", cat: Cat::Intel, label: "Rust code intelligence", about: "Run rust-analyzer for problems, hover, go to definition, completion and rename", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::AutoComplete, id: "intel.complete_while_typing", cat: Cat::Intel, label: "Suggest while typing", about: "Open completions on their own when you type a name, . or :: (Ctrl Space always works)", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::Hover, id: "intel.hover", cat: Cat::Intel, label: "Hover cards", about: "Show the type, docs and problems of the code under the resting mouse", kind: Kind::Toggle, default: 1. },
+];
+
+pub struct Settings {
+    vals: Vec<f32>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            vals: DEFS.iter().map(|d| d.default).collect(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn file() -> PathBuf {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join("ki")
+            .join("settings.json")
+    }
+
+    pub fn load() -> Self {
+        Self::parse(&std::fs::read_to_string(Self::file()).unwrap_or_default())
+    }
+
+    /// Defaults, replaced by the values the JSON object has (unknown keys are ignored).
+    pub fn parse(text: &str) -> Self {
+        let mut s = Self::default();
+        if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(text) {
+            for d in DEFS {
+                let v = match m.get(d.id) {
+                    Some(Value::Bool(b)) => f32::from(u8::from(*b)),
+                    Some(Value::Number(n)) => n.as_f64().unwrap_or(0.) as f32,
+                    _ => continue,
+                };
+                s.set(d.key, v);
+            }
+        }
+        s
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut m = Map::new();
+        for d in DEFS {
+            let v = self.get(d.key);
+            let v = match d.kind {
+                Kind::Toggle => Value::Bool(v != 0.),
+                Kind::Number { .. } => Value::from(v as i64),
+            };
+            m.insert(d.id.into(), v);
+        }
+        serde_json::to_string_pretty(&Value::Object(m)).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let f = Self::file();
+        if let Some(dir) = f.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(f, self.to_json())
+    }
+
+    pub fn get(&self, k: Key) -> f32 {
+        self.vals[k as usize]
+    }
+
+    pub fn on(&self, k: Key) -> bool {
+        self.get(k) != 0.
+    }
+
+    /// Sets a value, kept in range and on its step.
+    pub fn set(&mut self, k: Key, v: f32) {
+        let d = &DEFS[k as usize];
+        self.vals[k as usize] = match d.kind {
+            Kind::Toggle => f32::from(u8::from(v != 0.)),
+            Kind::Number { min, max, step, .. } => ((v / step).round() * step).clamp(min, max),
+        };
+    }
+
+    pub fn is_default(&self, k: Key) -> bool {
+        self.get(k) == DEFS[k as usize].default
+    }
+}
+
+/// Settings whose name, description or category match `q` (case ignored).
+pub fn matching(q: &str) -> Vec<Key> {
+    let q = q.to_lowercase();
+    DEFS.iter()
+        .filter(|d| {
+            let cat = CATS.iter().find(|c| c.0 == d.cat).map_or("", |c| c.1);
+            [d.label, d.about, cat]
+                .iter()
+                .any(|s| s.to_lowercase().contains(&q))
+        })
+        .map(|d| d.key)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defs_line_up_with_keys() {
+        for (i, d) in DEFS.iter().enumerate() {
+            assert_eq!(d.key as usize, i, "{}", d.id);
+        }
+    }
+
+    #[test]
+    fn round_trip_and_clamping() {
+        let mut s = Settings::default();
+        s.set(Key::FontSize, 99.);
+        s.set(Key::LineNumbers, 0.);
+        assert_eq!(s.get(Key::FontSize), 28.);
+        let t = Settings::parse(&s.to_json());
+        assert_eq!(t.get(Key::FontSize), 28.);
+        assert!(!t.on(Key::LineNumbers));
+        assert!(t.is_default(Key::TabSize));
+        assert_eq!(Settings::parse("not json").get(Key::Zoom), 100.);
+        assert_eq!(matching("tab"), [Key::TabSize]);
+    }
+}

@@ -13,6 +13,7 @@ pub enum Cmd {
     QuickOpen,
     Palette,
     Shortcuts,
+    Settings,
     ToggleSidebar,
     ToggleAgent,
     Save,
@@ -54,7 +55,8 @@ pub enum Cmd {
 pub const COMMANDS: &[(Cmd, &str, &str, &[&str], &str)] = &[
     (Cmd::QuickOpen, "quick_open", "Go to file", &["ctrl-p"], "Find a file in the project by typing part of its name"),
     (Cmd::Palette, "command_palette", "Show all commands", &["ctrl-shift-p"], "Search every command by name and run it"),
-    (Cmd::Shortcuts, "shortcuts", "Keyboard shortcuts", &["ctrl-,", "ctrl-k ctrl-s"], "Open this list to view and change shortcuts"),
+    (Cmd::Settings, "settings", "Settings", &["ctrl-,"], "Open the settings: editor, appearance, terminal, files, code intelligence and shortcuts"),
+    (Cmd::Shortcuts, "shortcuts", "Keyboard shortcuts", &["ctrl-k ctrl-s"], "Open this list to view and change shortcuts"),
     (Cmd::ToggleSidebar, "toggle_sidebar", "Toggle sidebar", &["ctrl-b"], "Show or hide the file list on the left"),
     (Cmd::ToggleAgent, "toggle_agent", "Toggle agent panel", &["ctrl-l"], "Show or hide the AI agent panel on the right"),
     (Cmd::Save, "save", "Save file", &["ctrl-s"], "Write the open file to disk"),
@@ -349,7 +351,7 @@ mod tests {
         assert_eq!(m.lookup("ctrl-p"), Some(Cmd::CargoRun));
         // A plain ctrl-k would make the ctrl-k ctrl-s chord unreachable.
         assert_eq!(m.add(Cmd::Reveal, "ctrl-k"), [Cmd::Shortcuts]);
-        assert_eq!(m.get(Cmd::Shortcuts), ["ctrl-,"]);
+        assert!(m.get(Cmd::Shortcuts).is_empty());
         assert!(m.reset(Cmd::Shortcuts).contains(&Cmd::Reveal));
         assert!(m.is_default(Cmd::Shortcuts));
     }

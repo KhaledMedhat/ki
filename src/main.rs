@@ -6,6 +6,8 @@ mod git;
 mod intel;
 mod keymap;
 mod lsp;
+mod settings;
+mod settings_view;
 mod syntax;
 mod terminal;
 mod theme;
@@ -231,7 +233,7 @@ fn shape(window: &Window, l: &editor::Line) -> ShapedLine {
     };
     window
         .text_system()
-        .shape_line(l.display.clone(), u(CODE_SIZE), &[run], None)
+        .shape_line(l.display.clone(), u(code_size()), &[run], None)
 }
 
 /// Caret positions on a code line, measured from its layout.
@@ -341,7 +343,7 @@ struct Entry {
 
 enum Doc {
     File { path: PathBuf, buf: Buffer },
-    Shortcuts,
+    Settings,
 }
 
 struct Tab {
@@ -356,13 +358,13 @@ impl Tab {
     fn path(&self) -> Option<&Path> {
         match &self.doc {
             Doc::File { path, .. } => Some(path),
-            Doc::Shortcuts => None,
+            Doc::Settings => None,
         }
     }
     fn buf(&self) -> Option<&Buffer> {
         match &self.doc {
             Doc::File { buf, .. } => Some(buf),
-            Doc::Shortcuts => None,
+            Doc::Settings => None,
         }
     }
     fn dirty(&self) -> bool {
@@ -406,6 +408,7 @@ enum Field {
     Find,
     Replace,
     Rename,
+    Settings,
 }
 
 /// Find in files: per file, (row, byte column, line).
@@ -418,7 +421,7 @@ const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::GoToDefinition), Some(Cmd::Rename), Some(Cmd::Complete)]),
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
     ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::NewTerminal), Some(Cmd::CloseTerminal), Some(Cmd::CargoRun), None, Some(Cmd::ExternalTerminal)]),
-    ("Help", &[Some(Cmd::Shortcuts), Some(Cmd::Palette)]),
+    ("Help", &[Some(Cmd::Settings), Some(Cmd::Shortcuts), Some(Cmd::Palette)]),
 ];
 
 /// State of the Keyboard shortcuts tab.
@@ -509,6 +512,11 @@ struct Ki {
     marks: HashMap<PathBuf, (u64, Vec<(usize, git::Mark)>)>,
     /// The git status the two above belong to.
     git_seen: git::Status,
+    settings: settings::Settings,
+    /// The Settings tab: category, search text and highlighted row.
+    set_cat: settings::Cat,
+    set_query: String,
+    set_sel: usize,
 }
 
 /// A terminal tab that is not showing.
@@ -764,7 +772,10 @@ impl Ki {
                 let Ok(()) = this.update(cx, |this, cx| {
                     let Some((_, rx)) = &this.watcher else { return };
                     let paths: Vec<PathBuf> = rx.try_iter().collect();
-                    if !paths.is_empty() && this.on_disk_change(&paths) {
+                    if !paths.is_empty()
+                        && this.settings.on(settings::Key::FollowDisk)
+                        && this.on_disk_change(&paths)
+                    {
                         cx.notify();
                     }
                 }) else {
@@ -773,7 +784,7 @@ impl Ki {
             }
         })
         .detach();
-        Self {
+        let mut ki = Self {
             focus: cx.focus_handle(),
             entries: read_dir_sorted(&root, 0),
             branch: git_branch(&root),
@@ -829,7 +840,13 @@ impl Ki {
             heads: HashMap::new(),
             marks: HashMap::new(),
             git_seen: git::Status::default(),
-        }
+            settings: settings::Settings::load(),
+            set_cat: settings::Cat::Editor,
+            set_query: String::new(),
+            set_sel: 0,
+        };
+        ki.apply_all_settings();
+        ki
     }
 
     fn set_root(&mut self, root: PathBuf) {
@@ -849,6 +866,9 @@ impl Ki {
     /// Git colour of a tree row: a file's own status letter, or a dot for a folder
     /// holding changes.
     fn tree_change(&self, path: &Path, dir: bool) -> Option<(char, u32)> {
+        if !self.settings.on(settings::Key::TreeColours) {
+            return None;
+        }
         let rel = path
             .strip_prefix(&self.root)
             .ok()?
@@ -975,16 +995,13 @@ impl Ki {
         self.push_tab(title, Doc::File { path, buf });
     }
 
-    fn open_shortcuts(&mut self) {
-        match self
-            .tabs
-            .iter()
-            .position(|t| matches!(t.doc, Doc::Shortcuts))
-        {
-            Some(i) => self.active = Some(i),
-            None => self.push_tab("Keyboard shortcuts".into(), Doc::Shortcuts),
-        }
-        self.shortcuts = ShortcutsUi::default();
+    /// Width of the gutter: line numbers, or just room for git marks.
+    fn gutter_w(&self) -> Pixels {
+        u(if self.settings.on(settings::Key::LineNumbers) {
+            GUTTER_W
+        } else {
+            24.
+        })
     }
 
     fn push_tab(&mut self, title: SharedString, doc: Doc) {
@@ -1011,7 +1028,7 @@ impl Ki {
     fn buf_mut(&mut self) -> Option<&mut Buffer> {
         match &mut self.tabs[self.active?].doc {
             Doc::File { buf, .. } => Some(buf),
-            Doc::Shortcuts => None,
+            Doc::Settings => None,
         }
     }
 
@@ -1151,7 +1168,8 @@ impl Ki {
         match cmd {
             Cmd::QuickOpen => self.open_quick_open(""),
             Cmd::Palette => self.open_quick_open(">"),
-            Cmd::Shortcuts => self.open_shortcuts(),
+            Cmd::Shortcuts => self.open_settings(Some(settings::Cat::Shortcuts)),
+            Cmd::Settings => self.open_settings(None),
             Cmd::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
             Cmd::ToggleAgent => self.show_agent = !self.show_agent,
             Cmd::Save => {
@@ -1164,9 +1182,9 @@ impl Ki {
                     self.request_close(i, window, cx);
                 }
             }
-            Cmd::ZoomIn => set_zoom(zoom() + 10),
-            Cmd::ZoomOut => set_zoom(zoom().saturating_sub(10)),
-            Cmd::ZoomReset => set_zoom(100),
+            Cmd::ZoomIn => self.change_setting(settings::Key::Zoom, (zoom() + 10) as f32),
+            Cmd::ZoomOut => self.change_setting(settings::Key::Zoom, zoom() as f32 - 10.),
+            Cmd::ZoomReset => self.change_setting(settings::Key::Zoom, 100.),
             Cmd::Terminal => self.toggle_terminal(cx),
             Cmd::NewTerminal => self.term_new(cx),
             Cmd::Find => self.open_find(false),
@@ -1827,6 +1845,7 @@ impl Ki {
                     | Cmd::Palette
                     | Cmd::QuickOpen
                     | Cmd::Shortcuts
+                    | Cmd::Settings
                     | Cmd::ToggleSidebar
                     | Cmd::ZoomIn
                     | Cmd::ZoomOut
@@ -1965,7 +1984,7 @@ impl Ki {
                 .track_scroll(&self.term_scroll)
                 .size_full()
                 .font_family(CODE_FONT)
-                .text_size(u(TERM_SIZE));
+                .text_size(u(term_size()));
                 let running = sh.screen.running();
                 let footer = if sh.exited {
                     div()
@@ -2014,7 +2033,7 @@ impl Ki {
                                 .flex()
                                 .items_center()
                                 .font_family(CODE_FONT)
-                                .text_size(u(TERM_SIZE))
+                                .text_size(u(term_size()))
                                 .min_h(u(24.))
                                 .child(div().pr(u(8.)).text_color(rgba(FOCUS)).child("❯"))
                                 .child(
@@ -2190,7 +2209,7 @@ impl Ki {
             .group("term-row")
             .relative()
             .w_full()
-            .h(u(TERM_LINE))
+            .h(u(term_line()))
             .flex()
             .items_center()
             .pl(u(12.))
@@ -2214,7 +2233,7 @@ impl Ki {
                                 .top_0()
                                 .left(cw * col as f32)
                                 .w(cw)
-                                .h(u(TERM_LINE) - u(2.))
+                                .h(u(term_line()) - u(2.))
                                 .bg(rgba(0x4c9df3aa)),
                         )
                     }),
@@ -2319,6 +2338,7 @@ impl Ki {
             Field::Find => &mut self.find_query,
             Field::Replace => &mut self.find_with,
             Field::Rename => &mut self.intel.rename_to,
+            Field::Settings => &mut self.set_query,
         }
     }
 
@@ -2339,6 +2359,7 @@ impl Ki {
             Field::Find => self.find_step(1, false),
             Field::Replace => self.replace_one(),
             Field::Rename => self.do_rename(),
+            Field::Settings => self.field = None,
         }
     }
 
@@ -2362,6 +2383,14 @@ impl Ki {
         }
         let finding = matches!(f, Field::Find | Field::Replace);
         match key {
+            "escape" if f == Field::Settings && !self.set_query.is_empty() => {
+                self.set_query.clear();
+                self.set_sel = 0;
+            }
+            "down" if f == Field::Settings => {
+                self.field = None;
+                self.set_sel = 0;
+            }
             "escape" if finding => self.close_find(),
             "escape" => self.field = None,
             "backspace" => {
@@ -2507,6 +2536,8 @@ impl Ki {
             ev.keystroke.key_char.is_none() || m.control || m.alt
         } else if self.on_shortcuts_tab() {
             self.shortcuts_key(ev.keystroke.key.as_str())
+        } else if self.on_settings_tab() {
+            self.settings_key(ev.keystroke.key.as_str())
         } else {
             self.editor_key(ev)
         };
@@ -2701,8 +2732,9 @@ impl Ki {
     // ---------- keyboard shortcuts tab ----------
 
     fn on_shortcuts_tab(&self) -> bool {
-        self.active_tab()
-            .is_some_and(|t| matches!(t.doc, Doc::Shortcuts))
+        self.on_settings_tab()
+            && self.set_cat == settings::Cat::Shortcuts
+            && self.set_query.trim().is_empty()
     }
 
     fn shortcuts_key(&mut self, key: &str) -> bool {
@@ -2809,7 +2841,7 @@ impl Ki {
     fn code_pos(&self, row: usize, x: Pixels, window: &Window) -> Option<Pos> {
         let t = self.active_tab()?;
         let l = t.buf()?.lines.get(row)?;
-        let x = (x - self.code_bounds.get().origin.x - u(GUTTER_W) + t.hscroll).max(px(0.));
+        let x = (x - self.code_bounds.get().origin.x - self.gutter_w() + t.hscroll).max(px(0.));
         Some(Pos::new(row, l.col_at_dbyte(caret(window, l).index_at(x))))
     }
 
@@ -2852,7 +2884,7 @@ impl Ki {
 
     /// Width of the code area right of the gutter.
     fn code_view_w(&self) -> Pixels {
-        self.code_bounds.get().size.width - u(GUTTER_W)
+        self.code_bounds.get().size.width - self.gutter_w()
     }
 
     /// Sets the horizontal scroll, kept between 0 and the widest line.
@@ -2871,10 +2903,10 @@ impl Ki {
                     return cw * l.width as f32;
                 }
                 match l.measured.get() {
-                    Some((z, w)) if z == zoom() => px(w),
+                    Some((z, w)) if z == layout_key() => px(w),
                     _ => {
                         let w = shape(window, l).width;
-                        l.measured.set(Some((zoom(), f32::from(w))));
+                        l.measured.set(Some((layout_key(), f32::from(w))));
                         w
                     }
                 }
@@ -2886,7 +2918,7 @@ impl Ki {
 
     /// Shift + wheel, or a sideways trackpad swipe, scrolls sideways.
     fn code_wheel(&mut self, ev: &ScrollEvent, window: &Window) -> bool {
-        let d = ev.delta.pixel_delta(u(CODE_LINE));
+        let d = ev.delta.pixel_delta(u(code_line()));
         let dx = if d.x != px(0.) {
             d.x
         } else if ev.modifiers.shift {
@@ -2941,7 +2973,7 @@ impl Ki {
                         cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             if ev.click_count >= 2 {
-                                this.sidebar_w = SIDEBAR_W;
+                                this.change_setting(settings::Key::SidebarWidth, SIDEBAR_W);
                                 this.side_drag = None;
                             } else {
                                 this.side_drag = Some((ev.position.x, this.sidebar_w));
@@ -3112,7 +3144,7 @@ impl Ki {
                         if t.path().is_some() {
                             file_icon(&t.title)
                         } else {
-                            "keyboard"
+                            "settings"
                         },
                         TEXT_3,
                     ))
@@ -3334,9 +3366,9 @@ impl Ki {
             })
             .child(
                 icon_button("top-settings", "settings")
-                    .tooltip(tip("Keyboard shortcuts", self.keys(Cmd::Shortcuts)))
+                    .tooltip(tip("Settings", self.keys(Cmd::Settings)))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_shortcuts();
+                        this.open_settings(None);
                         cx.notify();
                     })),
             )
@@ -3361,6 +3393,7 @@ impl Ki {
             Field::Find => self.find_query.clone(),
             Field::Replace => self.find_with.clone(),
             Field::Rename => self.intel.rename_to.clone(),
+            Field::Settings => self.set_query.clone(),
         };
         let empty = value.is_empty();
         div()
@@ -4189,12 +4222,16 @@ impl Ki {
                     cx.processor(|this, range: Range<usize>, window, cx| {
                         let t = this.active_tab().unwrap();
                         let b = t.buf().unwrap();
-                        let (cw, gw, h) = (this.cw, u(GUTTER_W), t.hscroll);
+                        let (cw, gw, h) = (this.cw, this.gutter_w(), t.hscroll);
                         let sel = b.sel();
                         // ponytail: finds every match on each paint; cache per edit if big files lag.
                         let diags = this.row_diags(&range);
+                        let current_line = this.settings.on(settings::Key::CurrentLine);
+                        let numbers = this.settings.on(settings::Key::LineNumbers);
+                        let gutter_marks = this.settings.on(settings::Key::GitGutter);
                         let marks: Vec<(usize, git::Mark)> = t
                             .path()
+                            .filter(|_| gutter_marks)
                             .and_then(|p| this.marks.get(p))
                             .map_or(vec![], |m| {
                                 m.1.iter()
@@ -4292,7 +4329,7 @@ impl Ki {
                                         |d, card| {
                                             let x = caret(window, l).x(l.dbyte(b.cur.col));
                                             d.child(
-                                                div().absolute().left(x).top(u(CODE_LINE)).child(
+                                                div().absolute().left(x).top(u(code_line())).child(
                                                     deferred(
                                                         anchored().snap_to_window().child(card),
                                                     )
@@ -4304,7 +4341,7 @@ impl Ki {
                                     .when_some(this.hover_card(ix), |d, (p, card)| {
                                         let x = caret(window, l).x(l.dbyte(p.col));
                                         d.child(
-                                            div().absolute().left(x).top(u(CODE_LINE)).child(
+                                            div().absolute().left(x).top(u(code_line())).child(
                                                 deferred(anchored().snap_to_window().child(card))
                                                     .with_priority(2),
                                             ),
@@ -4337,11 +4374,13 @@ impl Ki {
                                 div()
                                     .id(ix)
                                     .w_full()
-                                    .h(u(CODE_LINE))
+                                    .h(u(code_line()))
                                     .flex()
                                     .whitespace_nowrap()
                                     .cursor_text()
-                                    .when(on && sel.is_none(), |d| d.bg(rgba(CODE_ROW)))
+                                    .when(on && sel.is_none() && current_line, |d| {
+                                        d.bg(rgba(CODE_ROW))
+                                    })
                                     .child(
                                         div()
                                             .relative()
@@ -4372,7 +4411,7 @@ impl Ki {
                                             .items_center()
                                             .justify_end()
                                             .text_color(rgba(if on { TEXT_2 } else { GUTTER }))
-                                            .child((ix + 1).to_string()),
+                                            .when(numbers, |d| d.child((ix + 1).to_string())),
                                     )
                                     .child(div().relative().flex_1().overflow_hidden().child(text))
                                     .on_mouse_down(
@@ -4402,7 +4441,7 @@ impl Ki {
                 .flex_1()
                 .pt(u(10.))
                 .font_family(CODE_FONT)
-                .text_size(u(CODE_SIZE))
+                .text_size(u(code_size()))
                 .text_color(rgba(CODE)),
             )
             .child(
@@ -4871,7 +4910,7 @@ impl Ki {
     fn main_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.active_tab().map(|t| &t.doc) {
             Some(Doc::File { .. }) => self.code_view(cx),
-            Some(Doc::Shortcuts) => self.shortcuts_view(cx),
+            Some(Doc::Settings) => self.settings_view(cx),
             None => self.empty_state(),
         };
         div()
@@ -5435,9 +5474,9 @@ impl EntityInputHandler for Ki {
         let origin = self.code_bounds.get().origin;
         let scrolled = t.scroll.0.borrow().base_handle.offset().y;
         let l = &b.lines[p.row];
-        let x = origin.x + u(GUTTER_W) + caret(window, l).x(l.dbyte(p.col)) - t.hscroll;
-        let y = origin.y + u(10.) + u(CODE_LINE) * p.row as f32 + scrolled;
-        Some(Bounds::new(point(x, y), size(self.cw, u(CODE_LINE))))
+        let x = origin.x + self.gutter_w() + caret(window, l).x(l.dbyte(p.col)) - t.hscroll;
+        let y = origin.y + u(10.) + u(code_line()) * p.row as f32 + scrolled;
+        Some(Bounds::new(point(x, y), size(self.cw, u(code_line()))))
     }
 
     fn character_index_for_point(
@@ -5455,10 +5494,10 @@ impl Render for Ki {
         let ts = window.text_system();
         let code_font = ts.resolve_font(&font(CODE_FONT));
         self.cw = ts
-            .advance(code_font, u(CODE_SIZE), 'm')
+            .advance(code_font, u(code_size()), 'm')
             .map_or(u(8.4), |s| s.width);
         self.term_cw = ts
-            .advance(code_font, u(TERM_SIZE), 'm')
+            .advance(code_font, u(term_size()), 'm')
             .map_or(u(7.8), |s| s.width);
         // Keep the shell's size in step with the panel (as last painted).
         let b = self.term_bounds.get();
@@ -5466,7 +5505,7 @@ impl Render for Ki {
             && b.size.width > px(0.)
         {
             let cols = f32::from((b.size.width - u(26.)) / self.term_cw) as usize;
-            let lines = f32::from((b.size.height - u(4.)) / u(TERM_LINE)) as usize;
+            let lines = f32::from((b.size.height - u(4.)) / u(term_line())) as usize;
             s.resize(cols.max(20), lines.max(3));
         }
         if std::mem::take(&mut self.reveal_h) {
@@ -5485,7 +5524,9 @@ impl Render for Ki {
                 cx.listener(|this, _, _, _| {
                     this.dragging = false;
                     this.term_drag = None;
-                    this.side_drag = None;
+                    if this.side_drag.take().is_some() {
+                        this.change_setting(settings::Key::SidebarWidth, this.sidebar_w);
+                    }
                 }),
             )
             .relative()
