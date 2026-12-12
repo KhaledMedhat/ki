@@ -36,6 +36,10 @@ pub const CLOSE_HOVER: u32 = 0xe81123ff;
 pub const GIT_ADDED: u32 = 0x81b88bff;
 pub const GIT_MODIFIED: u32 = 0xe2c08dff;
 pub const GIT_DELETED: u32 = 0xe5756bff;
+// Side-by-side diff: removed and added lines, and the blank side of an unpaired line.
+pub const DIFF_DEL: u32 = 0xe5756b26;
+pub const DIFF_ADD: u32 = 0x81b88b22;
+pub const DIFF_GAP: u32 = 0xffffff06;
 pub const DIAG_ERROR: u32 = 0xf14c4cff;
 pub const DIAG_WARN: u32 = 0xb8aa6cff;
 /// Laid over unused code to grey it out.

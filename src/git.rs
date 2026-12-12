@@ -1,5 +1,6 @@
 //! Source control through the git command line, run in the project folder.
 
+use std::ops::Range;
 use std::path::Path;
 use std::process::Command;
 
@@ -138,10 +139,15 @@ fn web_url(remote: &str) -> String {
     }
 }
 
+/// The file `rel` (relative to the project) as of the last commit.
+pub fn head_text(root: &Path, rel: &Path) -> Option<String> {
+    let spec = format!("HEAD:{}", rel.to_string_lossy().replace('\\', "/"));
+    git(root, &["show", &spec]).ok()
+}
+
 /// The file `rel` (relative to the project) as of the last commit, as lines.
 pub fn head_lines(root: &Path, rel: &Path) -> Option<Vec<String>> {
-    let spec = format!("HEAD:{}", rel.to_string_lossy().replace('\\', "/"));
-    let text = git(root, &["show", &spec]).ok()?;
+    let text = head_text(root, rel)?;
     // The editor keeps the final newline aside, not as an empty last line.
     let text = text.strip_suffix('\n').unwrap_or(&text);
     Some(
@@ -159,28 +165,33 @@ pub enum Mark {
     Deleted,
 }
 
-/// Gutter marks for `now` against `base`: (row in `now`, mark).
-pub fn line_marks(base: &[String], now: &[&str]) -> Vec<(usize, Mark)> {
+/// A changed region: lines `base` of the old text became lines `now` (either may be empty).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hunk {
+    pub base: Range<usize>,
+    pub now: Range<usize>,
+}
+
+/// The changed regions between `base` and `now`, in order.
+pub fn hunks<A: AsRef<str>, B: AsRef<str>>(base: &[A], now: &[B]) -> Vec<Hunk> {
+    let eq = |i: usize, j: usize| base[i].as_ref() == now[j].as_ref();
     // Same start and end are common; only the middle needs a real diff.
-    let pre = base.iter().zip(now).take_while(|(a, b)| a == *b).count();
+    let pre = (0..base.len().min(now.len())).take_while(|&i| eq(i, i)).count();
     let max_suf = base.len().min(now.len()) - pre;
-    let suf = base
-        .iter()
-        .rev()
-        .zip(now.iter().rev())
-        .take(max_suf)
-        .take_while(|(a, b)| a == *b)
+    let suf = (0..max_suf)
+        .take_while(|&k| eq(base.len() - 1 - k, now.len() - 1 - k))
         .count();
-    let (b, n) = (&base[pre..base.len() - suf], &now[pre..now.len() - suf]);
+    let (bl, nl) = (base.len() - suf - pre, now.len() - suf - pre);
+    let eqm = |i: usize, j: usize| eq(pre + i, pre + j);
     // Matched (base, now) index pairs in the middle, by longest common subsequence.
     // ponytail: O(n·m) table, capped; past the cap the whole middle counts as changed.
     let mut pairs = vec![];
-    if b.len() * n.len() <= 4_000_000 {
-        let w = n.len() + 1;
-        let mut t = vec![0u32; (b.len() + 1) * w];
-        for i in (0..b.len()).rev() {
-            for j in (0..n.len()).rev() {
-                t[i * w + j] = if b[i] == n[j] {
+    if bl * nl <= 4_000_000 {
+        let w = nl + 1;
+        let mut t = vec![0u32; (bl + 1) * w];
+        for i in (0..bl).rev() {
+            for j in (0..nl).rev() {
+                t[i * w + j] = if eqm(i, j) {
                     t[(i + 1) * w + j + 1] + 1
                 } else {
                     t[(i + 1) * w + j].max(t[i * w + j + 1])
@@ -188,8 +199,8 @@ pub fn line_marks(base: &[String], now: &[&str]) -> Vec<(usize, Mark)> {
             }
         }
         let (mut i, mut j) = (0, 0);
-        while i < b.len() && j < n.len() {
-            if b[i] == n[j] {
+        while i < bl && j < nl {
+            if eqm(i, j) {
                 pairs.push((i, j));
                 (i, j) = (i + 1, j + 1);
             } else if t[(i + 1) * w + j] >= t[i * w + j + 1] {
@@ -199,23 +210,126 @@ pub fn line_marks(base: &[String], now: &[&str]) -> Vec<(usize, Mark)> {
             }
         }
     }
-    pairs.push((b.len(), n.len()));
+    pairs.push((bl, nl));
     let mut out = vec![];
     let (mut bi, mut ni) = (0, 0);
     for (pb, pn) in pairs {
-        let (gone, new) = (pb - bi, pn - ni);
-        let kind = if gone == 0 {
-            Mark::Added
-        } else {
-            Mark::Modified
-        };
-        out.extend((ni..pn).map(|r| (pre + r, kind)));
-        if new == 0 && gone > 0 {
-            out.push(((pre + ni).saturating_sub(1), Mark::Deleted));
+        if pb > bi || pn > ni {
+            out.push(Hunk {
+                base: pre + bi..pre + pb,
+                now: pre + ni..pre + pn,
+            });
         }
         (bi, ni) = (pb + 1, pn + 1);
     }
     out
+}
+
+/// Gutter marks for `now` against `base`: (row in `now`, mark).
+pub fn line_marks(base: &[String], now: &[&str]) -> Vec<(usize, Mark)> {
+    let mut out = vec![];
+    for h in hunks(base, now) {
+        if h.now.is_empty() {
+            out.push((h.now.start.saturating_sub(1), Mark::Deleted));
+        } else {
+            let kind = if h.base.is_empty() { Mark::Added } else { Mark::Modified };
+            out.extend(h.now.map(|r| (r, kind)));
+        }
+    }
+    out
+}
+
+/// The hunk a gutter mark on `row` stands for.
+pub fn hunk_at(hunks: &[Hunk], row: usize) -> Option<&Hunk> {
+    hunks.iter().find(|h| {
+        h.now.contains(&row) || (h.now.is_empty() && h.now.start.saturating_sub(1) == row)
+    })
+}
+
+/// Rows of a side-by-side diff: (old line, new line); None leaves that side blank.
+pub fn side_by_side(base_len: usize, now_len: usize, hunks: &[Hunk]) -> Vec<(Option<usize>, Option<usize>)> {
+    let mut rows = vec![];
+    let (mut b, mut n) = (0, 0);
+    for h in hunks.iter().chain([&Hunk { base: base_len..base_len, now: now_len..now_len }]) {
+        while b < h.base.start && n < h.now.start {
+            rows.push((Some(b), Some(n)));
+            (b, n) = (b + 1, n + 1);
+        }
+        let (gone, new) = (h.base.len(), h.now.len());
+        for k in 0..gone.max(new) {
+            rows.push(((k < gone).then(|| h.base.start + k), (k < new).then(|| h.now.start + k)));
+        }
+        (b, n) = (h.base.end, h.now.end);
+    }
+    rows
+}
+
+/// Stages just the change at `h` (a hunk of HEAD against `now`, as the gutter shows it):
+/// the matching hunks of the index against `now` go in as a zero-context patch.
+pub fn stage_hunk(root: &Path, rel: &str, now: &[&str], h: &Hunk) -> Result<(), String> {
+    let Ok(text) = git(root, &["show", &format!(":{rel}")]) else {
+        return stage(root, rel); // not in the index yet: the whole file
+    };
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let idx: Vec<&str> = text
+        .strip_suffix('\n')
+        .unwrap_or(&text)
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let touches = |a: &Range<usize>, b: &Range<usize>| {
+        (a.start < b.end && b.start < a.end)
+            || ((a.is_empty() || b.is_empty()) && a.start <= b.end && b.start <= a.end)
+    };
+    let mine: Vec<Hunk> = hunks(&idx, now).into_iter().filter(|x| touches(&x.now, &h.now)).collect();
+    if mine.is_empty() {
+        return Err("That change is already staged".into());
+    }
+    let start = |r: &Range<usize>| if r.is_empty() { r.start } else { r.start + 1 };
+    let mut p = format!("diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n");
+    // Bottom first, so each hunk's place in the index is still where git expects it.
+    for x in mine.iter().rev() {
+        p.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            start(&x.base),
+            x.base.len(),
+            if x.now.is_empty() { x.base.start } else { x.base.start + 1 },
+            x.now.len()
+        ));
+        for l in &idx[x.base.clone()] {
+            p.push_str(&format!("-{l}{nl}"));
+        }
+        for l in &now[x.now.clone()] {
+            p.push_str(&format!("+{l}{nl}"));
+        }
+    }
+    let file = std::env::temp_dir().join(format!("ki-hunk-{}.patch", std::process::id()));
+    std::fs::write(&file, p).map_err(|e| e.to_string())?;
+    let f = file.to_string_lossy().into_owned();
+    let r = git(root, &["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", &f]).map(drop);
+    let _ = std::fs::remove_file(file);
+    r
+}
+
+/// Local branches, the current one first.
+pub fn branches(root: &Path) -> Vec<String> {
+    let out = git(root, &["branch", "--format=%(HEAD)%(refname:short)"]).unwrap_or_default();
+    let mut v: Vec<(bool, String)> = out
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| (l.starts_with('*'), l[1..].trim().to_string()))
+        .collect();
+    v.sort_by_key(|b| !b.0);
+    v.into_iter().map(|b| b.1).collect()
+}
+
+/// Switches to branch `name`, making it first when `create`.
+pub fn switch(root: &Path, name: &str, create: bool) -> Result<(), String> {
+    if create {
+        git(root, &["switch", "-c", name]).map(drop)
+    } else {
+        git(root, &["switch", name]).map(drop)
+    }
 }
 
 #[cfg(test)]
@@ -256,6 +370,59 @@ mod tests {
             web_url("https://github.com/me/ki.git"),
             "https://github.com/me/ki"
         );
+    }
+
+    #[test]
+    fn hunks_and_side_by_side_rows() {
+        let base = ["a", "b", "c", "d"];
+        let now = ["a", "B", "c", "x", "d", "e"];
+        let h = hunks(&base, &now);
+        assert_eq!(
+            h,
+            vec![
+                Hunk { base: 1..2, now: 1..2 },
+                Hunk { base: 3..3, now: 3..4 },
+                Hunk { base: 4..4, now: 5..6 },
+            ]
+        );
+        assert_eq!(hunk_at(&h, 3), Some(&h[1]));
+        assert_eq!(hunk_at(&h, 2), None);
+        let rows = side_by_side(4, 6, &h);
+        assert_eq!(
+            rows,
+            vec![
+                (Some(0), Some(0)),
+                (Some(1), Some(1)),
+                (Some(2), Some(2)),
+                (None, Some(3)),
+                (Some(3), Some(4)),
+                (None, Some(5)),
+            ]
+        );
+        assert_eq!(side_by_side(2, 0, &hunks(&["a", "b"], &[] as &[&str])), vec![(Some(0), None), (Some(1), None)]);
+    }
+
+    #[test]
+    fn stages_one_hunk_only() {
+        let root = std::env::temp_dir().join(format!("ki-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let run = |a: &[&str]| git(&root, a).unwrap();
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        std::fs::write(root.join("f.txt"), "a\nb\nc\nd\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "one"]);
+        let base = head_lines(&root, Path::new("f.txt")).unwrap();
+        let now = ["a", "B", "c", "x", "d", "y"];
+        let h = hunks(&base, &now);
+        stage_hunk(&root, "f.txt", &now, &h[2]).unwrap(); // the line added at the end
+        assert_eq!(run(&["show", ":f.txt"]), "a\nb\nc\nd\ny\n");
+        stage_hunk(&root, "f.txt", &now, &h[0]).unwrap(); // the index has moved on: still fits
+        assert_eq!(run(&["show", ":f.txt"]), "a\nB\nc\nd\ny\n");
+        assert!(stage_hunk(&root, "f.txt", &now, &h[0]).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

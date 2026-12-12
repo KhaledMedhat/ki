@@ -472,6 +472,13 @@ struct Entry {
 enum Doc {
     File { path: PathBuf, buf: Buffer },
     Settings,
+    /// A file as of the last commit beside how it is now: `rows` pair their lines.
+    Diff {
+        rel: String,
+        old: Buffer,
+        new: Buffer,
+        rows: Vec<(Option<usize>, Option<usize>)>,
+    },
 }
 
 /// Rows on screen when word wrap is on, for the file and width they were laid out for:
@@ -497,13 +504,13 @@ impl Tab {
     fn path(&self) -> Option<&Path> {
         match &self.doc {
             Doc::File { path, .. } => Some(path),
-            Doc::Settings => None,
+            _ => None,
         }
     }
     fn buf(&self) -> Option<&Buffer> {
         match &self.doc {
             Doc::File { buf, .. } => Some(buf),
-            Doc::Settings => None,
+            _ => None,
         }
     }
     fn dirty(&self) -> bool {
@@ -615,6 +622,10 @@ struct Ki {
     active_left: bool,
     split_bounds: Rc<Cell<Bounds<Pixels>>>,
     split_wrap: Wrap,
+    /// The gutter row whose git change card is open, in the focused file.
+    hunk_card: Option<usize>,
+    /// Local branches, read when the branch picker opens.
+    branch_list: Vec<String>,
     /// First press of a chord, waiting for the second.
     pending_chord: Option<String>,
     panel: Panel,
@@ -1076,6 +1087,8 @@ impl Ki {
             active_left: true,
             split_bounds: Rc::default(),
             split_wrap: Wrap::default(),
+            hunk_card: None,
+            branch_list: vec![],
             panel: Panel::Files,
             field: None,
             query: String::new(),
@@ -1410,7 +1423,7 @@ impl Ki {
     fn buf_mut(&mut self) -> Option<&mut Buffer> {
         match &mut self.tabs[self.active?].doc {
             Doc::File { buf, .. } => Some(buf),
-            Doc::Settings => None,
+            _ => None,
         }
     }
 
@@ -1522,10 +1535,279 @@ impl Ki {
         }
     }
 
+    /// Opens (or refreshes) the side-by-side changes of `rel` since the last commit.
+    fn open_diff(&mut self, rel: &str) {
+        let full = self.root.join(rel);
+        let lang = syntax::for_path(&full);
+        let old_t = git::head_text(&self.root, Path::new(rel)).unwrap_or_default();
+        let new_t = std::fs::read_to_string(&full).unwrap_or_default();
+        let (old, new) = (Buffer::from_text(&old_t, lang), Buffer::from_text(&new_t, lang));
+        let lines = |t: &str, b: &Buffer| -> Vec<String> {
+            if t.is_empty() {
+                vec![] // no file on that side, not one empty line
+            } else {
+                b.lines.iter().map(|l| l.text.to_string()).collect()
+            }
+        };
+        let (a, b) = (lines(&old_t, &old), lines(&new_t, &new));
+        let rows = git::side_by_side(a.len(), b.len(), &git::hunks(&a, &b));
+        let doc = Doc::Diff { rel: rel.to_string(), old, new, rows };
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        match self
+            .tabs
+            .iter()
+            .position(|t| matches!(&t.doc, Doc::Diff { rel: r, .. } if r == rel))
+        {
+            Some(i) => {
+                self.tabs[i].doc = doc;
+                self.show_tab(i);
+            }
+            None => self.push_tab(format!("{name} (changes)").into(), doc),
+        }
+    }
+
+    /// Side by side: the last commit on the left, the file now on the right.
+    fn diff_view(&self, ti: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Doc::Diff { rows, .. } = &self.tabs[ti].doc else {
+            return div().into_any_element();
+        };
+        if rows.is_empty() {
+            return note("git-compare", "No changes", "This file is the same as in the last commit.")
+                .into_any_element();
+        }
+        uniform_list(
+            "diff",
+            rows.len(),
+            cx.processor(move |this, range: Range<usize>, _, _| {
+                let Some(Doc::Diff { old, new, rows, .. }) = this.tabs.get(ti).map(|t| &t.doc) else {
+                    return vec![];
+                };
+                range
+                    .map(|i| {
+                        let (a, b) = rows[i];
+                        let same = a.zip(b).is_some_and(|(a, b)| old.lines[a].text == new.lines[b].text);
+                        let side = |line: Option<usize>, buf: &Buffer, tint: u32| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .overflow_hidden()
+                                .when(!same && line.is_some(), |d| d.bg(rgba(tint)))
+                                .when(line.is_none(), |d| d.bg(rgba(DIFF_GAP)))
+                                .child(
+                                    div()
+                                        .w(u(52.))
+                                        .flex_none()
+                                        .flex()
+                                        .justify_end()
+                                        .pr(u(14.))
+                                        .text_color(rgba(GUTTER))
+                                        .children(line.map(|l| (l + 1).to_string())),
+                                )
+                                .children(line.map(|l| {
+                                    StyledText::new(buf.lines[l].display.clone())
+                                        .with_highlights(buf.lines[l].highlights.clone())
+                                }))
+                        };
+                        div()
+                            .id(i)
+                            .h(u(code_line()))
+                            .flex()
+                            .whitespace_nowrap()
+                            .child(side(a, old, DIFF_DEL))
+                            .child(div().w(px(1.)).flex_none().bg(rgba(LINE)))
+                            .child(side(b, new, DIFF_ADD))
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.tabs[ti].scroll)
+        .flex_1()
+        .pt(u(10.))
+        .font_family(CODE_FONT)
+        .text_size(u(code_size()))
+        .text_color(rgba(CODE))
+        .into_any_element()
+    }
+
+    /// The git change behind a gutter mark on `row` of the focused file, and its old lines.
+    fn hunk_at(&self, row: usize) -> Option<(git::Hunk, Vec<String>)> {
+        let t = self.active_tab()?;
+        let (path, b) = (t.path()?, t.buf()?);
+        let head = self.heads.get(path)?.as_ref()?;
+        let now: Vec<&str> = b.lines.iter().map(|l| &*l.text).collect();
+        let hunks = git::hunks(head, &now);
+        let h = git::hunk_at(&hunks, row)?.clone();
+        let old = head[h.base.clone()].to_vec();
+        Some((h, old))
+    }
+
+    /// Puts the change at gutter row `row` back to how it was in the last commit.
+    fn revert_hunk(&mut self, row: usize) {
+        let Some((h, old)) = self.hunk_at(row) else { return };
+        let Some(b) = self.buf_mut() else { return };
+        let n = b.lines.len();
+        let end_of = |b: &Buffer, r: usize| Pos::new(r, b.lines[r].text.chars().count());
+        let (a, z, text) = if h.now.end < n {
+            let t: String = old.iter().map(|l| format!("{l}\n")).collect();
+            (Pos::new(h.now.start, 0), Pos::new(h.now.end, 0), t)
+        } else if h.now.start > 0 {
+            // The change runs to the end of the file: take the newline before it too.
+            let t: String = old.iter().map(|l| format!("\n{l}")).collect();
+            (end_of(b, h.now.start - 1), end_of(b, n - 1), t)
+        } else {
+            (Pos::new(0, 0), end_of(b, n - 1), old.join("\n"))
+        };
+        b.replace_text(a, z, &text);
+        self.hunk_card = None;
+        self.reveal_cursor();
+    }
+
+    /// Stages only the change at gutter row `row`.
+    fn stage_hunk(&mut self, row: usize) {
+        let Some((h, _)) = self.hunk_at(row) else { return };
+        let Some(t) = self.active_tab() else { return };
+        let (Some(path), Some(b)) = (t.path(), t.buf()) else { return };
+        let Ok(rel) = path.strip_prefix(&self.root) else { return };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let now: Vec<&str> = b.lines.iter().map(|l| &*l.text).collect();
+        let r = git::stage_hunk(&self.root, &rel, &now, &h);
+        if r.is_ok() {
+            self.status = Some("Change staged".into());
+        }
+        self.git_do(r);
+        self.hunk_card = None;
+    }
+
+    /// The card a git gutter mark opens: the old lines, Revert and Stage.
+    fn hunk_view(&self, row: usize, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let (h, old) = self.hunk_at(row)?;
+        let shown = old.len().min(12);
+        Some(
+            div()
+                .id("hunk-card")
+                .occlude()
+                .w(u(520.))
+                .flex()
+                .flex_col()
+                .rounded(u(R_ROW))
+                .bg(rgba(RAISED))
+                .border_1()
+                .border_color(rgba(LINE))
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .h(u(34.))
+                        .px(u(10.))
+                        .flex()
+                        .items_center()
+                        .gap(u(6.))
+                        .border_b_1()
+                        .border_color(rgba(LINE))
+                        .font_family(UI_FONT)
+                        .text_size(u(SMALL_SIZE))
+                        .text_color(rgba(TEXT_2))
+                        .child(div().flex_1().child(match (h.base.len(), h.now.len()) {
+                            (0, n) => format!("{n} line{} added", if n == 1 { "" } else { "s" }),
+                            (o, 0) => format!("{o} line{} removed", if o == 1 { "" } else { "s" }),
+                            (o, _) => format!("Changed; was {o} line{}", if o == 1 { "" } else { "s" }),
+                        }))
+                        .child(
+                            pill_button("hunk-revert", "Revert", true)
+                                .h(u(24.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.revert_hunk(row);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            pill_button("hunk-stage", "Stage", true)
+                                .h(u(24.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.stage_hunk(row);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            icon_button("hunk-close", "x").on_click(cx.listener(|this, _, _, cx| {
+                                this.hunk_card = None;
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .when(!old.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .py(u(4.))
+                            .bg(rgba(DIFF_DEL))
+                            .children(old[..shown].iter().map(|l| {
+                                div()
+                                    .h(u(code_line()))
+                                    .px(u(10.))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(l.replace('\t', "    "))
+                            }))
+                            .when(old.len() > shown, |d| {
+                                d.child(
+                                    div()
+                                        .px(u(10.))
+                                        .text_color(rgba(TEXT_3))
+                                        .child(format!("… {} more", old.len() - shown)),
+                                )
+                            }),
+                    )
+                }),
+        )
+    }
+
+    /// The branch picker: quick open listing branches.
+    fn open_branches(&mut self) {
+        if !self.git.repo {
+            self.status = Some("This folder is not a git repository".into());
+            return;
+        }
+        self.branch_list = git::branches(&self.root);
+        self.popover = Popover::QuickOpen { query: "~".into(), sel: 0 };
+    }
+
+    /// Branches matching `q`, and (name, true) to make a new one when no branch has that name.
+    fn branch_results(&self, q: &str) -> Vec<(String, bool)> {
+        let q = q.trim().replace(' ', "-");
+        let lower = q.to_lowercase();
+        let mut v: Vec<(String, bool)> = self
+            .branch_list
+            .iter()
+            .filter(|b| b.to_lowercase().contains(&lower))
+            .map(|b| (b.clone(), false))
+            .collect();
+        if !q.is_empty() && !self.branch_list.contains(&q) {
+            v.push((q, true));
+        }
+        v
+    }
+
+    fn choose_branch(&mut self, name: &str, create: bool) {
+        self.popover = Popover::None;
+        match git::switch(&self.root, name, create) {
+            Ok(()) => {
+                self.status = Some(format!("On branch {name}").into());
+                self.branch = git_branch(&self.root);
+                self.heads.clear();
+                self.marks.clear();
+                self.git = git::status(&self.root);
+            }
+            Err(e) => self.status = Some(e.into()),
+        }
+    }
+
     /// One editor pane: the code (or a stand-in for a tab only the focused pane draws).
     fn pane(&self, ti: usize, cx: &mut Context<Self>) -> AnyElement {
         let body = match &self.tabs[ti].doc {
             Doc::File { .. } => self.code_view(ti, cx),
+            Doc::Diff { .. } => self.diff_view(ti, cx),
             Doc::Settings if self.active == Some(ti) => self.settings_view(cx),
             Doc::Settings => div()
                 .id(("pane", ti))
@@ -1738,6 +2020,7 @@ impl Ki {
             Cmd::Shortcuts => self.open_settings(Some(settings::Cat::Shortcuts)),
             Cmd::Settings => self.open_settings(None),
             Cmd::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
+            Cmd::SwitchBranch => self.open_branches(),
             Cmd::SplitEditor => {
                 if self.split.take().is_none() {
                     match self.active {
@@ -3361,6 +3644,9 @@ impl Ki {
             Popover::QuickOpen { query, .. } if is_symbol_query(query) => {
                 self.symbol_results(query).len()
             }
+            Popover::QuickOpen { query, .. } if query.starts_with('~') => {
+                self.branch_results(&query[1..]).len()
+            }
             Popover::QuickOpen { query, .. } => match query.strip_prefix('>') {
                 Some(q) => self.palette_results(q).len(),
                 None => self.quick_open_results(query).len(),
@@ -3406,6 +3692,11 @@ impl Ki {
                 Popover::QuickOpen { query, .. } if is_symbol_query(query) => {
                     if let Some((s, _)) = self.symbol_results(query).get(i) {
                         self.go_to_symbol(*s);
+                    }
+                }
+                Popover::QuickOpen { query, .. } if query.starts_with('~') => {
+                    if let Some((b, create)) = self.branch_results(&query[1..]).into_iter().nth(i) {
+                        self.choose_branch(&b, create);
                     }
                 }
                 Popover::QuickOpen { query, .. } if query.starts_with('>') => {
@@ -3622,6 +3913,7 @@ impl Ki {
         let Some(p) = self.code_pos(row, ev.position.x + dx, window) else {
             return;
         };
+        self.hunk_card = None;
         let b = self.buf_mut().unwrap();
         if ev.modifiers.alt && ev.click_count == 1 {
             b.add_caret(p);
@@ -3835,9 +4127,9 @@ impl Ki {
                         .hover(|s| s.text_color(rgba(TEXT)))
                         .child(icon_sized("git-branch", TEXT_3, 14.))
                         .child(clip(b))
-                        .tooltip(tip("Source control", self.keys(Cmd::ShowGit)))
+                        .tooltip(tip("Switch branch", None))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_panel(Panel::Git);
+                            this.open_branches();
                             cx.notify();
                         })),
                 )
@@ -4464,11 +4756,38 @@ impl Ki {
                                 .child(letter.to_string()),
                         )
                         .when(letter != 'D', |d| {
-                            d.on_click(cx.listener(move |this, _, _, cx| {
-                                this.open(full.clone());
+                            d.child(
+                                div()
+                                    .id(ElementId::NamedInteger(
+                                        if is_staged { "open-s" } else { "open-c" }.into(),
+                                        i as u64,
+                                    ))
+                                    .size(u(22.))
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(u(6.))
+                                    .invisible()
+                                    .group_hover("git-row", |s| s.visible())
+                                    .hover(|s| s.bg(rgba(SELECT)))
+                                    .tooltip(tip("Open file", None))
+                                    .child(icon_sized("file", TEXT_2, 14.))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open(full.clone());
+                                        this.field = None;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .on_click({
+                            let rel = c.path.clone();
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_diff(&rel);
                                 this.field = None;
                                 cx.notify();
-                            }))
+                            })
                         })
                         .into_any_element()
                 })
@@ -4487,7 +4806,20 @@ impl Ki {
                 .text_size(u(SMALL_SIZE))
                 .text_color(rgba(TEXT_2))
                 .child(icon_sized("git-branch", TEXT_2, 14.))
-                .child(clip(self.branch.clone().unwrap_or_else(|| "No branch".into())).flex_1())
+                .child(
+                    div()
+                        .id("panel-branch")
+                        .flex_1()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(rgba(TEXT)))
+                        .tooltip(tip("Switch branch", None))
+                        .child(clip(self.branch.clone().unwrap_or_else(|| "No branch".into())))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_branches();
+                            cx.notify();
+                        })),
+                )
                 .when(ahead > 0, |d| {
                     d.child(
                         pill_button("git-push", format!("Push {ahead}"), true)
@@ -5255,6 +5587,19 @@ impl Ki {
                                         },
                                     )
                                     .when_some(
+                                        (focused && first && this.hunk_card == Some(ix))
+                                            .then(|| this.hunk_view(ix, cx))
+                                            .flatten(),
+                                        |d, card| {
+                                            d.child(
+                                                div().absolute().left(h).top(u(code_line())).child(
+                                                    deferred(anchored().snap_to_window().child(card))
+                                                        .with_priority(2),
+                                                ),
+                                            )
+                                        },
+                                    )
+                                    .when_some(
                                         this.hover_card(ix, cx)
                                             .filter(|(p, _)| focused && here(l.dbyte(p.col))),
                                         |d, (p, card)| {
@@ -5366,7 +5711,19 @@ impl Ki {
                                             })
                                             .children(marks.iter().filter(|m| first && m.0 == ix).map(
                                                 |&(_, m)| {
-                                                    let d = div().absolute();
+                                                    let d = div()
+                                                        .id(("mark", ix))
+                                                        .absolute()
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.focus_pane(ti);
+                                                                this.hunk_card = Some(ix);
+                                                                cx.notify();
+                                                            }),
+                                                        );
                                                     match m {
                                                         git::Mark::Deleted => d
                                                             .right(u(5.5))
@@ -6103,12 +6460,15 @@ impl Ki {
                 let sel = *sel;
                 let symbols = is_symbol_query(query).then(|| self.symbol_results(query));
                 let commands = query.strip_prefix('>').map(|q| self.palette_results(q));
-                let results = if commands.is_some() || symbols.is_some() {
+                let branches = query.strip_prefix('~').map(|q| self.branch_results(q));
+                let shown = query.strip_prefix('~').unwrap_or(query).to_string();
+                let results = if commands.is_some() || symbols.is_some() || branches.is_some() {
                     vec![]
                 } else {
                     self.quick_open_results(query)
                 };
                 let empty = match (&symbols, &commands) {
+                    _ if branches.is_some() => branches.as_ref().is_some_and(|b| b.is_empty()),
                     (Some(s), _) => s.is_empty(),
                     (_, Some(c)) => c.is_empty(),
                     _ => results.is_empty(),
@@ -6143,7 +6503,9 @@ impl Ki {
                                     .border_color(rgba(LINE))
                                     .text_size(u(15.))
                                     .child(icon(
-                                        if symbols.is_some() {
+                                        if branches.is_some() {
+                                            "git-branch"
+                                        } else if symbols.is_some() {
                                             "at-sign"
                                         } else if commands.is_some() {
                                             "command"
@@ -6152,21 +6514,23 @@ impl Ki {
                                         },
                                         TEXT_2,
                                     ))
-                                    .child(if query.is_empty() {
+                                    .child(if shown.is_empty() {
                                         div()
                                             .flex()
                                             .items_center()
                                             .text_color(rgba(TEXT_3))
                                             .child(div().w(u(2.)).h(u(20.)).bg(rgba(TEXT_STRONG)))
-                                            .child(
-                                                "Type a file name, > for commands, @ for symbols",
-                                            )
+                                            .child(if branches.is_some() {
+                                                "Pick a branch, or type a name for a new one"
+                                            } else {
+                                                "Type a file name, > for commands, @ for symbols"
+                                            })
                                     } else {
                                         div()
                                             .flex()
                                             .items_center()
                                             .text_color(rgba(TEXT_STRONG))
-                                            .child(query.clone())
+                                            .child(shown.clone())
                                             .child(div().w(u(2.)).h(u(20.)).bg(rgba(TEXT_STRONG)))
                                     }),
                             )
@@ -6185,7 +6549,9 @@ impl Ki {
                                                 .flex()
                                                 .items_center()
                                                 .text_color(rgba(TEXT_3))
-                                                .child(if symbols.is_some() {
+                                                .child(if branches.is_some() {
+                                                    "No branches"
+                                                } else if symbols.is_some() {
                                                     symbol_note
                                                 } else if commands.is_some() {
                                                     "No matching commands"
@@ -6324,6 +6690,25 @@ impl Ki {
                                                         },
                                                     )),
                                             )
+                                        },
+                                    ))
+                                    .children(branches.into_iter().flatten().enumerate().map(
+                                        |(i, (b, create))| {
+                                            let label: SharedString = if create {
+                                                format!("Create branch {b}").into()
+                                            } else {
+                                                b.clone().into()
+                                            };
+                                            Self::popover_item(
+                                                ElementId::NamedInteger("branch".into(), i as u64),
+                                                if create { "plus" } else { "git-branch" },
+                                                label,
+                                                i == sel,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.choose_branch(&b, create);
+                                                cx.notify();
+                                            }))
                                         },
                                     ))
                                     .children(commands.into_iter().flatten().enumerate().map(

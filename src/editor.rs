@@ -311,6 +311,11 @@ impl Buffer {
         b
     }
 
+    /// Replaces a..b with `s` as one undo step (for changes made from outside, like a git revert).
+    pub fn replace_text(&mut self, a: Pos, b: Pos, s: &str) {
+        self.replace(a, b, s, false);
+    }
+
     pub fn load(path: &Path) -> Self {
         let lang = syntax::for_path(path);
         match std::fs::read(path) {
