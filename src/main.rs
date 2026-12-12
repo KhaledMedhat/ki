@@ -161,6 +161,9 @@ fn icon_button(id: impl Into<ElementId>, name: &str) -> Stateful<Div> {
 }
 
 /// A top-bar button: smaller than the rest so the bar stays quiet.
+/// Find and replace boxes share one width, so they line up.
+const FIND_BOX_W: f32 = 220.;
+
 fn bar_button(id: impl Into<ElementId>, name: &str) -> Stateful<Div> {
     div()
         .id(id)
@@ -1677,7 +1680,6 @@ impl Ki {
             .absolute()
             .top(u(8.))
             .right(u(16.))
-            .w(u(460.))
             .flex()
             .flex_col()
             .gap(u(6.))
@@ -1714,8 +1716,8 @@ impl Ki {
                     )
                     .child(
                         self.text_field("find-box", Field::Find, "Find", cx)
-                            .flex_1()
-                            .min_w_0()
+                            .w(u(FIND_BOX_W))
+                            .flex_none()
                             .h(u(30.))
                             .when(none, |d| d.border_color(rgba(GIT_DELETED))),
                     )
@@ -1777,8 +1779,8 @@ impl Ki {
                         .pl(u(30.))
                         .child(
                             self.text_field("replace-box", Field::Replace, "Replace", cx)
-                                .flex_1()
-                                .min_w_0()
+                                .w(u(FIND_BOX_W))
+                                .flex_none()
                                 .h(u(30.)),
                         )
                         .child(text_btn("replace-one", "Replace").on_click(cx.listener(
