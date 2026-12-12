@@ -198,6 +198,8 @@ pub struct Buffer {
     saved_id: u64,
     /// Counts every change (undo too), so others can tell the text moved on.
     pub edits: u64,
+    /// Folded regions: (header row, last hidden row), sorted, never nested.
+    pub folds: Vec<(usize, usize)>,
 }
 
 impl Buffer {
@@ -236,6 +238,7 @@ impl Buffer {
             next_id: 1,
             saved_id: 0,
             edits: 0,
+            folds: vec![],
         };
         if b.lines.is_empty() {
             b.lines.push(Line::new("".into()));
@@ -458,7 +461,15 @@ impl Buffer {
             .goal
             .unwrap_or_else(|| self.lines[self.cur.row].vcol(self.cur.col));
         let last = self.lines.len() - 1;
-        let row = self.cur.row as isize + delta;
+        // Count rows on screen, so folded ones are skipped.
+        let screen = self.row_to_screen(self.cur.row) as isize + delta;
+        let row = if screen < 0 {
+            -1
+        } else if screen as usize >= self.screen_len() {
+            last as isize + 1
+        } else {
+            self.screen_to_row(screen as usize) as isize
+        };
         let p = if row < 0 {
             Pos::new(0, 0)
         } else if row as usize > last {
@@ -469,6 +480,130 @@ impl Buffer {
         };
         self.move_to(p, extend);
         self.goal = Some(goal);
+    }
+
+    // ---------- folding ----------
+
+    /// Rows on screen: all rows less the folded-away ones.
+    pub fn screen_len(&self) -> usize {
+        self.lines.len() - self.folds.iter().map(|f| f.1 - f.0).sum::<usize>()
+    }
+
+    /// The row shown on screen row `i`.
+    pub fn screen_to_row(&self, i: usize) -> usize {
+        let mut r = i;
+        for &(h, e) in &self.folds {
+            if r > h {
+                r += e - h;
+            } else {
+                break;
+            }
+        }
+        r.min(self.lines.len() - 1)
+    }
+
+    /// The screen row of `row` (its fold's header when it is folded away).
+    pub fn row_to_screen(&self, row: usize) -> usize {
+        let mut s = row;
+        for &(h, e) in &self.folds {
+            if row > e {
+                s -= e - h;
+            } else if row > h {
+                return h - self
+                    .folds
+                    .iter()
+                    .take_while(|f| f.0 < h)
+                    .map(|f| f.1 - f.0)
+                    .sum::<usize>();
+            }
+        }
+        s
+    }
+
+    pub fn folded_at(&self, row: usize) -> bool {
+        self.folds.iter().any(|f| f.0 == row)
+    }
+
+    fn indent(&self, row: usize) -> Option<usize> {
+        let t = &self.lines[row].text;
+        (!t.trim().is_empty()).then(|| t.chars().take_while(|c| c.is_whitespace()).count())
+    }
+
+    /// The last row a fold at `row` would hide: the block indented deeper than it
+    /// (trailing blank rows stay out). None if nothing is deeper.
+    pub fn fold_end(&self, row: usize) -> Option<usize> {
+        let base = self.indent(row)?;
+        let mut end = None;
+        for r in row + 1..self.lines.len() {
+            match self.indent(r) {
+                Some(i) if i > base => end = Some(r),
+                Some(_) => break,
+                None => {}
+            }
+        }
+        end
+    }
+
+    /// Folds the block at `row`, or the nearest enclosing one. False if there is none.
+    pub fn fold(&mut self, row: usize) -> bool {
+        let mut r = row;
+        loop {
+            if let Some(e) = self.fold_end(r).filter(|&e| e >= row) {
+                // replaces folds inside it; inside an existing fold does nothing
+                if self.folds.iter().any(|f| f.0 < r && r <= f.1) {
+                    return false;
+                }
+                self.folds.retain(|f| !(r <= f.0 && f.1 <= e));
+                let at = self.folds.partition_point(|f| f.0 < r);
+                self.folds.insert(at, (r, e));
+                if (r + 1..=e).contains(&self.cur.row) {
+                    self.move_to(Pos::new(r, self.lines[r].len()), false);
+                }
+                return true;
+            }
+            if r == 0 {
+                return false;
+            }
+            r -= 1;
+        }
+    }
+
+    /// Opens the fold on (or hiding) `row`. False if there was none.
+    pub fn unfold(&mut self, row: usize) -> bool {
+        let n = self.folds.len();
+        self.folds.retain(|f| !(f.0 <= row && row <= f.1));
+        self.folds.len() != n
+    }
+
+    pub fn toggle_fold(&mut self, row: usize) {
+        if !self.unfold(row) {
+            self.fold(row);
+        }
+    }
+
+    /// Folds every top-level block.
+    pub fn fold_all(&mut self) {
+        self.folds.clear();
+        let mut r = 0;
+        while r < self.lines.len() {
+            match self.fold_end(r) {
+                Some(e) => {
+                    self.folds.push((r, e));
+                    r = e + 1;
+                }
+                None => r += 1,
+            }
+        }
+        let row = self.screen_to_row(self.row_to_screen(self.cur.row));
+        if row != self.cur.row {
+            self.move_to(Pos::new(row, self.lines[row].len()), false);
+        }
+    }
+
+    /// Opens any fold that hides the caret (after a jump or a search).
+    pub fn unfold_caret(&mut self) {
+        let row = self.cur.row;
+        self.folds.retain(|f| !(f.0 < row && row <= f.1));
     }
 
     /// First non-blank column, or column 0 if already there.
@@ -580,6 +715,7 @@ impl Buffer {
     }
 
     fn restore(&mut self, s: Snap) {
+        self.folds.clear();
         self.lines = s.lines.into_iter().map(Line::new).collect();
         self.rehighlight();
         self.cur = s.cur;
@@ -610,6 +746,21 @@ impl Buffer {
         let tail = &self.lines[b.row].text;
         let tail = tail[byte(tail, b.col)..].to_string();
         let mut parts: Vec<String> = s.split('\n').map(String::from).collect();
+        // Folds before the edit stay, ones after it move, ones it touches open.
+        let delta = parts.len() as isize - (b.row - a.row + 1) as isize;
+        if delta != 0 || a.row != b.row {
+            self.folds.retain_mut(|f| {
+                if f.1 < a.row {
+                    true
+                } else if f.0 > b.row {
+                    f.0 = (f.0 as isize + delta) as usize;
+                    f.1 = (f.1 as isize + delta) as usize;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         parts[0].insert_str(0, &head);
         let last = parts.len() - 1;
         let end = Pos::new(a.row + last, parts[last].chars().count());
@@ -1002,6 +1153,29 @@ mod tests {
 
     fn buf(t: &str) -> Buffer {
         Buffer::from_text(t, None)
+    }
+
+    #[test]
+    fn folding_hides_blocks_and_maps_rows() {
+        let mut b = buf("fn a() {\n    x;\n    y;\n}\nfn b() {\n    z;\n}");
+        assert_eq!(b.fold_end(0), Some(2));
+        assert!(b.fold(1)); // inside the block folds the block
+        assert_eq!(b.folds, [(0, 2)]);
+        assert_eq!(b.screen_len(), 5);
+        assert_eq!(b.screen_to_row(1), 3);
+        assert_eq!(b.row_to_screen(4), 2);
+        assert_eq!(b.row_to_screen(2), 0);
+        // moving down from the header skips the hidden rows
+        b.move_to(Pos::new(0, 0), false);
+        b.vertical(1, false);
+        assert_eq!(b.cur.row, 3);
+        // an edit above shifts the fold below it
+        b.fold(4);
+        b.move_to(Pos::new(0, 0), false);
+        b.input(None, "\n", false, None);
+        assert_eq!(b.folds, [(5, 6)]); // the one it touched opened
+        b.folds.clear();
+        assert_eq!(b.screen_len(), b.lines.len());
     }
 
     #[test]

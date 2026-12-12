@@ -1374,9 +1374,13 @@ impl Ki {
 
     /// Scrolls so the cursor is visible, down and sideways.
     fn reveal_cursor(&mut self) {
+        if let Some(b) = self.buf_mut() {
+            b.unfold_caret();
+        }
         let Some(t) = self.active_tab() else { return };
         let Some(b) = t.buf() else { return };
-        t.scroll.scroll_to_item(b.cur.row, ScrollStrategy::Nearest);
+        t.scroll
+            .scroll_to_item(b.row_to_screen(b.cur.row), ScrollStrategy::Nearest);
         self.reveal_h = true; // sideways needs text layout, so it happens in render
     }
 
@@ -1610,6 +1614,18 @@ impl Ki {
             Cmd::FindReferences => self.find_references(),
             Cmd::SignatureHelp => self.request_signature(),
             Cmd::QuickFix => self.request_actions(),
+            Cmd::Fold | Cmd::Unfold | Cmd::FoldAll | Cmd::UnfoldAll => {
+                if let Some(b) = self.buf_mut() {
+                    let row = b.cur.row;
+                    match cmd {
+                        Cmd::Fold => drop(b.fold(row)),
+                        Cmd::Unfold => drop(b.unfold(row)),
+                        Cmd::FoldAll => b.fold_all(),
+                        _ => b.folds.clear(),
+                    }
+                }
+                self.reveal_cursor();
+            }
             Cmd::Format => {
                 if let Some(p) = self.active_tab().and_then(Tab::path).map(Path::to_path_buf)
                     && !self.format_file(&p, false)
@@ -1657,6 +1673,10 @@ impl Ki {
             | Cmd::ProjectSymbol
             | Cmd::SignatureHelp
             | Cmd::QuickFix
+            | Cmd::Fold
+            | Cmd::Unfold
+            | Cmd::FoldAll
+            | Cmd::UnfoldAll
             | Cmd::Complete
             | Cmd::Rename => file,
             Cmd::Save
@@ -4720,7 +4740,7 @@ impl Ki {
 
     fn code_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let tab = self.active_tab().unwrap();
-        let len = tab.buf().map_or(0, |b| b.lines.len());
+        let len = tab.buf().map_or(0, |b| b.screen_len());
         let bounds = self.code_bounds.clone();
         let (focus, view) = (self.focus.clone(), cx.entity());
         let typing = !self.term_active();
@@ -4734,9 +4754,12 @@ impl Ki {
                 uniform_list(
                     "lines",
                     len,
-                    cx.processor(|this, range: Range<usize>, window, cx| {
+                    cx.processor(|this, screen: Range<usize>, window, cx| {
                         let t = this.active_tab().unwrap();
                         let b = t.buf().unwrap();
+                        // Screen rows to file rows (folds hide some); `range` spans them.
+                        let rows: Vec<usize> = screen.map(|i| b.screen_to_row(i)).collect();
+                        let range = rows.first().map_or(0..0, |&f| f..rows[rows.len() - 1] + 1);
                         let (cw, gw, h) = (this.cw, this.gutter_w(), t.hscroll);
                         let sel = b.sel();
                         // ponytail: finds every match on each paint; cache per edit if big files lag.
@@ -4782,8 +4805,10 @@ impl Ki {
                             v
                         };
                         let brackets = b.matching_bracket();
-                        range
-                            .map(|ix| {
+                        rows.iter()
+                            .map(|&ix| {
+                                let folded = b.folded_at(ix);
+                                let foldable = folded || b.fold_end(ix).is_some();
                                 let l = &b.lines[ix];
                                 let on = ix == b.cur.row;
                                 let band =
@@ -4842,6 +4867,33 @@ impl Ki {
                                         StyledText::new(l.display.clone())
                                             .with_highlights(l.highlights.clone()),
                                     )
+                                    .when(folded, |d| {
+                                        d.child(
+                                            div()
+                                                .id(("fold-more", ix))
+                                                .ml(u(8.))
+                                                .px(u(6.))
+                                                .rounded(u(4.))
+                                                .bg(rgba(RAISED))
+                                                .border_1()
+                                                .border_color(rgba(LINE))
+                                                .text_color(rgba(TEXT_3))
+                                                .text_size(u(SMALL_SIZE))
+                                                .line_height(u(16.))
+                                                .cursor_pointer()
+                                                .child("⋯")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if let Some(b) = this.buf_mut() {
+                                                            b.unfold(ix);
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                    })
                                     .children(
                                         diags
                                             .iter()
@@ -4944,9 +4996,48 @@ impl Ki {
                                     .child(
                                         div()
                                             .relative()
+                                            .group("gutter")
                                             .w(gw)
                                             .pr(u(22.))
                                             .flex_none()
+                                            .when(foldable, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id(("fold", ix))
+                                                        .absolute()
+                                                        .right(u(11.))
+                                                        .top_0()
+                                                        .bottom_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .when(!folded, |d| {
+                                                            d.opacity(0.)
+                                                                .group_hover("gutter", |s| {
+                                                                    s.opacity(1.)
+                                                                })
+                                                        })
+                                                        .child(icon_sized(
+                                                            if folded {
+                                                                "chevron-right"
+                                                            } else {
+                                                                "chevron-down"
+                                                            },
+                                                            TEXT_3,
+                                                            11.,
+                                                        ))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if let Some(b) = this.buf_mut() {
+                                                                    b.toggle_fold(ix);
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                )
+                                            })
                                             .children(marks.iter().filter(|m| m.0 == ix).map(
                                                 |&(_, m)| {
                                                     let d = div().absolute();
