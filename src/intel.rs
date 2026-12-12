@@ -12,6 +12,8 @@ use super::*;
 enum Wait {
     Hover(Pos),
     Definition,
+    /// Every use of this name.
+    References(String),
     Completion(Pos),
     Rename,
     /// Pulled problems of a file.
@@ -55,7 +57,7 @@ pub struct Intel {
     servers: HashMap<&'static str, State>,
     looping: bool,
     /// Problems per file (lowercased path): pushed by the server, and pulled from it.
-    diags: HashMap<String, [Vec<lsp::Diag>; 2]>,
+    diags: HashMap<String, (PathBuf, [Vec<lsp::Diag>; 2])>,
     /// Where the mouse rests, since when, and whether hover was asked for.
     hover_at: Option<(Pos, Instant, bool)>,
     hover: Option<Hover>,
@@ -270,7 +272,7 @@ impl Ki {
             lsp::Msg::Note { method, params } => match method.as_str() {
                 "textDocument/publishDiagnostics" => {
                     if let Some((p, d)) = lsp::diagnostics(&params) {
-                        self.intel.diags.entry(key(&p)).or_default()[0] = d;
+                        self.set_diags(p, 0, d);
                     }
                 }
                 "$/progress" => {
@@ -297,6 +299,7 @@ impl Ki {
                         h.blocks = lsp::hover_blocks(&result);
                     }
                 }
+                Some(Wait::References(word)) => self.show_references(word, lsp::locations(&result)),
                 Some(Wait::Definition) => match lsp::location(&result) {
                     Some((p, (l, c))) => self.goto16(p, l, c),
                     None => self.status = Some("No definition found".into()),
@@ -316,7 +319,7 @@ impl Ki {
                     if let Some(items) = result.get("items") {
                         let v = json!({ "uri": lsp::uri(&p), "diagnostics": items });
                         if let Some((_, d)) = lsp::diagnostics(&v) {
-                            self.intel.diags.entry(key(&p)).or_default()[1] = d;
+                            self.set_diags(p, 1, d);
                         }
                     }
                 }
@@ -397,6 +400,221 @@ impl Ki {
         }
     }
 
+    fn set_diags(&mut self, p: PathBuf, source: usize, d: Vec<lsp::Diag>) {
+        let e = self
+            .intel
+            .diags
+            .entry(key(&p))
+            .or_insert_with(|| (p, Default::default()));
+        e.1[source] = d;
+    }
+
+    /// `p` as the project shows it: relative with `/`, or whole when outside it.
+    fn shown_path(&self, p: &Path) -> String {
+        let (r, s) = (self.root.to_string_lossy(), p.to_string_lossy());
+        let inside = key(p).starts_with(&key(&self.root)) && s.len() > r.len();
+        let rel = if inside {
+            s[r.len()..].trim_start_matches(['\\', '/'])
+        } else {
+            &s
+        };
+        rel.replace('\\', "/")
+    }
+
+    pub(crate) fn find_references(&mut self) {
+        let Some(b) = self.active_tab().and_then(Tab::buf) else {
+            return;
+        };
+        let start = b.word_start();
+        let word: String = b.lines[start.row]
+            .text
+            .chars()
+            .skip(start.col)
+            .take_while(|&c| ident(c))
+            .collect();
+        if word.is_empty() {
+            self.status = Some("Put the cursor on a name to find its references".into());
+            return;
+        }
+        let ctx = json!({ "context": { "includeDeclaration": true } });
+        let at = Pos::new(start.row, start.col);
+        if self
+            .lsp_at(Wait::References(word), "textDocument/references", at, ctx)
+            .is_none()
+        {
+            self.no_server();
+        }
+    }
+
+    /// Lists the places in the search panel, grouped by file like search results.
+    fn show_references(&mut self, word: String, locs: Vec<(PathBuf, (usize, usize))>) {
+        let mut files: Vec<(String, Vec<(usize, usize, String)>)> = vec![];
+        for (p, (line, c16)) in locs {
+            let text = self
+                .tabs
+                .iter()
+                .find(|t| t.path().is_some_and(|q| lsp::same_file(q, &p)))
+                .and_then(Tab::buf)
+                .and_then(|b| b.lines.get(line).map(|l| l.text.to_string()))
+                .or_else(|| {
+                    let all = std::fs::read_to_string(&p).ok()?;
+                    all.lines().nth(line).map(str::to_string)
+                })
+                .unwrap_or_default();
+            let ch = lsp::col_from16(&text, c16);
+            let byte = text.char_indices().nth(ch).map_or(text.len(), |(i, _)| i);
+            let rel = self.shown_path(&p);
+            match files.iter_mut().find(|f| f.0 == rel) {
+                Some(f) => f.1.push((line, byte, text)),
+                None => files.push((rel, vec![(line, byte, text)])),
+            }
+        }
+        for f in &mut files {
+            f.1.sort_by_key(|h| (h.0, h.1));
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let n: usize = files.iter().map(|f| f.1.len()).sum();
+        if n == 0 {
+            self.status = Some(format!("No references to {word}").into());
+            return;
+        }
+        self.hits_note = Some(format!(
+            "{n} {} to {word} in {} {}",
+            if n == 1 { "reference" } else { "references" },
+            files.len(),
+            if files.len() == 1 { "file" } else { "files" }
+        ));
+        self.hit_len = word.len();
+        self.hits = Some((files, false));
+        self.panel = Panel::Search;
+        self.show_sidebar = true;
+    }
+
+    /// Every error and warning the servers know of, grouped by file, errors first.
+    pub(crate) fn problems_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
+        let mut files: Vec<(String, &PathBuf, Vec<&lsp::Diag>)> = self
+            .intel
+            .diags
+            .values()
+            .map(|(p, both)| {
+                let mut v: Vec<&lsp::Diag> =
+                    both.iter().flatten().filter(|d| d.severity <= 3).collect();
+                v.sort_by_key(|d| (d.severity, d.start));
+                (self.shown_path(p), p, v)
+            })
+            .filter(|f| !f.2.is_empty())
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let n: usize = files.iter().map(|f| f.2.len()).sum();
+        let summary = if n == 0 {
+            "No problems found in open files".to_string()
+        } else {
+            format!(
+                "{n} {} in {} {}",
+                if n == 1 { "problem" } else { "problems" },
+                files.len(),
+                if files.len() == 1 { "file" } else { "files" }
+            )
+        };
+        let mut k = 0u64;
+        let mut rows: Vec<AnyElement> = vec![];
+        for (rel, path, diags) in files {
+            let name_start = rel.rfind('/').map_or(0, |p| p + 1);
+            rows.push(
+                div()
+                    .h(u(ROW_H))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(6.))
+                    .px(u(10.))
+                    .child(file_mark(&rel[name_start..], TEXT_3))
+                    .child(clip(rel[name_start..].to_string()).text_color(rgba(TEXT_STRONG)))
+                    .child(
+                        clip_path(rel[..name_start].trim_end_matches('/').to_string())
+                            .flex_1()
+                            .text_size(u(TINY_SIZE))
+                            .text_color(rgba(TEXT_3)),
+                    )
+                    .child(
+                        div()
+                            .text_size(u(TINY_SIZE))
+                            .text_color(rgba(TEXT_2))
+                            .child(diags.len().to_string()),
+                    )
+                    .into_any_element(),
+            );
+            for d in diags {
+                k += 1;
+                let (p, (line, c16)) = (path.clone(), d.start);
+                let colour = match d.severity {
+                    1 => DIAG_ERROR,
+                    2 => DIAG_WARN,
+                    _ => TEXT_3,
+                };
+                rows.push(
+                    div()
+                        .id(ElementId::NamedInteger("problem".into(), k))
+                        .min_h(u(26.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(u(8.))
+                        .pl(u(32.))
+                        .pr(u(10.))
+                        .rounded(u(R_ROW))
+                        .cursor_pointer()
+                        .text_size(u(SMALL_SIZE))
+                        .hover(|s| s.bg(rgba(HOVER)))
+                        .child(
+                            div()
+                                .size(u(7.))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(rgba(colour)),
+                        )
+                        .child(
+                            clip(d.message.lines().next().unwrap_or("").to_string())
+                                .flex_1()
+                                .text_color(rgba(TEXT)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(u(TINY_SIZE))
+                                .text_color(rgba(TEXT_3))
+                                .child(format!("{}:{}", line + 1, c16 + 1)),
+                        )
+                        .tooltip(tip(d.message.clone(), None))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.goto16(p.clone(), line, c16);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        d.child(
+            div()
+                .px(u(10.))
+                .pt(u(8.))
+                .pb(u(4.))
+                .text_size(u(TINY_SIZE))
+                .text_color(rgba(TEXT_3))
+                .child(summary),
+        )
+        .child(
+            div()
+                .id("problems-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .children(rows),
+        )
+    }
+
     pub(crate) fn go_to_definition(&mut self) {
         let Some(cur) = self.active_tab().and_then(Tab::buf).map(|b| b.cur) else {
             return;
@@ -444,8 +662,7 @@ impl Ki {
             .diags
             .get(&key(path))
             .into_iter()
-            .flatten()
-            .flatten()
+            .flat_map(|e| e.1.iter().flatten())
             .filter(|d| d.start <= here && here <= d.end)
             .map(|d| (d.severity, d.message.clone()))
             .collect()
@@ -716,8 +933,7 @@ impl Ki {
             .diags
             .get(&key(path))
             .into_iter()
-            .flatten()
-            .flatten()
+            .flat_map(|e| e.1.iter().flatten())
             .filter(|d| {
                 (d.severity <= 2 || d.faded) && d.start.0 < range.end && d.end.0 >= range.start
             })
@@ -733,7 +949,7 @@ impl Ki {
 
     /// Error and warning counts over the project, and what the server is busy with.
     pub(crate) fn intel_status(&self) -> (usize, usize, Option<String>) {
-        let all = self.intel.diags.values().flatten().flatten();
+        let all = self.intel.diags.values().flat_map(|e| e.1.iter().flatten());
         let errors = all.clone().filter(|d| d.severity == 1).count();
         let warnings = all.filter(|d| d.severity == 2).count();
         let busy = self.intel.servers.values().find_map(|s| match s {

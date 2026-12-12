@@ -433,19 +433,41 @@ pub fn completion_items(result: &Value) -> Vec<Item> {
 
 /// The first place of a definition reply (Location, Location[] or LocationLink[]).
 pub fn location(result: &Value) -> Option<(PathBuf, (usize, usize))> {
-    let l = result.as_array().map_or(Some(result), |a| a.first())?;
-    let u = l["uri"].as_str().or(l["targetUri"].as_str())?;
-    let r = if l["range"].is_object() {
-        &l["range"]
-    } else {
-        &l["targetSelectionRange"]
-    };
-    Some((path(u)?, pos(&r["start"])))
+    locations(result).into_iter().next()
+}
+
+/// Every place in a Location, Location[] or LocationLink[] reply.
+pub fn locations(result: &Value) -> Vec<(PathBuf, (usize, usize))> {
+    let one = std::slice::from_ref(result);
+    let all = result.as_array().map_or(one, Vec::as_slice);
+    all.iter()
+        .filter_map(|l| {
+            let u = l["uri"].as_str().or(l["targetUri"].as_str())?;
+            let r = if l["range"].is_object() {
+                &l["range"]
+            } else {
+                &l["targetSelectionRange"]
+            };
+            Some((path(u)?, pos(&r["start"])))
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locations_of_every_reply_shape() {
+        let loc = json!({ "uri": "file:///C:/a.rs", "range": { "start": { "line": 2, "character": 4 } } });
+        let link = json!({ "targetUri": "file:///C:/b.rs",
+            "targetSelectionRange": { "start": { "line": 7, "character": 1 } } });
+        assert_eq!(locations(&loc).len(), 1);
+        let both = locations(&json!([loc, link]));
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[1].1, (7, 1));
+        assert!(locations(&Value::Null).is_empty());
+    }
 
     #[test]
     fn framing_round_trip() {

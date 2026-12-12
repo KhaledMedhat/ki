@@ -194,6 +194,7 @@ fn panel_name(p: Panel) -> &'static str {
         Panel::Git => "Source control",
         Panel::Extensions => "Extensions",
         Panel::Profile => "Profile",
+        Panel::Problems => "Problems",
     }
 }
 
@@ -523,6 +524,7 @@ enum Panel {
     Git,
     Extensions,
     Profile,
+    Problems,
 }
 
 /// A sidebar text box that has the keyboard.
@@ -543,7 +545,7 @@ type Hits = Vec<(String, Vec<(usize, usize, String)>)>;
 #[rustfmt::skip]
 const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("File", &[Some(Cmd::OpenFolder), Some(Cmd::QuickOpen), None, Some(Cmd::Save), Some(Cmd::CloseTab), None, Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
-    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::GoToDefinition), Some(Cmd::Rename), Some(Cmd::Complete)]),
+    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::GoToDefinition), Some(Cmd::FindReferences), Some(Cmd::Rename), Some(Cmd::Complete), Some(Cmd::Problems)]),
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
     ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::NewTerminal), Some(Cmd::CloseTerminal), Some(Cmd::CargoRun), None, Some(Cmd::ExternalTerminal)]),
     ("Help", &[Some(Cmd::Settings), Some(Cmd::Shortcuts), Some(Cmd::Palette)]),
@@ -598,6 +600,10 @@ struct Ki {
     query: String,
     /// Results of the last search, and whether it stopped at the cap.
     hits: Option<(Hits, bool)>,
+    /// What the results are, when not a text search ("4 references to x"), and how many
+    /// bytes of each hit to highlight.
+    hits_note: Option<String>,
+    hit_len: usize,
     git: git::Status,
     commit_msg: String,
     profile: git::Profile,
@@ -1034,6 +1040,8 @@ impl Ki {
             field: None,
             query: String::new(),
             hits: None,
+            hits_note: None,
+            hit_len: 0,
             git,
             commit_msg: String::new(),
             profile,
@@ -1482,6 +1490,8 @@ impl Ki {
             Cmd::ShowGit => self.show_panel(Panel::Git),
             Cmd::ShowExtensions => self.show_panel(Panel::Extensions),
             Cmd::GoToDefinition => self.go_to_definition(),
+            Cmd::FindReferences => self.find_references(),
+            Cmd::Problems => self.show_panel(Panel::Problems),
             Cmd::Complete => self.request_completion(),
             Cmd::Rename => self.start_rename(),
         }
@@ -1514,7 +1524,7 @@ impl Ki {
             Cmd::CloseTab => self.active.is_some(),
             Cmd::CloseTerminal => self.show_term,
             Cmd::Find | Cmd::Replace | Cmd::FindNext | Cmd::FindPrev => file,
-            Cmd::GoToDefinition | Cmd::Complete | Cmd::Rename => file,
+            Cmd::GoToDefinition | Cmd::FindReferences | Cmd::Complete | Cmd::Rename => file,
             Cmd::Save
             | Cmd::Undo
             | Cmd::Redo
@@ -2681,6 +2691,8 @@ impl Ki {
                 }
                 // ponytail: searches on the UI thread; fine up to MAX_FILES, move to a task if it lags.
                 self.hits = Some(search_files(&self.root, &self.files, &self.query));
+                self.hits_note = None;
+                self.hit_len = self.query.len();
             }
             Field::Commit => self.commit(),
             Field::Find => self.find_step(1, false),
@@ -3352,6 +3364,7 @@ impl Ki {
                                 Panel::Git => self.git_panel(d, cx),
                                 Panel::Extensions => self.extensions_panel(d),
                                 Panel::Profile => self.profile_panel(d, cx),
+                                Panel::Problems => self.problems_panel(d, cx),
                             }),
                     )
                     .child(self.sidebar_dock(cx)),
@@ -3784,6 +3797,7 @@ impl Ki {
 
     fn search_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
         let summary = match &self.hits {
+            _ if self.hits_note.is_some() => self.hits_note.clone().unwrap_or_default(),
             None => "Type, then press Enter".to_string(),
             Some((h, cut)) => {
                 let n: usize = h.iter().map(|f| f.1.len()).sum();
@@ -3799,7 +3813,7 @@ impl Ki {
                 }
             }
         };
-        let qlen = self.query.len();
+        let qlen = self.hit_len;
         let mut k = 0u64;
         let rows = self
             .hits
@@ -5231,7 +5245,7 @@ impl Ki {
             .child(self.composer())
     }
 
-    fn status_bar(&self) -> impl IntoElement {
+    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let item = || div().flex().items_center().gap(u(5.));
         div()
             .h(u(STATUS_H))
@@ -5253,6 +5267,14 @@ impl Ki {
                     .when(errors + warnings > 0, |d| {
                         d.child(
                             item()
+                                .id("status-problems")
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(rgba(TEXT)))
+                                .tooltip(tip("Problems", self.keys(Cmd::Problems)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_panel(Panel::Problems);
+                                    cx.notify();
+                                }))
                                 .child(div().size(u(7.)).rounded_full().bg(rgba(DIAG_ERROR)))
                                 .child(errors.to_string())
                                 .child(
@@ -5328,7 +5350,7 @@ impl Ki {
                     )
                     .when(self.show_agent, |d| d.child(self.agent_panel(cx))),
             )
-            .child(self.status_bar())
+            .child(self.status_bar(cx))
     }
 
     fn editor_card(&self, body: AnyElement, cx: &mut Context<Self>) -> impl IntoElement {
