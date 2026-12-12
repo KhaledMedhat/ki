@@ -474,6 +474,17 @@ enum Doc {
     Settings,
 }
 
+/// Rows on screen when word wrap is on, for the file and width they were laid out for:
+/// (file row, display bytes start..end, x of start, x of end) per screen row; the end x
+/// is infinite on a line's last row.
+#[derive(Default)]
+struct Wrap {
+    key: Option<(PathBuf, u64, Vec<(usize, usize)>, i32, u32)>,
+    segs: Vec<(usize, usize, usize, f32, f32)>,
+    /// Each file row's first screen row (`usize::MAX` when folded away).
+    first: Vec<usize>,
+}
+
 struct Tab {
     title: SharedString,
     doc: Doc,
@@ -548,7 +559,7 @@ type Hits = Vec<(String, Vec<(usize, usize, String)>)>;
 const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("File", &[Some(Cmd::OpenFolder), Some(Cmd::QuickOpen), None, Some(Cmd::Save), Some(Cmd::CloseTab), None, Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
     ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), Some(Cmd::AddNextOccurrence), Some(Cmd::SelectAllOccurrences), Some(Cmd::CaretAbove), Some(Cmd::CaretBelow), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::GoToDefinition), Some(Cmd::FindReferences), Some(Cmd::Rename), Some(Cmd::QuickFix), Some(Cmd::Format), Some(Cmd::Complete), Some(Cmd::Problems)]),
-    ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
+    ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), Some(Cmd::ToggleWordWrap), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
     ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::NewTerminal), Some(Cmd::CloseTerminal), Some(Cmd::CargoRun), None, Some(Cmd::ExternalTerminal)]),
     ("Help", &[Some(Cmd::Settings), Some(Cmd::Shortcuts), Some(Cmd::Palette)]),
 ];
@@ -595,6 +606,8 @@ struct Ki {
     dragging: bool,
     /// The cursor moved; scroll sideways to it on the next render.
     reveal_h: bool,
+    wrap: Wrap,
+    reveal_wrap: bool,
     /// First press of a chord, waiting for the second.
     pending_chord: Option<String>,
     panel: Panel,
@@ -1050,6 +1063,8 @@ impl Ki {
             dragging: false,
             pending_chord: None,
             reveal_h: false,
+            wrap: Wrap::default(),
+            reveal_wrap: false,
             panel: Panel::Files,
             field: None,
             query: String::new(),
@@ -1382,9 +1397,96 @@ impl Ki {
         t.scroll
             .scroll_to_item(b.row_to_screen(b.cur.row), ScrollStrategy::Nearest);
         self.reveal_h = true; // sideways needs text layout, so it happens in render
+        self.reveal_wrap = self.wrapping();
+    }
+
+    fn wrapping(&self) -> bool {
+        self.settings.on(settings::Key::WordWrap)
+    }
+
+    /// Lays out the wrapped rows of the active file when anything they hang on changed.
+    fn update_wrap(&mut self, window: &Window) {
+        let (cw, w) = (self.cw, self.code_view_w() - self.cw * 2.);
+        let Some((path, b)) = self
+            .active_tab()
+            .and_then(|t| Some((t.path()?, t.buf()?)))
+            .filter(|_| self.wrapping() && w > cw * 10.)
+        else {
+            self.wrap.key = None;
+            return;
+        };
+        let key = (path.to_path_buf(), b.edits, b.folds.clone(), f32::from(w) as i32, layout_key());
+        if self.wrap.key.as_ref() == Some(&key) {
+            return;
+        }
+        let (mut segs, mut first) = (vec![], vec![usize::MAX; b.lines.len()]);
+        for i in 0..b.screen_len() {
+            let row = b.screen_to_row(i);
+            let l = &b.lines[row];
+            first[row] = segs.len();
+            // ASCII is exact in a monospace font; anything else is measured.
+            let shaped = (!l.display.is_ascii()).then(|| caret(window, l));
+            let x = |i: usize| match &shaped {
+                Some(c) => f32::from(c.x(i)),
+                None => f32::from(cw) * i as f32,
+            };
+            let starts = editor::wrap_starts(&l.display, &x, f32::from(w));
+            for (k, &s) in starts.iter().enumerate() {
+                let e = starts.get(k + 1).copied().unwrap_or(l.display.len());
+                let x1 = if k + 1 < starts.len() { x(e) } else { f32::INFINITY };
+                segs.push((row, s, e, x(s), x1));
+            }
+        }
+        self.wrap = Wrap { key: Some(key), segs, first };
+    }
+
+    /// True if the wrapped rows were laid out for the active file as it is now.
+    fn wrap_fresh(&self) -> bool {
+        let Some(k) = &self.wrap.key else { return false };
+        self.active_tab()
+            .and_then(|t| Some((t.path()?, t.buf()?)))
+            .is_some_and(|(p, b)| k.0 == p && k.1 == b.edits && k.2 == b.folds)
+    }
+
+    /// The wrapped screen row showing display byte `d` of file row `row`.
+    fn wrap_seg(&self, row: usize, d: usize) -> Option<usize> {
+        let w = &self.wrap;
+        let mut i = *w.first.get(row).filter(|&&f| f != usize::MAX)?;
+        while w.segs.get(i + 1).is_some_and(|s| s.0 == row && s.1 <= d) {
+            i += 1;
+        }
+        Some(i)
+    }
+
+    /// Where Up or Down lands when lines wrap: the row above or below on screen, as many
+    /// characters in. None leaves it to the buffer (one caret only).
+    fn wrap_vertical(&self, down: bool) -> Option<Pos> {
+        if !self.wrap_fresh() {
+            return None;
+        }
+        let b = self.active_tab()?.buf()?;
+        if !b.extra.is_empty() || b.marked.is_some() {
+            return None;
+        }
+        let l = &b.lines[b.cur.row];
+        let d = l.dbyte(b.cur.col);
+        let i = self.wrap_seg(b.cur.row, d)?;
+        let j = if down { i + 1 } else { i.checked_sub(1)? };
+        let &(row, s, e, _, x1) = self.wrap.segs.get(j)?;
+        // ponytail: counts characters, not pixels; measure if wide text feels off.
+        let n = l.display[self.wrap.segs[i].1..d].chars().count();
+        let t = &b.lines[row].display;
+        let mut byte = t[s..].char_indices().nth(n).map_or(t.len(), |(k, _)| s + k);
+        if x1.is_finite() && byte >= e {
+            byte = t[..e].char_indices().last().map_or(s, |(k, _)| k);
+        }
+        Some(Pos::new(row, b.lines[row].col_at_dbyte(byte)))
     }
 
     fn reveal_cursor_h(&mut self, window: &Window) {
+        if self.wrapping() {
+            return; // nothing runs off the side
+        }
         let (margin, view) = (self.cw * 4., self.code_view_w());
         let Some(t) = self.active.map(|i| &mut self.tabs[i]) else {
             return;
@@ -1529,6 +1631,11 @@ impl Ki {
             Cmd::Shortcuts => self.open_settings(Some(settings::Cat::Shortcuts)),
             Cmd::Settings => self.open_settings(None),
             Cmd::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
+            Cmd::ToggleWordWrap => {
+                let on = self.wrapping();
+                self.change_setting(settings::Key::WordWrap, if on { 0. } else { 1. });
+                self.reveal_cursor();
+            }
             Cmd::ToggleAgent => self.show_agent = !self.show_agent,
             Cmd::Save => {
                 if let Some(i) = self.active {
@@ -3213,6 +3320,15 @@ impl Ki {
             self.close_find();
             return true;
         }
+        if (ks.key == "up" || ks.key == "down")
+            && !ctrl
+            && let Some(p) = self.wrap_vertical(ks.key == "down")
+        {
+            self.buf_mut().unwrap().move_to(p, shift);
+            self.follow_completion();
+            self.reveal_cursor();
+            return true;
+        }
         let Some(b) = self.buf_mut() else {
             return false;
         };
@@ -3380,11 +3496,11 @@ impl Ki {
         Some(Pos::new(row, l.col_at_dbyte(caret(window, l).index_at(x))))
     }
 
-    fn code_mouse_down(&mut self, row: usize, ev: &MouseDownEvent, window: &Window) {
+    fn code_mouse_down(&mut self, row: usize, ev: &MouseDownEvent, dx: Pixels, window: &Window) {
         self.field = None;
         self.hide_hover();
         self.intel_close_completion();
-        let Some(p) = self.code_pos(row, ev.position.x, window) else {
+        let Some(p) = self.code_pos(row, ev.position.x + dx, window) else {
             return;
         };
         let b = self.buf_mut().unwrap();
@@ -3412,11 +3528,11 @@ impl Ki {
         self.dragging = ev.click_count == 1;
     }
 
-    fn code_mouse_drag(&mut self, row: usize, ev: &MouseMoveEvent, window: &Window) {
+    fn code_mouse_drag(&mut self, row: usize, ev: &MouseMoveEvent, dx: Pixels, window: &Window) {
         if !self.dragging || ev.pressed_button != Some(MouseButton::Left) {
             return;
         }
-        if let Some(p) = self.code_pos(row, ev.position.x, window) {
+        if let Some(p) = self.code_pos(row, ev.position.x + dx, window) {
             self.buf_mut().unwrap().move_to(p, true);
             self.reveal_cursor();
         }
@@ -3458,6 +3574,9 @@ impl Ki {
 
     /// Shift + wheel, or a sideways trackpad swipe, scrolls sideways.
     fn code_wheel(&mut self, ev: &ScrollEvent, window: &Window) -> bool {
+        if self.wrap_fresh() {
+            return false;
+        }
         let d = ev.delta.pixel_delta(u(code_line()));
         let dx = if d.x != px(0.) {
             d.x
@@ -4779,7 +4898,11 @@ impl Ki {
 
     fn code_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let tab = self.active_tab().unwrap();
-        let len = tab.buf().map_or(0, |b| b.screen_len());
+        let len = if self.wrap_fresh() {
+            self.wrap.segs.len()
+        } else {
+            tab.buf().map_or(0, |b| b.screen_len())
+        };
         let bounds = self.code_bounds.clone();
         let (focus, view) = (self.focus.clone(), cx.entity());
         let typing = !self.term_active();
@@ -4797,9 +4920,20 @@ impl Ki {
                         let t = this.active_tab().unwrap();
                         let b = t.buf().unwrap();
                         // Screen rows to file rows (folds hide some); `range` spans them.
-                        let rows: Vec<usize> = screen.map(|i| b.screen_to_row(i)).collect();
+                        // With word wrap a long line takes several screen rows: each draws
+                        // the whole line shifted left by x0 and cut off at x1.
+                        // (screen row, file row, display bytes s..e, x0, x1)
+                        let wrap = this.wrap_fresh();
+                        let items: Vec<(usize, usize, usize, usize, f32, f32)> = screen
+                            .map(|i| match this.wrap.segs.get(i).filter(|_| wrap) {
+                                Some(&(r, s, e, x0, x1)) => (i, r, s, e, x0, x1),
+                                None => (i, b.screen_to_row(i), 0, usize::MAX, 0., f32::INFINITY),
+                            })
+                            .collect();
+                        let rows: Vec<usize> = items.iter().map(|it| it.1).collect();
                         let range = rows.first().map_or(0..0, |&f| f..rows[rows.len() - 1] + 1);
-                        let (cw, gw, h) = (this.cw, this.gutter_w(), t.hscroll);
+                        let (cw, gw) = (this.cw, this.gutter_w());
+                        let h = if wrap { px(0.) } else { t.hscroll };
                         let sel = b.sel();
                         // ponytail: finds every match on each paint; cache per edit if big files lag.
                         let diags = this.row_diags(&range);
@@ -4844,8 +4978,13 @@ impl Ki {
                             v
                         };
                         let brackets = b.matching_bracket();
-                        rows.iter()
-                            .map(|&ix| {
+                        items
+                            .iter()
+                            .map(|&(si, ix, s, e, x0, x1)| {
+                                let (first, last) = (s == 0, x1.is_infinite());
+                                // Cards open on the screen row that holds their spot.
+                                let here = |d: usize| d >= s && (d < e || last);
+                                let dx = px(x0);
                                 let folded = b.folded_at(ix);
                                 let foldable = folded || b.fold_end(ix).is_some();
                                 let l = &b.lines[ix];
@@ -4856,7 +4995,7 @@ impl Ki {
                                     .absolute()
                                     .top_0()
                                     .bottom_0()
-                                    .left(-h)
+                                    .left(-h - dx)
                                     .flex()
                                     .items_center()
                                     .children(
@@ -4906,7 +5045,7 @@ impl Ki {
                                         StyledText::new(l.display.clone())
                                             .with_highlights(l.highlights.clone()),
                                     )
-                                    .when(folded, |d| {
+                                    .when(folded && last, |d| {
                                         d.child(
                                             div()
                                                 .id(("fold-more", ix))
@@ -4959,7 +5098,9 @@ impl Ki {
                                             .collect::<Vec<_>>(),
                                     )
                                     .when_some(
-                                        on.then(|| this.completion_card(cx)).flatten(),
+                                        (on && here(l.dbyte(b.cur.col)))
+                                            .then(|| this.completion_card(cx))
+                                            .flatten(),
                                         |d, card| {
                                             let x = caret(window, l).x(l.dbyte(b.cur.col));
                                             d.child(
@@ -4973,7 +5114,9 @@ impl Ki {
                                         },
                                     )
                                     .when_some(
-                                        on.then(|| this.signature_card(ix)).flatten(),
+                                        (on && here(l.dbyte(b.cur.col)))
+                                            .then(|| this.signature_card(ix))
+                                            .flatten(),
                                         |d, card| {
                                             let x = caret(window, l).x(l.dbyte(b.cur.col));
                                             d.child(
@@ -4989,7 +5132,10 @@ impl Ki {
                                             )
                                         },
                                     )
-                                    .when_some(this.hover_card(ix, cx), |d, (p, card)| {
+                                    .when_some(
+                                        this.hover_card(ix, cx)
+                                            .filter(|(p, _)| here(l.dbyte(p.col))),
+                                        |d, (p, card)| {
                                         let x = caret(window, l).x(l.dbyte(p.col));
                                         d.child(
                                             div().absolute().left(x).top(u(code_line())).child(
@@ -5041,7 +5187,7 @@ impl Ki {
                                             .bg(rgba(TEXT_STRONG))
                                     }));
                                 div()
-                                    .id(ix)
+                                    .id(si)
                                     .w_full()
                                     .h(u(code_line()))
                                     .flex()
@@ -5057,7 +5203,7 @@ impl Ki {
                                             .w(gw)
                                             .pr(u(22.))
                                             .flex_none()
-                                            .when(foldable, |d| {
+                                            .when(foldable && first, |d| {
                                                 d.child(
                                                     div()
                                                         .id(("fold", ix))
@@ -5095,7 +5241,7 @@ impl Ki {
                                                         ),
                                                 )
                                             })
-                                            .children(marks.iter().filter(|m| m.0 == ix).map(
+                                            .children(marks.iter().filter(|m| first && m.0 == ix).map(
                                                 |&(_, m)| {
                                                     let d = div().absolute();
                                                     match m {
@@ -5123,14 +5269,29 @@ impl Ki {
                                             .items_center()
                                             .justify_end()
                                             .text_color(rgba(if on { TEXT_2 } else { GUTTER }))
-                                            .when(numbers, |d| d.child((ix + 1).to_string())),
+                                            .when(numbers && first, |d| {
+                                                d.child((ix + 1).to_string())
+                                            }),
                                     )
-                                    .child(div().relative().flex_1().overflow_hidden().child(text))
+                                    .child(div().relative().flex_1().overflow_hidden().child(
+                                        if last {
+                                            text
+                                        } else {
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left_0()
+                                                .w(px(x1 - x0 + 1.))
+                                                .overflow_hidden()
+                                                .child(text)
+                                        },
+                                    ))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(
                                             move |this, ev: &MouseDownEvent, window, cx| {
-                                                this.code_mouse_down(ix, ev, window);
+                                                this.code_mouse_down(ix, ev, dx, window);
                                                 cx.notify();
                                             },
                                         ),
@@ -5138,9 +5299,10 @@ impl Ki {
                                     .on_mouse_move(cx.listener(
                                         move |this, ev: &MouseMoveEvent, window, cx| {
                                             if this.dragging {
-                                                this.code_mouse_drag(ix, ev, window);
+                                                this.code_mouse_drag(ix, ev, dx, window);
                                                 cx.notify();
-                                            } else if this.hover_move(ix, ev.position.x, window) {
+                                            } else if this.hover_move(ix, ev.position.x + dx, window)
+                                            {
                                                 cx.notify();
                                             }
                                         },
@@ -6320,6 +6482,15 @@ impl Render for Ki {
         }
         if std::mem::take(&mut self.reveal_h) {
             self.reveal_cursor_h(window);
+        }
+        self.update_wrap(window);
+        if std::mem::take(&mut self.reveal_wrap)
+            && self.wrap_fresh()
+            && let Some(t) = self.active_tab()
+            && let Some(b) = t.buf()
+            && let Some(i) = self.wrap_seg(b.cur.row, b.lines[b.cur.row].dbyte(b.cur.col))
+        {
+            t.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
         }
         self.ensure_lsp(cx);
         self.refresh_marks();

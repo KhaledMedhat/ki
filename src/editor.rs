@@ -210,6 +210,40 @@ pub struct Buffer {
 }
 
 /// Where `p` lands after `a..b` was replaced by text ending at `end`.
+/// Where the rows of a wrapped line start (byte offsets into `display`, the first is 0).
+/// `x` gives the caret x before a byte; a row is at most `w` wide and breaks after a
+/// space when one is in reach.
+pub fn wrap_starts(display: &str, x: &dyn Fn(usize) -> f32, w: f32) -> Vec<usize> {
+    let bounds: Vec<usize> = display
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([display.len()])
+        .collect();
+    let (mut starts, mut s, mut k) = (vec![0], 0, 0);
+    loop {
+        let x0 = x(s);
+        if x(display.len()) - x0 <= w {
+            return starts;
+        }
+        let mut j = k + 1; // furthest boundary that still fits, at least one character
+        while j + 1 < bounds.len() && x(bounds[j + 1]) - x0 <= w {
+            j += 1;
+        }
+        let mut e = bounds[j];
+        if e == display.len() {
+            return starts;
+        }
+        if let Some(sp) = display[s..e].rfind(' ')
+            && sp > 0
+        {
+            e = s + sp + 1;
+        }
+        k = bounds.iter().position(|&b| b == e).unwrap();
+        starts.push(e);
+        s = e;
+    }
+}
+
 fn shift(p: Pos, a: Pos, b: Pos, end: Pos) -> Pos {
     if p < a {
         p
@@ -1337,6 +1371,17 @@ mod tests {
 
     fn buf(t: &str) -> Buffer {
         Buffer::from_text(t, None)
+    }
+
+    #[test]
+    fn long_lines_wrap_after_spaces() {
+        let x = |i: usize| i as f32;
+        assert_eq!(wrap_starts("short", &x, 10.), vec![0]);
+        assert_eq!(wrap_starts("", &x, 10.), vec![0]);
+        assert_eq!(wrap_starts("aaaa bbbb cccc", &x, 10.), vec![0, 10]);
+        assert_eq!(wrap_starts("abcdefghijklmnop", &x, 5.), vec![0, 5, 10, 15]);
+        assert_eq!(wrap_starts("abcdefghij", &x, 10.), vec![0]); // exactly fits
+        assert_eq!(wrap_starts("ab", &x, 0.5), vec![0, 1]); // never stuck
     }
 
     #[test]

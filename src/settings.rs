@@ -39,6 +39,7 @@ pub enum Key {
     Hover,
     FormatOnSave,
     AutoClose,
+    WordWrap,
     AutoSave,
 }
 
@@ -91,6 +92,7 @@ pub const DEFS: &[Def] = &[
     Def { key: Key::Hover, id: "intel.hover", cat: Cat::Editor, label: "Hover cards", about: "Show the type, docs and problems of the code under the resting mouse", kind: Kind::Toggle, default: 1. },
     Def { key: Key::FormatOnSave, id: "editor.format_on_save", cat: Cat::Editor, label: "Format on save", about: "Let the language server tidy the file each time it is saved", kind: Kind::Toggle, default: 0. },
     Def { key: Key::AutoClose, id: "editor.auto_close", cat: Cat::Editor, label: "Close brackets and quotes", about: "Typing ( [ { or a quote adds its partner; typing the partner steps over it", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::WordWrap, id: "editor.word_wrap", cat: Cat::Editor, label: "Word wrap", about: "Long lines continue on the next row instead of running off the side", kind: Kind::Toggle, default: 0. },
     Def { key: Key::AutoSave, id: "files.auto_save", cat: Cat::Files, label: "Auto save", about: "Save changed files a second after you stop typing", kind: Kind::Toggle, default: 0. },
 ];
 
