@@ -49,6 +49,10 @@ pub enum Key {
     AgentCodex,
     AgentAccess,
     Accent,
+    TrimWhitespace,
+    FinalNewline,
+    AutoSaveDelay,
+    Exclude,
 }
 
 pub enum Kind {
@@ -61,6 +65,8 @@ pub enum Kind {
     },
     /// One of these, stored by name; the value is its index.
     Choice(&'static [&'static str]),
+    /// Free text (with this default), kept beside the numbers.
+    Text(&'static str),
 }
 
 pub struct Def {
@@ -108,12 +114,21 @@ pub const DEFS: &[Def] = &[
     Def { key: Key::AgentCodex, id: "agents.codex.enabled", cat: Cat::Agents, label: "Codex", about: "Offer Codex for new chats (runs on your own ChatGPT sign-in)", kind: Kind::Toggle, default: 1. },
     Def { key: Key::AgentAccess, id: "agents.access", cat: Cat::Agents, label: "Access for new chats", about: "Plan only looks; Edit files may change files in the project; Full access may also run any command", kind: Kind::Choice(&["Plan", "Edit files", "Full access"]), default: 1. },
     Def { key: Key::Accent, id: "appearance.accent", cat: Cat::Appearance, label: "Accent colour", about: "The colour of focus rings, selections and buttons; the theme's own, or one you like", kind: Kind::Choice(crate::theme::ACCENT_NAMES), default: 0. },
+    Def { key: Key::TrimWhitespace, id: "files.trim_trailing_whitespace", cat: Cat::Files, label: "Trim trailing spaces", about: "Remove spaces and tabs at the ends of lines when saving (not on the line you are typing in)", kind: Kind::Toggle, default: 0. },
+    Def { key: Key::FinalNewline, id: "files.insert_final_newline", cat: Cat::Files, label: "End files with a newline", about: "Add a line break at the end of the file when saving, if it has none", kind: Kind::Toggle, default: 0. },
+    Def { key: Key::AutoSaveDelay, id: "files.auto_save_delay", cat: Cat::Files, label: "Auto save after", about: "How long to wait after the last change before Auto save writes the file", kind: num(1., 10., 1., "s"), default: 1. },
+    Def { key: Key::Exclude, id: "files.exclude", cat: Cat::Files, label: "Hide files and folders", about: "Names left out of the file tree, Go to file and Search, separated by commas; * matches anything (*.log)", kind: Kind::Text(".git, target, node_modules"), default: 0. },
 ];
 
 pub struct Settings {
     vals: Vec<f32>,
-    /// Keys that are not in `DEFS` (text values such as an agent's model), kept as they are.
+    /// Keys that are not numbers in `DEFS` (text settings, an agent's model, keys from a
+    /// newer KI), kept as they are.
     extra: Map<String, Value>,
+    /// This project's `.ki/settings.json`: values that win over the ones above, never saved
+    /// from KI's Settings page.
+    over: Vec<Option<f32>>,
+    over_extra: Map<String, Value>,
 }
 
 impl Default for Settings {
@@ -121,6 +136,8 @@ impl Default for Settings {
         Self {
             vals: DEFS.iter().map(|d| d.default).collect(),
             extra: Map::new(),
+            over: vec![None; DEFS.len()],
+            over_extra: Map::new(),
         }
     }
 }
@@ -143,42 +160,89 @@ pub fn data_dir() -> PathBuf {
         .join("ki")
 }
 
+/// The numbers a settings JSON object sets, and its other keys.
+fn read(text: &str) -> (Vec<(Key, f32)>, Map<String, Value>) {
+    let Ok(Value::Object(m)) = serde_json::from_str::<Value>(text) else {
+        return (vec![], Map::new());
+    };
+    let numeric = |id: &str| DEFS.iter().any(|d| d.id == id && !matches!(d.kind, Kind::Text(_)));
+    let extra = m.iter().filter(|(k, _)| !numeric(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut vals = vec![];
+    for d in DEFS {
+        let v = match (m.get(d.id), &d.kind) {
+            (_, Kind::Text(_)) => continue,
+            (Some(Value::String(name)), Kind::Choice(names)) => match names.iter().position(|n| n == name) {
+                Some(i) => i as f32,
+                None => continue,
+            },
+            (Some(Value::Bool(b)), _) => f32::from(u8::from(*b)),
+            (Some(Value::Number(n)), _) => n.as_f64().unwrap_or(0.) as f32,
+            _ => continue,
+        };
+        vals.push((d.key, v));
+    }
+    (vals, extra)
+}
+
 impl Settings {
     pub fn file() -> PathBuf {
         config_dir().join("settings.json")
+    }
+
+    /// A project's own settings file.
+    pub fn project_file(root: &std::path::Path) -> PathBuf {
+        root.join(".ki").join("settings.json")
     }
 
     pub fn load() -> Self {
         Self::parse(&std::fs::read_to_string(Self::file()).unwrap_or_default())
     }
 
-    /// Defaults, replaced by the values the JSON object has (unknown keys are ignored).
+    /// Defaults, replaced by the values the JSON object has.
     pub fn parse(text: &str) -> Self {
         let mut s = Self::default();
-        if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(text) {
-            s.extra = m.iter().filter(|(k, _)| !DEFS.iter().any(|d| d.id == *k)).map(|(k, v)| (k.clone(), v.clone())).collect();
-            for d in DEFS {
-                let v = match m.get(d.id) {
-                    Some(Value::String(name)) => match d.kind {
-                        Kind::Choice(names) => match names.iter().position(|n| n == name) {
-                            Some(i) => i as f32,
-                            None => continue,
-                        },
-                        _ => continue,
-                    },
-                    Some(Value::Bool(b)) => f32::from(u8::from(*b)),
-                    Some(Value::Number(n)) => n.as_f64().unwrap_or(0.) as f32,
-                    _ => continue,
-                };
-                s.set(d.key, v);
-            }
+        let (vals, extra) = read(text);
+        s.extra = extra;
+        for (k, v) in vals {
+            s.set(k, v);
         }
         s
     }
 
-    /// A text value kept beside the settings (see `extra`).
+    /// Lays `root`'s `.ki/settings.json` over these settings (or clears the last one's).
+    pub fn load_project(&mut self, root: &std::path::Path) {
+        let (vals, extra) = read(&std::fs::read_to_string(Self::project_file(root)).unwrap_or_default());
+        self.over = vec![None; DEFS.len()];
+        for (k, v) in vals {
+            self.over[k as usize] = Some(clamp(k, v));
+        }
+        self.over_extra = extra;
+    }
+
+    /// True when this project's settings file decides `k`.
+    pub fn from_project(&self, k: Key) -> bool {
+        match DEFS[k as usize].kind {
+            Kind::Text(_) => self.over_extra.contains_key(DEFS[k as usize].id),
+            _ => self.over[k as usize].is_some(),
+        }
+    }
+
+    /// A text value: the project's, else the user's, else (for a text setting) its default.
     pub fn text(&self, id: &str) -> &str {
-        self.extra.get(id).and_then(Value::as_str).unwrap_or("")
+        self.over_extra
+            .get(id)
+            .or_else(|| self.extra.get(id))
+            .and_then(Value::as_str)
+            .or_else(|| DEFS.iter().find(|d| d.id == id).and_then(|d| match d.kind {
+                Kind::Text(default) => Some(default),
+                _ => None,
+            }))
+            .unwrap_or("")
+    }
+
+    /// A text setting's value.
+    pub fn text_of(&self, k: Key) -> &str {
+        self.text(DEFS[k as usize].id)
     }
 
     pub fn set_text(&mut self, id: &str, v: &str) {
@@ -192,11 +256,12 @@ impl Settings {
     pub fn to_json(&self) -> String {
         let mut m = self.extra.clone();
         for d in DEFS {
-            let v = self.get(d.key);
+            let v = self.vals[d.key as usize];
             let v = match d.kind {
                 Kind::Toggle => Value::Bool(v != 0.),
                 Kind::Number { .. } => Value::from(v as i64),
                 Kind::Choice(names) => Value::from(names[v as usize]),
+                Kind::Text(_) => continue,
             };
             m.insert(d.id.into(), v);
         }
@@ -212,25 +277,32 @@ impl Settings {
     }
 
     pub fn get(&self, k: Key) -> f32 {
-        self.vals[k as usize]
+        self.over[k as usize].unwrap_or(self.vals[k as usize])
     }
 
     pub fn on(&self, k: Key) -> bool {
         self.get(k) != 0.
     }
 
-    /// Sets a value, kept in range and on its step.
+    /// Sets a value, kept in range and on its step. A text setting goes through `set_text`.
     pub fn set(&mut self, k: Key, v: f32) {
-        let d = &DEFS[k as usize];
-        self.vals[k as usize] = match d.kind {
-            Kind::Toggle => f32::from(u8::from(v != 0.)),
-            Kind::Number { min, max, step, .. } => ((v / step).round() * step).clamp(min, max),
-            Kind::Choice(names) => v.round().clamp(0., (names.len() - 1) as f32),
-        };
+        self.vals[k as usize] = clamp(k, v);
     }
 
     pub fn is_default(&self, k: Key) -> bool {
-        self.get(k) == DEFS[k as usize].default
+        match DEFS[k as usize].kind {
+            Kind::Text(_) => !self.extra.contains_key(DEFS[k as usize].id),
+            _ => self.vals[k as usize] == DEFS[k as usize].default,
+        }
+    }
+}
+
+fn clamp(k: Key, v: f32) -> f32 {
+    match DEFS[k as usize].kind {
+        Kind::Toggle => f32::from(u8::from(v != 0.)),
+        Kind::Number { min, max, step, .. } => ((v / step).round() * step).clamp(min, max),
+        Kind::Choice(names) => v.round().clamp(0., (names.len() - 1) as f32),
+        Kind::Text(_) => 0.,
     }
 }
 
@@ -260,6 +332,23 @@ mod tests {
         assert_eq!(back.text("agents.claude.model"), "opus");
         assert_eq!(back.get(Key::TabSize), 2.);
         assert!(back.to_json().contains("future.thing"));
+    }
+
+    #[test]
+    fn project_settings_win_and_are_not_saved() {
+        let root = std::env::temp_dir().join(format!("ki-proj-set-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".ki")).unwrap();
+        std::fs::write(Settings::project_file(&root), r#"{"editor.tab_size": 2, "files.exclude": "dist"}"#).unwrap();
+        let mut s = Settings::parse(r#"{"editor.tab_size": 8}"#);
+        assert_eq!(s.text_of(Key::Exclude), ".git, target, node_modules");
+        s.load_project(&root);
+        assert_eq!(s.get(Key::TabSize), 2.);
+        assert!(s.from_project(Key::TabSize) && s.from_project(Key::Exclude));
+        assert_eq!(s.text_of(Key::Exclude), "dist");
+        let saved = Settings::parse(&s.to_json());
+        assert_eq!(saved.get(Key::TabSize), 8.);
+        assert_eq!(saved.text_of(Key::Exclude), ".git, target, node_modules");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

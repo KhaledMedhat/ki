@@ -1359,6 +1359,37 @@ impl Buffer {
         found.len()
     }
 
+    /// Before a save: drops trailing spaces (not on the caret's row, so typing is not
+    /// disturbed) and makes sure the file ends with a newline. One undo step.
+    pub fn tidy(&mut self, trim: bool, final_newline: bool) {
+        if self.readonly {
+            return;
+        }
+        if final_newline {
+            self.final_newline = true;
+        }
+        if !trim {
+            return;
+        }
+        let rows: Vec<usize> = (0..self.lines.len())
+            .filter(|&r| r != self.cur.row && self.lines[r].text.ends_with([' ', '\t']))
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let keep = (self.cur, self.anchor);
+        let mut lines: Vec<String> = self.lines.iter().map(|l| l.text.to_string()).collect();
+        for r in rows {
+            let n = lines[r].trim_end_matches([' ', '\t']).len();
+            lines[r].truncate(n);
+        }
+        let last = self.lines.len() - 1;
+        let end = Pos::new(last, self.lines[last].len());
+        self.replace(Pos::default(), end, &lines.join("\n"), false);
+        self.move_to(keep.1, false);
+        self.move_to(keep.0, true);
+    }
+
     pub fn undo(&mut self) {
         if let Some(s) = self.undo.pop() {
             let now = self.snapshot();
@@ -1382,6 +1413,21 @@ mod tests {
 
     fn buf(t: &str) -> Buffer {
         Buffer::from_text(t, None)
+    }
+
+    #[test]
+    fn tidy_trims_other_rows_and_adds_a_newline() {
+        let mut b = buf("a  
+b	
+c ");
+        b.move_to(Pos::new(2, 2), false);
+        b.tidy(true, true);
+        assert_eq!(b.text(), "a
+b
+c 
+");
+        b.undo();
+        assert_eq!(b.lines[0].text.as_ref(), "a  ");
     }
 
     #[test]

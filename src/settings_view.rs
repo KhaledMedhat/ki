@@ -60,7 +60,11 @@ impl Ki {
 
     /// Sets a value, puts it to work and saves the file.
     pub(crate) fn change_setting(&mut self, k: Key, v: f32) {
-        self.settings.set(k, v);
+        match DEFS[k as usize].kind {
+            // Only Reset comes here for text: back to the default.
+            Kind::Text(_) => self.settings.set_text(DEFS[k as usize].id, ""),
+            _ => self.settings.set(k, v),
+        }
         self.apply_setting(k);
         self.save_settings();
     }
@@ -98,6 +102,11 @@ impl Ki {
             }
             Key::AutoClose => editor::set_auto_close(s.on(Key::AutoClose)),
             Key::SidebarWidth => self.sidebar_w = s.get(Key::SidebarWidth),
+            Key::Exclude => {
+                set_exclude(s.text_of(Key::Exclude));
+                self.tree_refresh();
+                self.files.clear();
+            }
             _ => {}
         }
     }
@@ -284,9 +293,21 @@ impl Ki {
                 div()
                     .px(u(12.))
                     .pt(u(14.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(u(6.))
                     .text_size(u(SMALL_SIZE))
                     .text_color(rgba(TEXT_3))
-                    .child(format!("Saved to {}", settings::Settings::file().display())),
+                    .child(format!("Saved to {}", settings::Settings::file().display()))
+                    .child(pill_button("set-json", "Edit as JSON", false).h(u(26.)).on_click(cx.listener(|this, _, window, cx| {
+                        this.run(Cmd::SettingsJson, window, cx);
+                        cx.notify();
+                    })))
+                    .child(pill_button("set-project", "This project's settings", false).h(u(26.)).on_click(cx.listener(|this, _, window, cx| {
+                        this.run(Cmd::ProjectSettings, window, cx);
+                        cx.notify();
+                    }))),
             )
             .into_any_element()
         };
@@ -361,7 +382,24 @@ impl Ki {
                     .flex()
                     .flex_col()
                     .gap(u(2.))
-                    .child(div().text_color(rgba(TEXT_STRONG)).child(label))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(u(8.))
+                            .child(div().text_color(rgba(TEXT_STRONG)).child(label))
+                            .when(matches!(r, Row::Setting(k) if self.settings.from_project(k)), |d| {
+                                d.child(
+                                    div()
+                                        .px(u(6.))
+                                        .rounded(u(4.))
+                                        .bg(rgba(RAISED))
+                                        .text_size(u(TINY_SIZE))
+                                        .text_color(rgba(TEXT_2))
+                                        .child("Set by this project"),
+                                )
+                            }),
+                    )
                     .child(
                         div()
                             .text_size(u(SMALL_SIZE))
@@ -416,6 +454,34 @@ impl Ki {
     fn setting_control(&self, k: Key, cx: &mut Context<Self>) -> Div {
         let v = self.settings.get(k);
         match DEFS[k as usize].kind {
+            Kind::Text(_) => {
+                let editing = self.field == Some(Field::SetText(k));
+                let value = if editing { self.set_draft.clone() } else { self.settings.text_of(k).to_string() };
+                div().w(u(300.)).flex_none().child(
+                    div()
+                        .id(("set-text", k as usize))
+                        .h(u(30.))
+                        .px(u(10.))
+                        .flex()
+                        .items_center()
+                        .rounded(u(R_ROW))
+                        .bg(rgba(OVERLAY))
+                        .border_1()
+                        .border_color(rgba(if editing { FOCUS } else { LINE_STRONG }))
+                        .cursor_text()
+                        .text_size(u(SMALL_SIZE))
+                        .text_color(rgba(TEXT_STRONG))
+                        .child(clip_path(value))
+                        .when(editing, |d| d.child(div().w(u(2.)).h(u(16.)).flex_none().bg(rgba(TEXT_STRONG))))
+                        .tooltip(tip("Click to change; Enter keeps it, Esc cancels", None))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_draft = this.settings.text_of(k).to_string();
+                            this.field = Some(Field::SetText(k));
+                            cx.notify();
+                        })),
+                )
+            }
             Kind::Toggle => {
                 let on = v != 0.;
                 div().child(

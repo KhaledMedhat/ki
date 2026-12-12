@@ -49,7 +49,34 @@ use gpui_platform::application;
 use keymap::{COMMANDS, Cmd, Keymap};
 use theme::*;
 
-const IGNORED: &[&str] = &[".git", "target", "node_modules"];
+/// Names the file tree, Go to file and Search leave out (Settings, Hide files and folders).
+static EXCLUDE: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+fn set_exclude(list: &str) {
+    let v = list.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+    *EXCLUDE.write().unwrap() = v;
+}
+
+/// `name` matches `pat`, where * stands for any run of characters (case ignored).
+fn glob(pat: &str, name: &str) -> bool {
+    fn go(p: &[u8], n: &[u8]) -> bool {
+        match p.split_first() {
+            None => n.is_empty(),
+            Some((b'*', rest)) => (0..=n.len()).any(|i| go(rest, &n[i..])),
+            Some((c, rest)) => n.split_first().is_some_and(|(d, nr)| c.eq_ignore_ascii_case(d) && go(rest, nr)),
+        }
+    }
+    go(pat.as_bytes(), name.as_bytes())
+}
+
+#[test]
+fn globs_match_names() {
+    assert!(glob("node_modules", "node_modules"));
+    assert!(glob("*.log", "Build.LOG"));
+    assert!(glob("dist*", "dist-old"));
+    assert!(!glob("*.log", "log.txt"));
+    assert!(!glob("target", "targets"));
+}
 const MAX_FILES: usize = 20_000;
 const MAX_RESULTS: usize = 12;
 
@@ -705,6 +732,8 @@ enum Field {
     Rename,
     Settings,
     TreeName,
+    /// A text setting being edited (its draft is `set_draft`).
+    SetText(settings::Key),
 }
 
 /// Find in files: per file, (row, byte column, line).
@@ -796,6 +825,7 @@ struct Ki {
     tree_menu: Option<(Option<PathBuf>, Point<Pixels>)>,
     tree_edit: Option<TreeEdit>,
     tree_name: String,
+    set_draft: String,
     /// Cut or copied in the tree: (path, cut).
     tree_clip: Option<(PathBuf, bool)>,
     ext_rows: Vec<ExtRow>,
@@ -952,7 +982,11 @@ fn search_files(root: &Path, files: &[String], query: &str) -> (Hits, bool) {
 }
 
 fn visible(name: &str) -> bool {
-    !IGNORED.contains(&name)
+    let ex = EXCLUDE.read().unwrap();
+    if ex.is_empty() {
+        return ![".git", "target", "node_modules"].contains(&name);
+    }
+    !ex.iter().any(|p| glob(p, name))
 }
 
 fn read_dir_sorted(dir: &Path, depth: usize) -> Vec<Entry> {
@@ -1294,6 +1328,7 @@ impl Ki {
             tree_menu: None,
             tree_edit: None,
             tree_name: String::new(),
+            set_draft: String::new(),
             tree_clip: None,
             ext_rows: vec![],
             ext_jobs: vec![],
@@ -1349,6 +1384,7 @@ impl Ki {
             session_saved: String::new(),
             edited_at: HashMap::new(),
         };
+        ki.settings.load_project(&ki.root);
         ki.apply_all_settings();
         ki.restore_session();
         ki
@@ -1366,6 +1402,7 @@ impl Ki {
         self.split = None;
         self.watcher = watch(&root);
         self.intel = Default::default();
+        self.settings.load_project(&root);
         remember_folder(&root);
         self.root = root;
     }
@@ -1441,7 +1478,7 @@ impl Ki {
         };
         let ignored = |r: &Path| {
             r.components()
-                .any(|c| IGNORED.contains(&&*c.as_os_str().to_string_lossy()))
+                .any(|c| !visible(&c.as_os_str().to_string_lossy()))
         };
         let rels: Vec<PathBuf> = paths.iter().filter_map(rel).collect();
         let files = rels.iter().any(|r| !ignored(r));
@@ -1810,7 +1847,8 @@ impl Ki {
                 Some(&(e, at)) if e == b.edits => at,
                 _ => Instant::now(),
             };
-            if since.elapsed() >= Duration::from_secs(1) {
+            let wait = self.settings.get(settings::Key::AutoSaveDelay) as u64;
+            if since.elapsed() >= Duration::from_secs(wait) {
                 due.push(i);
             } else {
                 seen.insert(p.to_path_buf(), (b.edits, since));
@@ -2431,6 +2469,10 @@ impl Ki {
         if buf.readonly {
             return true;
         }
+        let (trim, newline) = (self.settings.on(settings::Key::TrimWhitespace), self.settings.on(settings::Key::FinalNewline));
+        if trim || newline {
+            buf.tidy(trim, newline);
+        }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         match std::fs::write(&path, buf.text()) {
             Ok(()) => {
@@ -2439,6 +2481,12 @@ impl Ki {
                 self.status = Some(format!("Saved {name}").into());
                 self.lsp_saved(&path);
                 self.git = git::status(&self.root);
+                // Saved a settings file by hand: use it now.
+                if path == settings::Settings::file() || path == settings::Settings::project_file(&self.root) {
+                    self.settings = settings::Settings::load();
+                    self.settings.load_project(&self.root);
+                    self.apply_all_settings();
+                }
                 true
             }
             Err(e) => {
@@ -2521,6 +2569,23 @@ impl Ki {
             Cmd::ProjectSymbol => self.open_quick_open("#"),
             Cmd::Shortcuts => self.open_settings(Some(settings::Cat::Shortcuts)),
             Cmd::Settings => self.open_settings(None),
+            Cmd::SettingsJson | Cmd::ProjectSettings => {
+                let f = if cmd == Cmd::SettingsJson {
+                    settings::Settings::file()
+                } else {
+                    settings::Settings::project_file(&self.root)
+                };
+                if !f.exists() {
+                    if let Some(d) = f.parent() {
+                        let _ = std::fs::create_dir_all(d);
+                    }
+                    let _ = std::fs::write(&f, "{
+}
+");
+                    self.tree_refresh();
+                }
+                self.open(f);
+            }
             Cmd::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
             Cmd::SwitchBranch => self.open_branches(),
             Cmd::InstallKi => {
@@ -3909,6 +3974,7 @@ impl Ki {
             Field::Rename => &mut self.intel.rename_to,
             Field::Settings => &mut self.set_query,
             Field::TreeName => &mut self.tree_name,
+            Field::SetText(_) => &mut self.set_draft,
         }
     }
 
@@ -3934,6 +4000,16 @@ impl Ki {
             Field::Rename => self.do_rename(),
             Field::Settings => self.field = None,
             Field::TreeName => self.tree_commit(),
+            Field::SetText(k) => {
+                let v = self.set_draft.trim().to_string();
+                let id = settings::DEFS[k as usize].id;
+                // The default is kept as "no value", so it follows KI's default later.
+                let default = matches!(settings::DEFS[k as usize].kind, settings::Kind::Text(d) if d == v);
+                self.settings.set_text(id, if default { "" } else { &v });
+                self.apply_setting(k);
+                self.save_settings();
+                self.field = None;
+            }
         }
     }
 
@@ -5362,6 +5438,7 @@ impl Ki {
             Field::Rename => self.intel.rename_to.clone(),
             Field::Settings => self.set_query.clone(),
             Field::TreeName => self.tree_name.clone(),
+            Field::SetText(_) => self.set_draft.clone(),
         };
         let empty = value.is_empty();
         div()
