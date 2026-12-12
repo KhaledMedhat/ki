@@ -17,10 +17,7 @@ pub struct Session {
 fn file(root: &Path) -> PathBuf {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     root.to_string_lossy().to_lowercase().hash(&mut h);
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("ki")
+    crate::settings::config_dir()
         .join("sessions")
         .join(format!("{:x}.json", h.finish()))
 }

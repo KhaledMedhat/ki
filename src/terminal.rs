@@ -43,6 +43,7 @@ pub enum Kind {
     Wsl,
 }
 
+#[cfg(windows)]
 pub const KINDS: &[(Kind, &str)] = &[
     (Kind::Pwsh, "PowerShell 7"),
     (Kind::PowerShell, "Windows PowerShell"),
@@ -50,6 +51,10 @@ pub const KINDS: &[(Kind, &str)] = &[
     (Kind::GitBash, "Git Bash"),
     (Kind::Wsl, "WSL"),
 ];
+
+/// Outside Windows the bash kind is the system's own bash.
+#[cfg(not(windows))]
+pub const KINDS: &[(Kind, &str)] = &[(Kind::GitBash, "bash"), (Kind::Pwsh, "PowerShell 7")];
 
 impl Kind {
     pub fn label(self) -> &'static str {
@@ -59,12 +64,13 @@ impl Kind {
     /// The program, if it is installed.
     pub fn program(self) -> Option<PathBuf> {
         match self {
-            Kind::Pwsh => which("pwsh.exe"),
-            Kind::PowerShell => which("powershell.exe"),
-            Kind::Cmd => which("cmd.exe"),
-            Kind::GitBash => git_bash(),
+            Kind::Pwsh => which("pwsh"),
+            Kind::PowerShell => which("powershell"),
+            Kind::Cmd => which("cmd"),
+            Kind::GitBash if cfg!(windows) => git_bash(),
+            Kind::GitBash => which("bash"),
             // wsl.exe ships with Windows; it is only usable once a distribution is installed.
-            Kind::Wsl => which("wsl.exe").filter(|w| {
+            Kind::Wsl => which("wsl").filter(|w| {
                 let mut c = std::process::Command::new(w);
                 c.args(["-l", "-q"]);
                 #[cfg(windows)]
@@ -87,9 +93,10 @@ pub fn available() -> Vec<Kind> {
         .collect()
 }
 
-fn which(exe: &str) -> Option<PathBuf> {
+fn which(name: &str) -> Option<PathBuf> {
+    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join(exe))
+        .map(|d| d.join(&exe))
         .find(|p| p.is_file())
 }
 
@@ -103,7 +110,7 @@ fn git_bash() -> Option<PathBuf> {
         .collect();
     tries.extend(env("LOCALAPPDATA").map(|p| p.join("Programs").join("Git")));
     // git.exe lives in Git\cmd or Git\bin
-    tries.extend(which("git.exe").and_then(|g| Some(g.parent()?.parent()?.to_path_buf())));
+    tries.extend(which("git").and_then(|g| Some(g.parent()?.parent()?.to_path_buf())));
     tries
         .into_iter()
         .map(|g| g.join("bin").join("bash.exe"))

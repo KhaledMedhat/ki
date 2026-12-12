@@ -1,20 +1,82 @@
-# Push a tag like v0.2.0 to build KI on Windows and publish ki.exe as a release.
-# KI's "Check for updates" looks at the latest release (while the repository's releases are public).
+# Builds KI for Windows (ki.exe + KI-Setup.exe), macOS (KI.dmg) and Linux (tar.gz).
+# Run by hand (Actions > release > Run workflow) for the files only; push a tag like
+# v0.2.0 to also publish them as a release. KI's "Check for updates" reads the latest
+# release's ki.exe (while the repository's releases are public).
 name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
   windows:
     runs-on: windows-latest
+    defaults: { run: { shell: bash } }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --release
       - run: cargo build --release
+      - name: Installer
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          command -v makensis || choco install nsis -y --no-progress
+          "/c/Program Files (x86)/NSIS/makensis.exe" -V2 -DVERSION=$v installer/ki.nsi
+          mkdir dist && cp target/release/ki.exe target/release/KI-Setup-$v.exe dist/
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: dist/* }
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: App and disk image
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          app=dmg/KI.app
+          mkdir -p $app/Contents/MacOS $app/Contents/Resources
+          cp target/release/ki $app/Contents/MacOS/
+          cp assets/brand/ki.icns $app/Contents/Resources/
+          sed "s/VERSION/$v/g" installer/Info.plist > $app/Contents/Info.plist
+          codesign --force --deep -s - $app  # ad-hoc: not notarized
+          ln -s /Applications dmg/Applications
+          mkdir dist
+          hdiutil create -volname KI -srcfolder dmg -ov -format UDZO dist/KI-$v-macos-arm64.dmg
+      - uses: actions/upload-artifact@v4
+        with: { name: macos, path: dist/* }
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev \
+            libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev libasound2-dev libssl-dev libzstd-dev
+      - run: cargo build --release
+      - name: Archive
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          mkdir -p ki/share/applications ki/share/icons/hicolor/512x512/apps ki/bin dist
+          cp target/release/ki ki/bin/
+          cp installer/ki.desktop ki/share/applications/
+          cp assets/brand/ki-512.png ki/share/icons/hicolor/512x512/apps/ki.png
+          tar -czf dist/ki-$v-linux-x86_64.tar.gz ki
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: dist/* }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, macos, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
       - uses: softprops/action-gh-release@v2
         with:
-          files: target/release/ki.exe
+          files: dist/*
           generate_release_notes: true

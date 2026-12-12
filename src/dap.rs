@@ -416,7 +416,7 @@ impl Session {
 pub fn python() -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .filter(|d| !d.to_string_lossy().contains("WindowsApps"))
-        .map(|d| d.join("python.exe"))
+        .flat_map(|d| [d.join("python.exe"), d.join("python3")])
         .find(|p| p.is_file())
 }
 

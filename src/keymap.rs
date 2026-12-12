@@ -182,11 +182,7 @@ fn clash(a: &str, b: &str) -> bool {
 
 impl Keymap {
     pub fn file() -> PathBuf {
-        std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join("ki")
-            .join("keybindings.txt")
+        crate::settings::config_dir().join("keybindings.txt")
     }
 
     pub fn load() -> Self {

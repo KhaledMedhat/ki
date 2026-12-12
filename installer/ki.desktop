@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=KI
+Comment=Fast native code editor
+Exec=ki %F
+Icon=ki
+Terminal=false
+Categories=Development;TextEditor;IDE;

@@ -92,11 +92,21 @@ pub struct Cmd {
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("ki")
-        .join("servers")
+    crate::settings::data_dir().join("servers")
+}
+
+/// `name` as this system names programs (`name.exe` on Windows).
+fn exe(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// KI downloads ready-made programs for Windows only so far.
+fn windows_only(what: &str) -> Result<(), String> {
+    if cfg!(windows) {
+        Ok(())
+    } else {
+        Err(format!("install {what} and put it on PATH"))
+    }
 }
 
 fn which(exe: &str) -> Option<PathBuf> {
@@ -119,8 +129,8 @@ impl Server {
     /// True when starting needs a download first.
     pub fn needs_download(&self) -> bool {
         let on_path = match &self.get {
-            Get::Github { bin, .. } => which(&format!("{bin}.exe")).is_some(),
-            Get::Go => which("gopls.exe").is_some(),
+            Get::Github { bin, .. } => which(&exe(bin)).is_some(),
+            Get::Go => which(&exe("gopls")).is_some(),
             _ => false,
         };
         !on_path && !self.dir().join(".ok").is_file()
@@ -137,10 +147,11 @@ impl Server {
                 bin,
                 args,
             } => {
-                let exe = format!("{bin}.exe");
+                let exe = exe(bin);
                 let program = match which(&exe) {
                     Some(p) => p,
                     None => {
+                        windows_only(bin)?;
                         install(&dir, |d| {
                             let url = github_asset(repo, asset)?;
                             if url.ends_with(".exe") {
@@ -167,7 +178,7 @@ impl Server {
                     let npm = node
                         .parent()
                         .unwrap_or(Path::new(""))
-                        .join(r"node_modules\npm\bin\npm-cli.js");
+                        .join(if cfg!(windows) { "node_modules/npm/bin/npm-cli.js" } else { "../lib/node_modules/npm/bin/npm-cli.js" });
                     run(Command::new(&node)
                         .arg(npm)
                         .args(["install", "--no-audit", "--no-fund", "--prefix"])
@@ -190,17 +201,17 @@ impl Server {
                 })
             }
             Get::Go => {
-                let program = match which("gopls.exe") {
+                let program = match which(&exe("gopls")) {
                     Some(p) => p,
                     None => {
                         let go =
-                            which("go.exe").ok_or("Go code needs the Go toolchain (go.dev/dl)")?;
+                            which(&exe("go")).ok_or("Go code needs the Go toolchain (go.dev/dl)")?;
                         install(&dir, |d| {
                             run(Command::new(&go)
                                 .args(["install", "golang.org/x/tools/gopls@latest"])
                                 .env("GOBIN", d))
                         })?;
-                        dir.join("gopls.exe")
+                        dir.join(exe("gopls"))
                     }
                 };
                 Ok(Cmd {
@@ -266,6 +277,7 @@ impl Server {
 /// CodeLLDB's debug adapter (Rust, C, C++), downloaded once with its own LLDB.
 pub fn codelldb() -> Result<PathBuf, String> {
     let dir = home().join("codelldb");
+    windows_only("CodeLLDB")?;
     install(&dir, |d| {
         let url = github_asset("vadimcn/codelldb", "win32-x64.vsix")?;
         let f = d.join("codelldb.zip");
@@ -274,7 +286,7 @@ pub fn codelldb() -> Result<PathBuf, String> {
         let _ = std::fs::remove_file(f);
         Ok(())
     })?;
-    find(&dir, "codelldb.exe").ok_or_else(|| "the CodeLLDB download has no codelldb.exe".into())
+    find(&dir, &exe("codelldb")).ok_or_else(|| "the CodeLLDB download has no codelldb.exe".into())
 }
 
 /// True once CodeLLDB is on disk (so starting needs no download).
@@ -296,9 +308,10 @@ fn install(dir: &Path, work: impl FnOnce(&Path) -> Result<(), String>) -> Result
 
 /// node.exe: on PATH, else KI's own copy of the current LTS.
 fn node() -> Result<PathBuf, String> {
-    if let Some(p) = which("node.exe") {
+    if let Some(p) = which(&exe("node")) {
         return Ok(p);
     }
+    windows_only("Node.js")?;
     let dir = home().join("node");
     install(&dir, |d| {
         let index: serde_json::Value =
@@ -323,13 +336,14 @@ fn node() -> Result<PathBuf, String> {
 
 /// java.exe 21 or newer: on PATH, else KI's own Temurin runtime.
 fn java() -> Result<PathBuf, String> {
-    if let Some(p) = which("java.exe") {
+    if let Some(p) = which(&exe("java")) {
         let out = Command::new(&p).arg("-version").output();
         let text = out.map(|o| String::from_utf8_lossy(&o.stderr).into_owned());
         if text.is_ok_and(|t| java_major(&t) >= 21) {
             return Ok(p);
         }
     }
+    windows_only("Java 21")?;
     let dir = home().join("jre");
     install(&dir, |d| {
         let file = d.join("jre.zip");
@@ -385,10 +399,14 @@ fn github_asset(repo: &str, part: &str) -> Result<String, String> {
         .ok_or(format!("no {part} in {repo}'s latest release"))
 }
 
-/// Windows' own curl and tar (not Git's, which may come first on PATH).
-fn system(exe: &str) -> PathBuf {
-    let root = std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into());
-    Path::new(&root).join("System32").join(exe)
+/// Windows' own curl and tar (not Git's, which may come first on PATH); elsewhere, PATH's.
+fn system(name: &str) -> PathBuf {
+    if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into());
+        Path::new(&root).join("System32").join(exe(name))
+    } else {
+        PathBuf::from(name)
+    }
 }
 
 fn run(cmd: &mut Command) -> Result<(), String> {
@@ -411,7 +429,7 @@ fn run(cmd: &mut Command) -> Result<(), String> {
 }
 
 pub(crate) fn fetch(url: &str, to: &Path) -> Result<(), String> {
-    run(Command::new(system("curl.exe"))
+    run(Command::new(system("curl"))
         .args(["-fsSL", "--retry", "2", "-o"])
         .arg(to)
         .arg(url))
@@ -419,7 +437,7 @@ pub(crate) fn fetch(url: &str, to: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn fetch_text(url: &str) -> Result<String, String> {
-    let out = Command::new(system("curl.exe"))
+    let out = Command::new(system("curl"))
         .args(["-fsSL", url])
         .output()
         .map_err(|e| e.to_string())?;
@@ -430,7 +448,7 @@ pub(crate) fn fetch_text(url: &str) -> Result<String, String> {
 }
 
 fn unpack(file: &Path, dir: &Path) -> Result<(), String> {
-    run(Command::new(system("tar.exe"))
+    run(Command::new(system("tar"))
         .arg("-xf")
         .arg(file)
         .arg("-C")

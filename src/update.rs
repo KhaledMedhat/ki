@@ -19,6 +19,9 @@ pub fn newer(tag: &str, now: &str) -> bool {
 
 /// The latest release, if it is newer than this KI: (tag, download URL of ki.exe).
 pub fn check() -> Result<Option<(String, String)>, String> {
+    if !cfg!(windows) {
+        return Err("on this system, get new versions from the releases page".into());
+    }
     let text = crate::servers::fetch_text(&format!("https://api.github.com/repos/{REPO}/releases/latest"))?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let tag = v["tag_name"].as_str().ok_or("no releases yet")?.to_string();
@@ -60,11 +63,7 @@ pub fn cleanup() {
 
 /// Where Install puts KI: the per-user programs folder, no admin rights needed.
 pub fn install_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Programs")
-        .join("KI")
+    crate::settings::data_dir().with_file_name("Programs").join("KI")
 }
 
 /// True when this KI is the installed one.
@@ -74,6 +73,9 @@ pub fn is_installed() -> bool {
 
 /// Copies this KI into `install_dir` and adds it to the Start menu. Returns the new exe.
 pub fn install() -> Result<PathBuf, String> {
+    if !cfg!(windows) {
+        return Err("on this system, install KI from its disk image or package".into());
+    }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = install_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

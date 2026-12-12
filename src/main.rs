@@ -1048,15 +1048,25 @@ fn open_terminal(dir: &Path, run: Option<&str>) {
     if let Some(cmd) = run {
         ps = format!("{ps}; {cmd}");
     }
-    spawn_free(Command::new("cmd").args([
-        "/C",
-        "start",
-        "",
-        "powershell",
-        "-NoExit",
-        "-Command",
-        &ps,
-    ]));
+    if cfg!(windows) {
+        spawn_free(Command::new("cmd").args(["/C", "start", "", "powershell", "-NoExit", "-Command", &ps]));
+    } else if cfg!(target_os = "macos") {
+        // ponytail: the command is not run here; Terminal opens in the folder.
+        spawn_free(Command::new("open").args(["-a", "Terminal"]).arg(dir));
+    } else {
+        spawn_free(Command::new("x-terminal-emulator").current_dir(dir));
+    }
+}
+
+/// The system's file manager: Explorer, Finder or the desktop's own.
+fn file_manager() -> &'static str {
+    if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    }
 }
 
 /// Starts a program that should outlive KI (outside KI's job, if Windows lets it).
@@ -1258,6 +1268,7 @@ impl Ki {
         self.split = None;
         self.watcher = watch(&root);
         self.intel = Default::default();
+        remember_folder(&root);
         self.root = root;
     }
 
@@ -2219,7 +2230,7 @@ impl Ki {
             Cmd::ExternalTerminal => open_terminal(&self.root, None),
             Cmd::CargoRun => self.term_run("cargo run", cx),
             Cmd::Reveal => {
-                spawn_free(Command::new("explorer").arg(&self.root));
+                spawn_free(Command::new(file_manager()).arg(&self.root));
             }
             Cmd::OpenFolder => self.guard_unsaved(None, window, cx, |_, _, cx| {
                 let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -8133,12 +8144,43 @@ impl Render for Ki {
     }
 }
 
+fn last_folder_file() -> PathBuf {
+    settings::config_dir().join("last-folder.txt")
+}
+
+fn remember_folder(root: &Path) {
+    let f = last_folder_file();
+    let _ = std::fs::create_dir_all(f.parent().unwrap_or(Path::new(".")));
+    let _ = std::fs::write(f, root.to_string_lossy().as_bytes());
+}
+
+/// The folder to open: the one named on the command line; else the current folder when
+/// started from a shell in it; else (started from the Start menu, Finder or a dock) the
+/// folder open last time, or home.
+fn start_folder() -> PathBuf {
+    if let Some(a) = std::env::args().nth(1) {
+        return PathBuf::from(a);
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    let launched = cwd.parent().is_none()
+        || Some(&cwd) == exe_dir.as_ref()
+        || cwd.to_string_lossy().to_lowercase().ends_with("system32");
+    if !launched {
+        return cwd;
+    }
+    std::fs::read_to_string(last_folder_file())
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.is_dir())
+        .or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from))
+        .unwrap_or(cwd)
+}
+
 fn main() {
-    let root = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().expect("no current dir"));
+    let root = start_folder();
     let root = std::path::absolute(&root).unwrap_or(root);
+    remember_folder(&root);
     #[cfg(windows)]
     tie_children_to_ki();
 

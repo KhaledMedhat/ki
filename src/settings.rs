@@ -112,13 +112,27 @@ impl Default for Settings {
     }
 }
 
+/// KI's settings folder: %APPDATA%\ki on Windows, ~/.config/ki elsewhere.
+pub fn config_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_default()
+        .join("ki")
+}
+
+/// KI's downloads folder: %LOCALAPPDATA%\ki on Windows, ~/.local/share/ki elsewhere.
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("ki")
+}
+
 impl Settings {
     pub fn file() -> PathBuf {
-        std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join("ki")
-            .join("settings.json")
+        config_dir().join("settings.json")
     }
 
     pub fn load() -> Self {
