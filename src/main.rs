@@ -905,6 +905,11 @@ fn active_after_close(active: usize, closed: usize, len: usize) -> Option<usize>
     })
 }
 
+/// Quick open's @ (symbols in the file) and # (symbols in the project).
+fn is_symbol_query(q: &str) -> bool {
+    q.starts_with('@') || q.starts_with('#')
+}
+
 /// Opens a PowerShell window in `dir`, optionally running a command.
 fn open_terminal(dir: &Path, run: Option<&str>) {
     let mut ps = format!(
@@ -1417,6 +1422,8 @@ impl Ki {
         match cmd {
             Cmd::QuickOpen => self.open_quick_open(""),
             Cmd::Palette => self.open_quick_open(">"),
+            Cmd::GoToSymbol => self.open_quick_open("@"),
+            Cmd::ProjectSymbol => self.open_quick_open("#"),
             Cmd::Shortcuts => self.open_settings(Some(settings::Cat::Shortcuts)),
             Cmd::Settings => self.open_settings(None),
             Cmd::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
@@ -1547,6 +1554,8 @@ impl Ki {
             Cmd::GoToDefinition
             | Cmd::FindReferences
             | Cmd::Format
+            | Cmd::GoToSymbol
+            | Cmd::ProjectSymbol
             | Cmd::SignatureHelp
             | Cmd::Complete
             | Cmd::Rename => file,
@@ -2985,6 +2994,9 @@ impl Ki {
         let len = match &self.popover {
             Popover::None | Popover::Menu { .. } => return false,
             Popover::Project { .. } => self.project_items().len(),
+            Popover::QuickOpen { query, .. } if is_symbol_query(query) => {
+                self.symbol_results(query).len()
+            }
             Popover::QuickOpen { query, .. } => match query.strip_prefix('>') {
                 Some(q) => self.palette_results(q).len(),
                 None => self.quick_open_results(query).len(),
@@ -3025,6 +3037,11 @@ impl Ki {
                 Popover::Project { .. } => {
                     if let Some(a) = self.project_items().get(i).map(|x| x.0) {
                         self.run(a, window, cx);
+                    }
+                }
+                Popover::QuickOpen { query, .. } if is_symbol_query(query) => {
+                    if let Some((s, _)) = self.symbol_results(query).get(i) {
+                        self.go_to_symbol(*s);
                     }
                 }
                 Popover::QuickOpen { query, .. } if query.starts_with('>') => {
@@ -5520,13 +5537,25 @@ impl Ki {
             }
             Popover::QuickOpen { query, sel } => {
                 let sel = *sel;
+                let symbols = is_symbol_query(query).then(|| self.symbol_results(query));
                 let commands = query.strip_prefix('>').map(|q| self.palette_results(q));
-                let results = if commands.is_some() {
+                let results = if commands.is_some() || symbols.is_some() {
                     vec![]
                 } else {
                     self.quick_open_results(query)
                 };
-                let empty = commands.as_ref().map_or(results.is_empty(), Vec::is_empty);
+                let empty = match (&symbols, &commands) {
+                    (Some(s), _) => s.is_empty(),
+                    (_, Some(c)) => c.is_empty(),
+                    _ => results.is_empty(),
+                };
+                let symbol_note = if !self.symbols_served() {
+                    "No language server for this file"
+                } else if query.starts_with('#') && query.len() < 2 {
+                    "Type a name to search the project"
+                } else {
+                    "No matching symbols"
+                };
                 let is_palette = commands.is_some();
                 div()
                     .absolute()
@@ -5550,7 +5579,9 @@ impl Ki {
                                     .border_color(rgba(LINE))
                                     .text_size(u(15.))
                                     .child(icon(
-                                        if commands.is_some() {
+                                        if symbols.is_some() {
+                                            "at-sign"
+                                        } else if commands.is_some() {
                                             "command"
                                         } else {
                                             "search"
@@ -5563,7 +5594,9 @@ impl Ki {
                                             .items_center()
                                             .text_color(rgba(TEXT_3))
                                             .child(div().w(u(2.)).h(u(20.)).bg(rgba(TEXT_STRONG)))
-                                            .child("Type a file name, or > for commands")
+                                            .child(
+                                                "Type a file name, > for commands, @ for symbols",
+                                            )
                                     } else {
                                         div()
                                             .flex()
@@ -5588,7 +5621,9 @@ impl Ki {
                                                 .flex()
                                                 .items_center()
                                                 .text_color(rgba(TEXT_3))
-                                                .child(if commands.is_some() {
+                                                .child(if symbols.is_some() {
+                                                    symbol_note
+                                                } else if commands.is_some() {
                                                     "No matching commands"
                                                 } else {
                                                     "No matching files"
@@ -5656,6 +5691,75 @@ impl Ki {
                                                     this.open(full.clone());
                                                     cx.notify();
                                                 }))
+                                        },
+                                    ))
+                                    .children(symbols.into_iter().flatten().enumerate().filter_map(
+                                        |(i, (si, pos))| {
+                                            let s = self.symbol(si)?;
+                                            let hl: Vec<(Range<usize>, HighlightStyle)> = pos
+                                                .iter()
+                                                .map(|&p| {
+                                                    let len = s.name[p..]
+                                                        .chars()
+                                                        .next()
+                                                        .map_or(1, char::len_utf8);
+                                                    (
+                                                        p..p + len,
+                                                        HighlightStyle {
+                                                            color: Some(rgba(FOCUS).into()),
+                                                            font_weight: Some(FontWeight::BOLD),
+                                                            ..Default::default()
+                                                        },
+                                                    )
+                                                })
+                                                .collect();
+                                            let file = s
+                                                .path
+                                                .as_ref()
+                                                .filter(|_| query.starts_with('#'))
+                                                .and_then(|p| p.file_name())
+                                                .map(|n| format!(" · {}", n.to_string_lossy()))
+                                                .unwrap_or_default();
+                                            Some(
+                                                div()
+                                                    .id(ElementId::NamedInteger(
+                                                        "sym".into(),
+                                                        i as u64,
+                                                    ))
+                                                    .h(u(ITEM_H))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(u(12.))
+                                                    .px(u(10.))
+                                                    .rounded(u(R_ROW))
+                                                    .cursor_pointer()
+                                                    .text_color(rgba(if i == sel {
+                                                        TEXT_STRONG
+                                                    } else {
+                                                        TEXT
+                                                    }))
+                                                    .hover(|s| s.bg(rgba(HOVER)))
+                                                    .when(i == sel, |d| d.bg(rgba(SELECT)))
+                                                    .child(
+                                                        clip(
+                                                            StyledText::new(s.name.clone())
+                                                                .with_highlights(hl),
+                                                        )
+                                                        .font_family(CODE_FONT),
+                                                    )
+                                                    .child(
+                                                        clip(format!("{}{file}", s.detail))
+                                                            .flex_1()
+                                                            .text_size(u(SMALL_SIZE))
+                                                            .text_color(rgba(TEXT_3)),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.go_to_symbol(si);
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
                                         },
                                     ))
                                     .children(commands.into_iter().flatten().enumerate().map(

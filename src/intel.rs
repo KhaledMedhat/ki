@@ -16,6 +16,8 @@ enum Wait {
     References(String),
     /// Parameter hints for the call at the caret.
     Signature,
+    /// Symbols for the quick-open query this key stands for.
+    Symbols(String, Option<PathBuf>),
     /// Formatting of a file at this edit count; save after if true.
     Format(PathBuf, u64, bool),
     Completion(Pos),
@@ -70,6 +72,9 @@ pub struct Intel {
     /// When the mouse left the card's word; the card goes after a short grace.
     hover_leave: Option<Instant>,
     completion: Option<Completion>,
+    /// Symbols for quick open's @ and #, and the request they answer.
+    symbols: Vec<lsp::Symbol>,
+    sym_key: String,
     /// Parameter hints: the row they belong to, label, active parameter bytes, docs.
     signature: Option<(usize, String, Option<(usize, usize)>, String)>,
     complete_id: (&'static str, u64),
@@ -181,6 +186,7 @@ impl Ki {
             self.intel.hover_leave = None;
             changed = true;
         }
+        changed |= self.symbol_tick();
         if let Some((p, t, false)) = self.intel.hover_at
             && t.elapsed() >= Duration::from_millis(450)
             && !self.intel.hover_inside
@@ -304,6 +310,15 @@ impl Ki {
                     {
                         h.blocks = lsp::hover_blocks(&result);
                     }
+                }
+                Some(Wait::Symbols(k, file)) if k == self.intel.sym_key => {
+                    let mut s = lsp::symbols(&result);
+                    for x in &mut s {
+                        if x.path.is_none() {
+                            x.path = file.clone();
+                        }
+                    }
+                    self.intel.symbols = s;
                 }
                 Some(Wait::Signature) => {
                     let row = self.active_tab().and_then(Tab::buf).map(|b| b.cur.row);
@@ -1038,6 +1053,79 @@ impl Ki {
         // Notes about other files' servers stay out of the way; "no server" too.
         let note = self.server_note().filter(|n| !n.starts_with("No code"));
         (errors, warnings, busy.or(note))
+    }
+
+    /// Asks for symbols when quick open's @ or # query needs new ones. True when the
+    /// list was cleared.
+    fn symbol_tick(&mut self) -> bool {
+        let Popover::QuickOpen { query, .. } = &self.popover else {
+            return false;
+        };
+        let Some(path) = self.active_tab().and_then(Tab::path).map(Path::to_path_buf) else {
+            return false;
+        };
+        let (key, method, params) = match query.chars().next() {
+            Some('@') => {
+                let edits = self.active_tab().and_then(Tab::buf).map_or(0, |b| b.edits);
+                (
+                    format!("@{}#{edits}", key(&path)),
+                    "textDocument/documentSymbol",
+                    json!({ "textDocument": { "uri": lsp::uri(&path) } }),
+                )
+            }
+            Some('#') => (
+                query.clone(),
+                "workspace/symbol",
+                json!({ "query": query[1..].trim() }),
+            ),
+            _ => return false,
+        };
+        if key == self.intel.sym_key {
+            return false;
+        }
+        self.intel.sym_key = key.clone();
+        self.intel.symbols.clear();
+        let file = key.starts_with('@').then(|| path.clone());
+        if let Some(r) = self.running(&path) {
+            let id = r.client.request(method, params);
+            r.wait.insert(id, Wait::Symbols(key, file));
+        }
+        true
+    }
+
+    /// Symbols matching quick open's @ / # query: index and matched name bytes.
+    pub(crate) fn symbol_results(&self, query: &str) -> Vec<(usize, Vec<usize>)> {
+        let q = query.get(1..).unwrap_or("").trim();
+        let s = &self.intel.symbols;
+        if q.is_empty() {
+            return (0..s.len().min(500)).map(|i| (i, vec![])).collect();
+        }
+        let mut v: Vec<(u32, usize, Vec<usize>)> = s
+            .iter()
+            .enumerate()
+            .filter_map(|(i, x)| fuzzy::score(q, &x.name).map(|(sc, p)| (sc, i, p)))
+            .collect();
+        v.sort_by_key(|h| (h.0, h.1));
+        v.into_iter().take(500).map(|(_, i, p)| (i, p)).collect()
+    }
+
+    pub(crate) fn symbol(&self, i: usize) -> Option<&lsp::Symbol> {
+        self.intel.symbols.get(i)
+    }
+
+    /// Opens symbol `i` and closes quick open.
+    pub(crate) fn go_to_symbol(&mut self, i: usize) {
+        let Some((Some(p), (l, c))) = self.intel.symbols.get(i).map(|s| (s.path.clone(), s.at))
+        else {
+            return;
+        };
+        self.popover = Popover::None;
+        self.goto16(p, l, c);
+    }
+
+    /// Whether symbols are on their way (for the quick open's empty text).
+    pub(crate) fn symbols_served(&self) -> bool {
+        self.active_served()
     }
 
     /// The parameter hints card, to hang above the caret on `row`.

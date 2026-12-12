@@ -468,6 +468,79 @@ pub fn signature(result: &Value) -> Option<(String, Option<(usize, usize)>, Stri
     Some((label, range, doc))
 }
 
+pub struct Symbol {
+    pub name: String,
+    /// "function", "struct", … then the container ("in Foo"), for the dim right column.
+    pub detail: String,
+    /// None: the file that was asked about.
+    pub path: Option<PathBuf>,
+    pub at: (usize, usize),
+}
+
+fn kind_name(k: u64) -> &'static str {
+    const NAMES: &[&str] = &[
+        "",
+        "file",
+        "module",
+        "namespace",
+        "package",
+        "class",
+        "method",
+        "property",
+        "field",
+        "constructor",
+        "enum",
+        "interface",
+        "function",
+        "variable",
+        "constant",
+        "string",
+        "number",
+        "boolean",
+        "array",
+        "object",
+        "key",
+        "null",
+        "enum member",
+        "struct",
+        "event",
+        "operator",
+        "type parameter",
+    ];
+    NAMES.get(k as usize).copied().unwrap_or("")
+}
+
+/// Symbols of a documentSymbol (nested or flat) or workspace/symbol reply, flattened.
+pub fn symbols(result: &Value) -> Vec<Symbol> {
+    fn walk(v: &Value, container: &str, out: &mut Vec<Symbol>) {
+        for s in v.as_array().into_iter().flatten() {
+            let name = s["name"].as_str().unwrap_or("").to_string();
+            let within = s["containerName"].as_str().unwrap_or(container);
+            let kind = kind_name(s["kind"].as_u64().unwrap_or(0));
+            let detail = match (kind, within) {
+                (k, "") => k.to_string(),
+                (k, c) => format!("{k} in {c}"),
+            };
+            let (path, range) = if s["location"].is_object() {
+                let l = &s["location"];
+                (l["uri"].as_str().and_then(path), &l["range"])
+            } else {
+                (None, &s["selectionRange"])
+            };
+            out.push(Symbol {
+                name: name.clone(),
+                detail,
+                path,
+                at: pos(&range["start"]),
+            });
+            walk(&s["children"], &name, out);
+        }
+    }
+    let mut out = vec![];
+    walk(result, "", &mut out);
+    out
+}
+
 /// The first place of a definition reply (Location, Location[] or LocationLink[]).
 pub fn location(result: &Value) -> Option<(PathBuf, (usize, usize))> {
     locations(result).into_iter().next()
@@ -503,6 +576,23 @@ mod tests {
         let (a, b) = range.unwrap();
         assert_eq!(&label[a..b], "b: i32");
         assert!(signature(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn nested_and_flat_symbols() {
+        let nested = json!([{ "name": "Foo", "kind": 23,
+            "selectionRange": { "start": { "line": 1, "character": 7 } },
+            "children": [{ "name": "bar", "kind": 6,
+                "selectionRange": { "start": { "line": 2, "character": 4 } } }] }]);
+        let s = symbols(&nested);
+        assert_eq!(s.len(), 2);
+        assert_eq!(
+            (s[1].name.as_str(), s[1].detail.as_str(), s[1].at),
+            ("bar", "method in Foo", (2, 4))
+        );
+        let flat = json!([{ "name": "main", "kind": 12,
+            "location": { "uri": "file:///C:/a.rs", "range": { "start": { "line": 0, "character": 3 } } } }]);
+        assert!(symbols(&flat)[0].path.is_some());
     }
 
     #[test]
