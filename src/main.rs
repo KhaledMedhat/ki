@@ -812,7 +812,9 @@ struct Ki {
     /// The check was asked for by hand: say what it found even when nothing.
     update_loud: bool,
     /// The new KI is in place; it runs after a restart.
-    updated: bool,
+    /// The Update button was pressed: downloading.
+    updating: bool,
+    update_checked: std::time::Instant,
     /// The gutter row whose git change card is open, in the focused file.
     hunk_card: Option<usize>,
     /// Local branches, read when the branch picker opens.
@@ -1321,7 +1323,8 @@ impl Ki {
             update: None,
             update_rx: Some(Self::check_updates()),
             update_loud: false,
-            updated: false,
+            updating: false,
+            update_checked: std::time::Instant::now(),
             hunk_card: None,
             branch_list: vec![],
             breakpoints: HashMap::new(),
@@ -5452,6 +5455,20 @@ impl Ki {
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
             )
+            .when_some(self.update.clone(), |d, (tag, _)| {
+                d.child(
+                    pill_button("top-update", if self.updating { "Updating…".to_string() } else { format!("Update to {tag}") }, true)
+                        .h(u(BAR_BUTTON))
+                        .px(u(10.))
+                        .mr(u(6.))
+                        .child(icon_sized("arrow-down", ON_ACCENT, 13.))
+                        .tooltip(tip("Download the new KI and restart into it (open tabs come back)", None))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_update(window, cx);
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 bar_button("top-search", "search")
                     .tooltip(tip("Go to file", self.keys(Cmd::QuickOpen)))
@@ -7510,10 +7527,16 @@ impl Ki {
     }
 
     fn update_tick(&mut self) -> bool {
+        // A KI left open still hears about new releases: look again every 6 hours.
+        if self.update_rx.is_none() && self.update.is_none() && self.update_checked.elapsed() > Duration::from_secs(6 * 3600) {
+            self.update_checked = std::time::Instant::now();
+            self.update_rx = Some(Self::check_updates());
+        }
         let Some(r) = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok()) else {
             return false;
         };
         self.update_rx = None;
+        self.update_checked = std::time::Instant::now();
         match r {
             Ok(Some(u)) => self.update = Some(u),
             Ok(None) if self.update_loud => self.status = Some("KI is up to date".into()),
@@ -7524,17 +7547,32 @@ impl Ki {
         true
     }
 
-    fn apply_update(&mut self) {
-        let Some((tag, url)) = self.update.take() else { return };
-        self.status = Some(match update::apply(&url) {
-            Ok(()) => {
-                self.updated = true;
-                format!("KI {tag} is ready; restart to use it").into()
-            }
-            Err(e) => {
-                self.update = Some((tag, url));
-                e.into()
-            }
+    /// The Update button: save or discard changes, download the new KI, then restart into it.
+    fn apply_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.updating || self.update.is_none() {
+            return;
+        }
+        self.guard_unsaved(None, window, cx, |this, _, cx| {
+            let Some((tag, url)) = this.update.clone() else { return };
+            this.updating = true;
+            this.status = Some(format!("Downloading KI {tag}…").into());
+            cx.spawn(async move |this, cx| {
+                let r = cx.background_executor().spawn(async move { update::apply(&url) }).await;
+                let _ = this.update(cx, |this, cx| match r {
+                    Ok(()) => {
+                        if let Ok(exe) = std::env::current_exe() {
+                            spawn_free(Command::new(&exe).arg(&this.root));
+                        }
+                        cx.quit();
+                    }
+                    Err(e) => {
+                        this.updating = false;
+                        this.status = Some(format!("Update failed: {e}").into());
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         });
     }
 
@@ -8751,41 +8789,6 @@ impl Ki {
                                 .child(warnings.to_string()),
                         )
                     })
-            })
-            .when_some(self.update.clone(), |d, (tag, _)| {
-                d.child(
-                    item()
-                        .id("status-update")
-                        .cursor_pointer()
-                        .text_color(rgba(FOCUS))
-                        .hover(|s| s.text_color(rgba(TEXT)))
-                        .child(icon_sized("arrow-down", FOCUS, 13.))
-                        .child(format!("Update to {tag}"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.apply_update();
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(self.updated, |d| {
-                d.child(
-                    item()
-                        .id("status-restart")
-                        .cursor_pointer()
-                        .text_color(rgba(FOCUS))
-                        .hover(|s| s.text_color(rgba(TEXT)))
-                        .child(icon_sized("rotate-ccw", FOCUS, 13.))
-                        .child("Restart KI")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Ok(exe) = std::env::current_exe() {
-                                let root = this.root.clone();
-                                this.guard_unsaved(None, window, cx, move |_, window, _| {
-                                    spawn_free(Command::new(&exe).arg(&root));
-                                    window.remove_window();
-                                });
-                            }
-                        })),
-                )
             })
             .when(zoom() != 100, |d| d.child(format!("Zoom {}%", zoom())))
             .when_some(self.status.clone(), |d, s| d.child(clip(s)))
