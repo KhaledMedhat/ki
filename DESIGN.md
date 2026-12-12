@@ -21,6 +21,8 @@ Tokens: `src/theme.rs`. Spec: `design/ki-ui-v2.src.html` (`node design/build-spe
 | FOCUS | `#8fa3c4` | Steel, KI's own calm accent: focus ring, switches, fuzzy-match letters, active marks; selection is it at 25% |
 | Syntax | Cursor Dark: keyword `#83d6c5`, string `#e394dc`, fn/type `#efb080`, number `#ebc88d`, self `#aa9bf5`, comment `#7a7a7a` italic | |
 
+**Themes** (Settings, Appearance, Theme; each chip shows the theme's background with its accent): the table above is **Dark**. The others swap every token in `theme::rgba()`: **Light** (#f3f3f4 canvas), **Midnight** (cool navy, #10141c, accent #82a6d9), **Forest** (green-grey, #111513, sage #8fb59c), **Ember** (warm brown-grey, #171412, sand #c9a27e), **Paper** (warm light, #f2efe8, #8a6a45) and **High contrast** (black, #f5f5f5 text, #a8c4ff). Each brings its own syntax, git and problem colours; light ones turn white overlays black. **Accent colour** (Theme's own, Steel, Sage, Sand, Rose, Lavender, Ocean; a lighter or deeper shade by theme) overrides the focus ring, selection and buttons. All calm: no saturated neon.
+
 ## Type
 
 Segoe UI 14px (13 secondary, 12 hints). Cascadia Mono 14px on 22px lines. Semibold only for names and section titles.

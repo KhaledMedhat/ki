@@ -87,8 +87,8 @@ impl Ki {
                 }
             }
             Key::Zoom => set_zoom(s.get(Key::Zoom) as u32),
-            Key::Theme => {
-                set_light(s.get(Key::Theme) == 1.);
+            Key::Theme | Key::Accent => {
+                set_theme(s.get(Key::Theme) as usize, s.get(Key::Accent) as usize);
                 // Syntax colours are baked into each line: redo them.
                 for t in &mut self.tabs {
                     if let Doc::File { buf, .. } = &mut t.doc {
@@ -473,6 +473,26 @@ impl Ki {
                         .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
                         .when(missing, |d| d.opacity(0.45))
                         .hover(|d| d.bg(rgba(HOVER)))
+                        .gap(u(6.))
+                        .when(k == Key::Theme, |d| {
+                            // The theme's background with its accent in the middle.
+                            let (bg, accent) = theme_swatch(i);
+                            d.child(
+                                div()
+                                    .size(u(14.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(gpui::rgba(bg))
+                                    .border_1()
+                                    .border_color(rgba(LINE_STRONG))
+                                    .child(div().size(u(6.)).rounded_full().bg(gpui::rgba(accent))),
+                            )
+                        })
+                        .when(k == Key::Accent, |d| {
+                            d.child(div().size(u(10.)).rounded_full().bg(gpui::rgba(accent_swatch(i))))
+                        })
                         .child(*name)
                         .when(missing, |d| {
                             d.tooltip(tip("Not installed on this computer", None))
