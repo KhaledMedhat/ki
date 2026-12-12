@@ -10,6 +10,7 @@ pub enum Cat {
     Appearance,
     Terminal,
     Files,
+    Agents,
     Shortcuts,
 }
 
@@ -18,6 +19,7 @@ pub const CATS: &[(Cat, &str, &str)] = &[
     (Cat::Appearance, "Appearance", "panel-left"),
     (Cat::Terminal, "Terminal", "terminal"),
     (Cat::Files, "Files and git", "git-branch"),
+    (Cat::Agents, "Agents", "sparkles"),
     (Cat::Shortcuts, "Keyboard shortcuts", "keyboard"),
 ];
 
@@ -43,6 +45,9 @@ pub enum Key {
     WordWrap,
     Minimap,
     AutoSave,
+    AgentClaude,
+    AgentCodex,
+    AgentAccess,
 }
 
 pub enum Kind {
@@ -98,16 +103,22 @@ pub const DEFS: &[Def] = &[
     Def { key: Key::WordWrap, id: "editor.word_wrap", cat: Cat::Editor, label: "Word wrap", about: "Long lines continue on the next row instead of running off the side", kind: Kind::Toggle, default: 0. },
     Def { key: Key::Minimap, id: "editor.minimap", cat: Cat::Editor, label: "Minimap", about: "A thin outline of the whole file at the right edge; click or drag it to move", kind: Kind::Toggle, default: 1. },
     Def { key: Key::AutoSave, id: "files.auto_save", cat: Cat::Files, label: "Auto save", about: "Save changed files a second after you stop typing", kind: Kind::Toggle, default: 0. },
+    Def { key: Key::AgentClaude, id: "agents.claude.enabled", cat: Cat::Agents, label: "Claude Code", about: "Offer Claude Code for new chats (runs on your own Claude sign-in)", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::AgentCodex, id: "agents.codex.enabled", cat: Cat::Agents, label: "Codex", about: "Offer Codex for new chats (runs on your own ChatGPT sign-in)", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::AgentAccess, id: "agents.access", cat: Cat::Agents, label: "Access for new chats", about: "Plan only looks; Edit files may change files in the project; Full access may also run any command", kind: Kind::Choice(&["Plan", "Edit files", "Full access"]), default: 1. },
 ];
 
 pub struct Settings {
     vals: Vec<f32>,
+    /// Keys that are not in `DEFS` (text values such as an agent's model), kept as they are.
+    extra: Map<String, Value>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             vals: DEFS.iter().map(|d| d.default).collect(),
+            extra: Map::new(),
         }
     }
 }
@@ -143,6 +154,7 @@ impl Settings {
     pub fn parse(text: &str) -> Self {
         let mut s = Self::default();
         if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(text) {
+            s.extra = m.iter().filter(|(k, _)| !DEFS.iter().any(|d| d.id == *k)).map(|(k, v)| (k.clone(), v.clone())).collect();
             for d in DEFS {
                 let v = match m.get(d.id) {
                     Some(Value::String(name)) => match d.kind {
@@ -162,8 +174,21 @@ impl Settings {
         s
     }
 
+    /// A text value kept beside the settings (see `extra`).
+    pub fn text(&self, id: &str) -> &str {
+        self.extra.get(id).and_then(Value::as_str).unwrap_or("")
+    }
+
+    pub fn set_text(&mut self, id: &str, v: &str) {
+        if v.is_empty() {
+            self.extra.remove(id);
+        } else {
+            self.extra.insert(id.into(), Value::from(v));
+        }
+    }
+
     pub fn to_json(&self) -> String {
-        let mut m = Map::new();
+        let mut m = self.extra.clone();
         for d in DEFS {
             let v = self.get(d.key);
             let v = match d.kind {
@@ -224,6 +249,16 @@ pub fn matching(q: &str) -> Vec<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_keys_and_text_survive_a_save() {
+        let mut s = Settings::parse(r#"{"future.thing": [1, 2], "editor.tab_size": 2}"#);
+        s.set_text("agents.claude.model", "opus");
+        let back = Settings::parse(&s.to_json());
+        assert_eq!(back.text("agents.claude.model"), "opus");
+        assert_eq!(back.get(Key::TabSize), 2.);
+        assert!(back.to_json().contains("future.thing"));
+    }
 
     #[test]
     fn defs_line_up_with_keys() {

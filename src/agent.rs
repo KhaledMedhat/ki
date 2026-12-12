@@ -17,9 +17,55 @@ pub enum Provider {
 pub const PROVIDERS: [Provider; 2] = [Provider::Claude, Provider::Codex];
 
 /// How much the agent may do without asking (headless runs cannot ask).
-pub const MODES: [&str; 3] = ["Read only", "Edit files", "Full access"];
+pub const MODES: [&str; 3] = ["Plan", "Edit files", "Full access"];
+
+/// A model name is passed on the command line, so only plain names are let through.
+fn plain(model: &str) -> bool {
+    !model.is_empty() && model.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
 
 impl Provider {
+    /// Its key in settings.json.
+    pub fn id(self) -> &'static str {
+        match self {
+            Provider::Claude => "claude",
+            Provider::Codex => "codex",
+        }
+    }
+
+    /// The models to offer: (label, name passed with --model; empty for the agent's own default).
+    pub fn models(self) -> Vec<(String, String)> {
+        let mut v = vec![("Default".to_string(), String::new())];
+        match self {
+            Provider::Claude => {
+                for m in ["fable", "opus", "sonnet", "haiku"] {
+                    let mut label = m.to_string();
+                    label[..1].make_ascii_uppercase();
+                    v.push((label, m.into()));
+                }
+            }
+            // Codex keeps the list its account may use in ~/.codex/models_cache.json.
+            Provider::Codex => {
+                let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+                let cache = home.map(|h| Path::new(&h).join(".codex").join("models_cache.json"));
+                let json: Value = cache
+                    .and_then(|c| std::fs::read_to_string(c).ok())
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or(Value::Null);
+                for m in json["models"].as_array().into_iter().flatten() {
+                    let (Some(slug), "list") = (m["slug"].as_str(), m["visibility"].as_str().unwrap_or("")) else {
+                        continue;
+                    };
+                    if plain(slug) {
+                        let label = m["display_name"].as_str().unwrap_or(slug).to_string();
+                        v.push((label, slug.into()));
+                    }
+                }
+            }
+        }
+        v
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Provider::Claude => "Claude Code",
@@ -70,12 +116,16 @@ impl Provider {
     }
 
     /// Arguments for one turn. The prompt goes in on stdin, so it is never parsed by a shell.
-    fn args(self, mode: usize, session: Option<&str>) -> Vec<String> {
+    fn args(self, mode: usize, session: Option<&str>, model: &str) -> Vec<String> {
         let mut a: Vec<String> = vec![];
+        let model = plain(model).then_some(model);
         match self {
             Provider::Claude => {
                 a.extend(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode"].map(String::from));
                 a.push(["plan", "acceptEdits", "bypassPermissions"][mode].into());
+                if let Some(m) = model {
+                    a.extend(["--model".into(), m.into()]);
+                }
                 if let Some(s) = session {
                     a.extend(["--resume".into(), s.into()]);
                 }
@@ -83,6 +133,9 @@ impl Provider {
             Provider::Codex => {
                 a.extend(["exec", "--json", "--skip-git-repo-check", "--sandbox"].map(String::from));
                 a.push(["read-only", "workspace-write", "danger-full-access"][mode].into());
+                if let Some(m) = model {
+                    a.extend(["-m".into(), m.into()]);
+                }
                 if let Some(s) = session {
                     a.extend(["resume".into(), s.into()]);
                 }
@@ -198,8 +251,8 @@ impl Drop for Run {
 }
 
 /// Starts one turn of `p` in `root` with `prompt`, continuing `session` if given.
-pub fn start(p: Provider, exe: &Path, root: &Path, mode: usize, session: Option<&str>, prompt: &str) -> Result<Run, String> {
-    let args = p.args(mode, session);
+pub fn start(p: Provider, exe: &Path, root: &Path, mode: usize, session: Option<&str>, model: &str, prompt: &str) -> Result<Run, String> {
+    let args = p.args(mode, session, model);
     let mut c = if exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd")) {
         // npm installs a .cmd shim; cmd finds it by name. Every argument is fixed text.
         let mut c = Command::new("cmd");
@@ -315,11 +368,13 @@ mod tests {
 
     #[test]
     fn prompts_never_reach_the_command_line() {
-        let a = Provider::Claude.args(1, Some("s1"));
+        let a = Provider::Claude.args(1, Some("s1"), "opus");
         assert!(a.contains(&"acceptEdits".to_string()) && a.ends_with(&["--resume".into(), "s1".into()]));
-        let c = Provider::Codex.args(0, None);
+        assert!(a.windows(2).any(|w| w == ["--model", "opus"]));
+        let c = Provider::Codex.args(0, None, "x & del *");
         assert_eq!(c.last().unwrap(), "-");
         assert!(c.contains(&"read-only".to_string()));
+        assert!(!c.iter().any(|x| x.contains('&')), "odd model names are dropped");
     }
 
     /// Talks to the real Claude Code once (uses the signed-in account). Run by hand.
@@ -327,7 +382,7 @@ mod tests {
     #[ignore]
     fn zz_live_claude() {
         let exe = Provider::Claude.find().expect("claude installed");
-        let run = start(Provider::Claude, &exe, &std::env::temp_dir(), 0, None, "Reply with just the word pong.").unwrap();
+        let run = start(Provider::Claude, &exe, &std::env::temp_dir(), 0, None, "", "Reply with just the word pong.").unwrap();
         let ev: Vec<Event> = run.events.iter().collect();
         eprintln!("{ev:?}");
         assert!(matches!(ev.first(), Some(Event::Session(_))));
@@ -339,7 +394,7 @@ mod tests {
     #[ignore]
     fn zz_live_codex() {
         let exe = Provider::Codex.find().expect("codex installed");
-        let run = start(Provider::Codex, &exe, &std::env::temp_dir(), 0, None, "Reply with just the word pong.").unwrap();
+        let run = start(Provider::Codex, &exe, &std::env::temp_dir(), 0, None, "", "Reply with just the word pong.").unwrap();
         let ev: Vec<Event> = run.events.iter().collect();
         eprintln!("{ev:?}");
         assert!(ev.iter().any(|e| matches!(e, Event::Session(_))));
