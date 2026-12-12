@@ -16,6 +16,10 @@ enum Wait {
     References(String),
     /// Parameter hints for the call at the caret.
     Signature,
+    /// Quick fixes for the caret.
+    Actions,
+    /// A quick fix filled in by the server (codeAction/resolve).
+    Resolved,
     /// Symbols for the quick-open query this key stands for.
     Symbols(String, Option<PathBuf>),
     /// Formatting of a file at this edit count; save after if true.
@@ -72,6 +76,8 @@ pub struct Intel {
     /// When the mouse left the card's word; the card goes after a short grace.
     hover_leave: Option<Instant>,
     completion: Option<Completion>,
+    /// Quick fixes on offer and the highlighted one.
+    actions: Option<(Vec<Value>, usize)>,
     /// Symbols for quick open's @ and #, and the request they answer.
     symbols: Vec<lsp::Symbol>,
     sym_key: String,
@@ -287,6 +293,7 @@ impl Ki {
                         self.set_diags(p, 0, d);
                     }
                 }
+                "workspace/applyEdit" => self.apply_workspace_edit(&params["edit"], None),
                 "$/progress" => {
                     let token = params["token"].to_string();
                     let v = &params["value"];
@@ -320,6 +327,30 @@ impl Ki {
                     }
                     self.intel.symbols = s;
                 }
+                Some(Wait::Actions) => {
+                    let list: Vec<Value> = result
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|a| a["disabled"].is_null())
+                        .cloned()
+                        .collect();
+                    let mut list = list;
+                    // Fixes for the problem first (preferred ones on top), refactors after.
+                    list.sort_by_key(|a| {
+                        let fix = a["kind"]
+                            .as_str()
+                            .is_some_and(|k| k.starts_with("quickfix"));
+                        (!a["isPreferred"].as_bool().unwrap_or(false), !fix)
+                    });
+                    if list.is_empty() {
+                        self.status = Some("No quick fixes here".into());
+                    } else {
+                        self.intel.completion = None;
+                        self.intel.actions = Some((list, 0));
+                    }
+                }
+                Some(Wait::Resolved) => self.run_action(result, false),
                 Some(Wait::Signature) => {
                     let row = self.active_tab().and_then(Tab::buf).map(|b| b.cur.row);
                     self.intel.signature = row
@@ -341,7 +372,7 @@ impl Ki {
                     });
                     self.follow_completion();
                 }
-                Some(Wait::Rename) => self.apply_workspace_edit(&result),
+                Some(Wait::Rename) => self.apply_workspace_edit(&result, Some("Renamed")),
                 Some(Wait::Problems(p)) => {
                     // "unchanged" replies have no items: keep what is there.
                     if let Some(items) = result.get("items") {
@@ -887,6 +918,9 @@ impl Ki {
 
     /// Keys for an open completion list. False: not ours.
     pub(crate) fn completion_key(&mut self, key: &str) -> bool {
+        if self.actions_key(key) {
+            return true;
+        }
         if key == "escape"
             && self.intel.completion.is_none()
             && self.intel.signature.take().is_some()
@@ -980,10 +1014,13 @@ impl Ki {
     }
 
     /// Applies a rename: open files change as one undo step each, others on disk.
-    fn apply_workspace_edit(&mut self, v: &Value) {
+    /// `verb` names it in the status bar ("Renamed 3 places in 1 file"); None stays quiet.
+    fn apply_workspace_edit(&mut self, v: &Value, verb: Option<&str>) {
         let all = lsp::workspace_edits(v);
         if all.is_empty() {
-            self.status = Some("This can't be renamed".into());
+            if verb.is_some() {
+                self.status = Some("This can't be renamed".into());
+            }
             return;
         }
         let mut n = 0;
@@ -1009,7 +1046,166 @@ impl Ki {
         } else {
             format!("{} files", all.len())
         };
-        self.status = Some(format!("Renamed {n} places in {files}").into());
+        if let Some(verb) = verb {
+            self.status = Some(format!("{verb} {n} places in {files}").into());
+        }
+    }
+
+    // ---------- quick fixes ----------
+
+    /// Asks for the quick fixes at the caret (or selection), passing the problems there.
+    pub(crate) fn request_actions(&mut self) {
+        let Some((path, b)) = self
+            .active_tab()
+            .and_then(|t| Some((t.path()?.to_path_buf(), t.buf()?)))
+        else {
+            return;
+        };
+        let (a, z) = (b.cur.min(b.anchor), b.cur.max(b.anchor));
+        let p16 = |p: Pos| {
+            (
+                p.row,
+                b.lines.get(p.row).map_or(0, |l| lsp::col16(&l.text, p.col)),
+            )
+        };
+        let (a16, z16) = (p16(a), p16(z));
+        let here: Vec<Value> = self
+            .intel
+            .diags
+            .get(&key(&path))
+            .into_iter()
+            .flat_map(|e| e.1.iter().flatten())
+            .filter(|d| d.start.0 <= z16.0 && d.end.0 >= a16.0)
+            .map(|d| d.raw.clone())
+            .collect();
+        let range = json!({ "start": { "line": a16.0, "character": a16.1 },
+                            "end": { "line": z16.0, "character": z16.1 } });
+        let params = json!({ "textDocument": { "uri": lsp::uri(&path) }, "range": range,
+                             "context": { "diagnostics": here } });
+        self.lsp_sync();
+        match self.running(&path) {
+            Some(r) => {
+                let id = r.client.request("textDocument/codeAction", params);
+                r.wait.insert(id, Wait::Actions);
+            }
+            None => self.no_server(),
+        }
+    }
+
+    /// Carries out a quick fix: its edit, then its command. Asks the server to fill in
+    /// the edit first when it sent only a sketch (`resolve`).
+    fn run_action(&mut self, a: Value, resolve: bool) {
+        let path = self.active_tab().and_then(Tab::path).map(Path::to_path_buf);
+        if resolve && a["edit"].is_null() && !a["data"].is_null() {
+            if let Some(r) = path.as_deref().and_then(|p| self.running(p)) {
+                let id = r.client.request("codeAction/resolve", a);
+                r.wait.insert(id, Wait::Resolved);
+            }
+            return;
+        }
+        if !a["edit"].is_null() {
+            self.apply_workspace_edit(&a["edit"], None);
+        }
+        // A Command is either the action itself or its `command` field.
+        let cmd = if a["command"].is_string() {
+            &a
+        } else {
+            &a["command"]
+        };
+        if let Some(name) = cmd["command"].as_str()
+            && let Some(r) = path.as_deref().and_then(|p| self.running(p))
+        {
+            r.client.request(
+                "workspace/executeCommand",
+                json!({ "command": name, "arguments": cmd["arguments"].clone() }),
+            );
+        }
+        if let Some(t) = a["title"].as_str() {
+            self.status = Some(t.to_string().into());
+        }
+    }
+
+    /// Keys while the quick-fix list is open. False: not ours (and the list closes).
+    fn actions_key(&mut self, key: &str) -> bool {
+        let Some((list, sel)) = &mut self.intel.actions else {
+            return false;
+        };
+        let n = list.len();
+        match key {
+            "up" => *sel = (*sel + n - 1) % n,
+            "down" => *sel = (*sel + 1) % n,
+            "enter" | "tab" => {
+                let a = list[*sel].clone();
+                self.intel.actions = None;
+                self.run_action(a, true);
+            }
+            "escape" => self.intel.actions = None,
+            _ => {
+                self.intel.actions = None;
+                return false;
+            }
+        }
+        true
+    }
+
+    fn actions_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (list, sel) = self.intel.actions.as_ref()?;
+        Some(
+            div()
+                .id("actions")
+                .occlude()
+                .min_w(u(260.))
+                .max_w(u(520.))
+                .max_h(u(26. * 10. + 8.))
+                .overflow_y_scroll()
+                .p(u(4.))
+                .flex()
+                .flex_col()
+                .rounded(u(R_ROW))
+                .bg(rgba(OVERLAY))
+                .border_1()
+                .border_color(rgba(LINE_STRONG))
+                .shadow_md()
+                .font_family(UI_FONT)
+                .text_size(u(SMALL_SIZE))
+                .children(list.iter().enumerate().map(|(i, a)| {
+                    let fix = a["kind"]
+                        .as_str()
+                        .is_some_and(|k| k.starts_with("quickfix"));
+                    let a = a.clone();
+                    div()
+                        .id(("action", i))
+                        .h(u(26.))
+                        .px(u(8.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(u(8.))
+                        .rounded(u(6.))
+                        .cursor_pointer()
+                        .when(i == *sel, |d| d.bg(rgba(SELECT)))
+                        .hover(|d| d.bg(rgba(HOVER)))
+                        .child(icon_sized(
+                            if fix { "sparkles" } else { "type" },
+                            TEXT_3,
+                            14.,
+                        ))
+                        .child(
+                            clip(a["title"].as_str().unwrap_or("").to_string())
+                                .text_color(rgba(TEXT_STRONG)),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.intel.actions = None;
+                                this.run_action(a.clone(), true);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                }))
+                .into_any_element(),
+        )
     }
 
     // ---------- drawing ----------
@@ -1201,6 +1397,9 @@ impl Ki {
 
     /// The completion list, to hang under the cursor.
     pub(crate) fn completion_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(a) = self.actions_card(cx) {
+            return Some(a);
+        }
         let list = self.completion_list();
         let c = self.intel.completion.as_ref()?;
         if list.is_empty() {

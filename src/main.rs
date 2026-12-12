@@ -545,7 +545,7 @@ type Hits = Vec<(String, Vec<(usize, usize, String)>)>;
 #[rustfmt::skip]
 const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("File", &[Some(Cmd::OpenFolder), Some(Cmd::QuickOpen), None, Some(Cmd::Save), Some(Cmd::CloseTab), None, Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
-    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::GoToDefinition), Some(Cmd::FindReferences), Some(Cmd::Rename), Some(Cmd::Format), Some(Cmd::Complete), Some(Cmd::Problems)]),
+    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::GoToDefinition), Some(Cmd::FindReferences), Some(Cmd::Rename), Some(Cmd::QuickFix), Some(Cmd::Format), Some(Cmd::Complete), Some(Cmd::Problems)]),
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
     ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::NewTerminal), Some(Cmd::CloseTerminal), Some(Cmd::CargoRun), None, Some(Cmd::ExternalTerminal)]),
     ("Help", &[Some(Cmd::Settings), Some(Cmd::Shortcuts), Some(Cmd::Palette)]),
@@ -1511,6 +1511,7 @@ impl Ki {
             Cmd::GoToDefinition => self.go_to_definition(),
             Cmd::FindReferences => self.find_references(),
             Cmd::SignatureHelp => self.request_signature(),
+            Cmd::QuickFix => self.request_actions(),
             Cmd::Format => {
                 if let Some(p) = self.active_tab().and_then(Tab::path).map(Path::to_path_buf)
                     && !self.format_file(&p, false)
@@ -1557,6 +1558,7 @@ impl Ki {
             | Cmd::GoToSymbol
             | Cmd::ProjectSymbol
             | Cmd::SignatureHelp
+            | Cmd::QuickFix
             | Cmd::Complete
             | Cmd::Rename => file,
             Cmd::Save

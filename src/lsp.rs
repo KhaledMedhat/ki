@@ -84,11 +84,21 @@ impl Client {
                         "completion": { "completionItem": { "snippetSupport": false } },
                         "hover": { "contentFormat": ["markdown", "plaintext"] },
                         "definition": {},
+                        "codeAction": {
+                            "codeActionLiteralSupport": { "codeActionKind": { "valueSet": [
+                                "", "quickfix", "refactor", "refactor.extract", "refactor.inline",
+                                "refactor.rewrite", "source", "source.organizeImports"] } },
+                            "resolveSupport": { "properties": ["edit"] },
+                            "dataSupport": true
+                        },
+                        "signatureHelp": { "signatureInformation": {
+                            "parameterInformation": { "labelOffsetSupport": true } } },
+                        "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                         "rename": { "prepareSupport": false },
                         "publishDiagnostics": {},
                         "diagnostic": {}
                     },
-                    "workspace": { "workspaceEdit": { "documentChanges": true } }
+                    "workspace": { "workspaceEdit": { "documentChanges": true }, "applyEdit": true }
                 }
             }
         }));
@@ -130,6 +140,16 @@ impl Client {
             let id = v.get("id").and_then(Value::as_u64);
             match (id, v.get("method").and_then(Value::as_str)) {
                 // the server asks something: settings, progress tokens. "Nothing" works.
+                // an edit from a command we ran (quick fixes): hand it on, say it was applied
+                (_, Some("workspace/applyEdit")) if v.get("id").is_some() => {
+                    self.send(
+                        &json!({ "jsonrpc": "2.0", "id": v["id"], "result": { "applied": true } }),
+                    );
+                    out.push(Msg::Note {
+                        method: "workspace/applyEdit".into(),
+                        params: v["params"].clone(),
+                    });
+                }
                 (_, Some(method)) if v.get("id").is_some() => {
                     let n = v["params"]["items"].as_array().map_or(0, Vec::len);
                     let result = if method == "workspace/configuration" {
@@ -378,6 +398,8 @@ pub struct Diag {
     pub message: String,
     /// Unused code (the server's "unnecessary" tag): drawn greyed out.
     pub faded: bool,
+    /// As the server sent it, to hand back when asking for quick fixes.
+    pub raw: Value,
 }
 
 /// The file and problems of a publishDiagnostics notification.
@@ -395,6 +417,7 @@ pub fn diagnostics(params: &Value) -> Option<(PathBuf, Vec<Diag>)> {
             faded: d["tags"]
                 .as_array()
                 .is_some_and(|t| t.iter().any(|x| x.as_u64() == Some(1))),
+            raw: d.clone(),
         })
         .collect();
     Some((p, d))
