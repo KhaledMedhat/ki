@@ -263,6 +263,25 @@ impl Server {
     }
 }
 
+/// CodeLLDB's debug adapter (Rust, C, C++), downloaded once with its own LLDB.
+pub fn codelldb() -> Result<PathBuf, String> {
+    let dir = home().join("codelldb");
+    install(&dir, |d| {
+        let url = github_asset("vadimcn/codelldb", "win32-x64.vsix")?;
+        let f = d.join("codelldb.zip");
+        fetch(&url, &f)?;
+        unpack(&f, d)?;
+        let _ = std::fs::remove_file(f);
+        Ok(())
+    })?;
+    find(&dir, "codelldb.exe").ok_or_else(|| "the CodeLLDB download has no codelldb.exe".into())
+}
+
+/// True once CodeLLDB is on disk (so starting needs no download).
+pub fn codelldb_ready() -> bool {
+    home().join("codelldb").join(".ok").is_file()
+}
+
 /// Fills `dir` with `work` unless an earlier run finished it.
 fn install(dir: &Path, work: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
     let ok = dir.join(".ok");

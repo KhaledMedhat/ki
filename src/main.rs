@@ -7,6 +7,7 @@ mod intel;
 mod keymap;
 mod lsp;
 mod agent;
+mod dap;
 mod servers;
 mod session;
 mod settings;
@@ -16,6 +17,7 @@ mod terminal;
 mod theme;
 
 use std::time::Instant;
+use serde_json::json;
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -198,6 +200,7 @@ fn panel_name(p: Panel) -> &'static str {
         Panel::Extensions => "Extensions",
         Panel::Profile => "Profile",
         Panel::Problems => "Problems",
+        Panel::Debug => "Run and debug",
     }
 }
 
@@ -493,6 +496,14 @@ struct Wrap {
     first: Vec<usize>,
 }
 
+/// How to debug: the adapter to run and what to tell it to launch.
+struct DebugPlan {
+    adapter: PathBuf,
+    args: Vec<String>,
+    id: &'static str,
+    launch: serde_json::Value,
+}
+
 /// A line in the agent conversation.
 enum AgentMsg {
     User(String),
@@ -583,6 +594,7 @@ enum Panel {
     Extensions,
     Profile,
     Problems,
+    Debug,
 }
 
 /// A sidebar text box that has the keyboard.
@@ -666,6 +678,15 @@ struct Ki {
     hunk_card: Option<usize>,
     /// Local branches, read when the branch picker opens.
     branch_list: Vec<String>,
+    /// Breakpoints: file, 0-based rows (sorted).
+    breakpoints: HashMap<PathBuf, Vec<usize>>,
+    debug: Option<dap::Session>,
+    /// What the debugger is doing before a session exists, or why it could not start.
+    debug_note: Option<String>,
+    /// Getting ready to debug (download, build) off the UI thread.
+    debug_start: Option<std::sync::mpsc::Receiver<Result<DebugPlan, String>>>,
+    /// Where the editor last jumped for a pause, so it jumps once per place.
+    debug_at: Option<(PathBuf, usize)>,
     /// First press of a chord, waiting for the second.
     pending_chord: Option<String>,
     panel: Panel,
@@ -1084,7 +1105,7 @@ impl Ki {
                     .timer(Duration::from_millis(250))
                     .await;
                 let Ok(()) = this.update(cx, |this, cx| {
-                    if this.auto_save_tick() | this.agent_tick() {
+                    if this.auto_save_tick() | this.agent_tick() | this.debug_tick(cx) {
                         cx.notify();
                     }
                     let Some((_, rx)) = &this.watcher else { return };
@@ -1130,6 +1151,11 @@ impl Ki {
             split_wrap: Wrap::default(),
             hunk_card: None,
             branch_list: vec![],
+            breakpoints: HashMap::new(),
+            debug: None,
+            debug_note: None,
+            debug_start: None,
+            debug_at: None,
             panel: Panel::Files,
             field: None,
             query: String::new(),
@@ -2062,6 +2088,33 @@ impl Ki {
             Cmd::Settings => self.open_settings(None),
             Cmd::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
             Cmd::SwitchBranch => self.open_branches(),
+            Cmd::StartDebug => self.start_debug(),
+            Cmd::StopDebug => {
+                if let Some(s) = &mut self.debug {
+                    s.stop();
+                }
+                self.debug_start = None;
+            }
+            Cmd::PauseDebug => {
+                if let Some(s) = &mut self.debug {
+                    s.pause();
+                }
+            }
+            Cmd::StepOver | Cmd::StepInto | Cmd::StepOut => {
+                if let Some(s) = &mut self.debug {
+                    s.step(match cmd {
+                        Cmd::StepOver => "next",
+                        Cmd::StepInto => "stepIn",
+                        _ => "stepOut",
+                    });
+                }
+            }
+            Cmd::ToggleBreakpoint => {
+                if let Some(r) = self.active_tab().and_then(|t| t.buf()).map(|b| b.cur.row) {
+                    self.toggle_breakpoint(r);
+                }
+            }
+            Cmd::ShowDebug => self.show_panel(Panel::Debug),
             Cmd::SplitEditor => {
                 if self.split.take().is_none() {
                     match self.active {
@@ -4143,6 +4196,7 @@ impl Ki {
                                 Panel::Extensions => self.extensions_panel(d),
                                 Panel::Profile => self.profile_panel(d, cx),
                                 Panel::Problems => self.problems_panel(d, cx),
+                                Panel::Debug => self.debug_panel(d, cx),
                             }),
                     )
                     .child(self.sidebar_dock(cx)),
@@ -5155,12 +5209,12 @@ impl Ki {
                     item("dock-git", "git-compare", Panel::Git, Some(Cmd::ShowGit))
                         .when(changes > 0, |d| d.child(badge)),
                 )
-                .child(item(
-                    "dock-ext",
-                    "blocks",
-                    Panel::Extensions,
-                    Some(Cmd::ShowExtensions),
-                )),
+                .child(
+                    item("dock-debug", "play", Panel::Debug, Some(Cmd::ShowDebug)).when(
+                        self.debug.as_ref().is_some_and(|s| !matches!(s.state, dap::State::Ended(_))),
+                        |d| d.child(div().absolute().top(u(5.)).right(u(5.)).size(u(7.)).rounded_full().bg(rgba(GIT_ADDED))),
+                    ),
+                ),
         )
     }
 
@@ -5479,6 +5533,8 @@ impl Ki {
                             v
                         };
                         let brackets = b.matching_bracket();
+                        let bps: Vec<usize> = t.path().and_then(|p| this.breakpoints.get(p)).cloned().unwrap_or_default();
+                        let paused_at = this.debug_line(t.path());
                         items
                             .iter()
                             .map(|&(si, ix, s, e, x0, x1)| {
@@ -5711,6 +5767,7 @@ impl Ki {
                                     .when(on && sel.is_none() && current_line, |d| {
                                         d.bg(rgba(CODE_ROW))
                                     })
+                                    .when(paused_at == Some(ix), |d| d.bg(rgba(DEBUG_LINE)))
                                     .child(
                                         div()
                                             .relative()
@@ -5718,6 +5775,39 @@ impl Ki {
                                             .w(gw)
                                             .pr(u(22.))
                                             .flex_none()
+                                            .child(
+                                                div()
+                                                    .id(("bp", ix))
+                                                    .absolute()
+                                                    .left_0()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .w(u(16.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .when(first, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .size(u(9.))
+                                                                .rounded_full()
+                                                                .bg(rgba(DIAG_ERROR))
+                                                                .when(!bps.contains(&ix), |d| {
+                                                                    d.opacity(0.).group_hover("gutter", |s| s.opacity(0.35))
+                                                                }),
+                                                        )
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.focus_pane(ti);
+                                                            this.toggle_breakpoint(ix);
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
                                             .when(foldable && first, |d| {
                                                 d.child(
                                                     div()
@@ -6146,6 +6236,313 @@ impl Ki {
                             .child(format!("Saved to {}", Keymap::file().display())),
                     )
             .into_any_element()
+    }
+
+    // ---------- debugging ----------
+
+    /// Adds or removes a breakpoint on `row` of the focused file.
+    fn toggle_breakpoint(&mut self, row: usize) {
+        let Some(path) = self.active_tab().and_then(|t| t.path()).map(Path::to_path_buf) else {
+            return;
+        };
+        let rows = self.breakpoints.entry(path.clone()).or_default();
+        match rows.binary_search(&row) {
+            Ok(i) => {
+                rows.remove(i);
+            }
+            Err(i) => rows.insert(i, row),
+        }
+        let rows = rows.clone();
+        if let Some(s) = &mut self.debug {
+            s.update_breakpoints(&path, &rows);
+        }
+    }
+
+    /// F5: continue when paused; otherwise debug the Cargo project or the open Python file.
+    fn start_debug(&mut self) {
+        if let Some(s) = &mut self.debug {
+            match s.state {
+                dap::State::Stopped(..) => return s.step("continue"),
+                dap::State::Ended(_) => {}
+                _ => return,
+            }
+        }
+        if self.debug_start.is_some() {
+            return;
+        }
+        self.show_panel(Panel::Debug);
+        let root = self.root.clone();
+        let py = self
+            .active_tab()
+            .and_then(|t| t.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "py"))
+            .map(Path::to_path_buf);
+        let (tx, rx) = std::sync::mpsc::channel();
+        if root.join("Cargo.toml").is_file() {
+            self.debug_note = Some(if servers::codelldb_ready() {
+                "Building…".into()
+            } else {
+                "Getting the debugger (CodeLLDB, about 50 MB, once), then building…".into()
+            });
+            std::thread::spawn(move || {
+                let plan = (|| {
+                    let adapter = servers::codelldb()?;
+                    let exe = dap::cargo_build(&root)?;
+                    Ok(DebugPlan {
+                        adapter,
+                        args: vec![],
+                        id: "lldb",
+                        launch: json!({"type": "lldb", "request": "launch", "program": exe, "cwd": root, "terminal": "integrated"}),
+                    })
+                })();
+                let _ = tx.send(plan);
+            });
+        } else if let Some(file) = py {
+            self.debug_note = Some("Starting Python…".into());
+            std::thread::spawn(move || {
+                let plan = (|| {
+                    let python = dap::python().ok_or("Python is not installed (no python.exe on PATH)")?;
+                    let mut c = Command::new(&python);
+                    c.args(["-c", "import debugpy"]);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        c.creation_flags(0x0800_0000);
+                    }
+                    if !c.status().is_ok_and(|s| s.success()) {
+                        return Err("Python's debugger is missing. Install it with: pip install debugpy".to_string());
+                    }
+                    Ok(DebugPlan {
+                        adapter: python,
+                        args: vec!["-m".into(), "debugpy.adapter".into()],
+                        id: "debugpy",
+                        launch: json!({"type": "python", "request": "launch", "program": file, "cwd": root, "console": "internalConsole", "justMyCode": true}),
+                    })
+                })();
+                let _ = tx.send(plan);
+            });
+        } else {
+            self.debug_note = Some("KI debugs Cargo projects (Rust) and Python files. Open a folder with Cargo.toml, or a .py file.".into());
+            return;
+        }
+        self.debug = None;
+        self.debug_at = None;
+        self.debug_start = Some(rx);
+    }
+
+    /// Moves the debugger along. True if anything changed.
+    fn debug_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.debug_start
+            && let Ok(plan) = rx.try_recv()
+        {
+            self.debug_start = None;
+            changed = true;
+            let started = plan.and_then(|p| {
+                let bps = self.breakpoints.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                dap::Session::start(&p.adapter, &p.args, &self.root, p.id, p.launch, bps)
+            });
+            match started {
+                Ok(s) => {
+                    self.debug = Some(s);
+                    self.debug_note = None;
+                }
+                Err(e) => self.debug_note = Some(e),
+            }
+        }
+        let Some(s) = &mut self.debug else { return changed };
+        changed |= s.tick();
+        let runs: Vec<String> = s.run_requests.drain(..).collect();
+        let stopped = matches!(s.state, dap::State::Stopped(..));
+        let at = s.frames.get(s.frame).and_then(|f| Some((f.path.clone()?, f.line)));
+        for r in runs {
+            // The program runs in a terminal of its own, so it has a console for its output.
+            self.term_new(cx);
+            let ps = self
+                .shell
+                .as_ref()
+                .is_some_and(|s| matches!(s.kind, terminal::Kind::Pwsh | terminal::Kind::PowerShell));
+            let c = if ps && r.starts_with('"') { format!("& {r}") } else { r };
+            self.term_run(&c, cx);
+            changed = true;
+        }
+        if !stopped {
+            self.debug_at = None;
+        } else if at.is_some() && at != self.debug_at {
+            let (p, line) = at.clone().unwrap();
+            self.debug_at = at;
+            self.open_at(p, line, 0);
+            changed = true;
+        }
+        changed
+    }
+
+    /// The paused line of the focused file, if the debugger is paused in it.
+    fn debug_line(&self, path: Option<&Path>) -> Option<usize> {
+        let s = self.debug.as_ref()?;
+        if !matches!(s.state, dap::State::Stopped(..)) {
+            return None;
+        }
+        let f = s.frames.get(s.frame)?;
+        (f.path.as_deref()? == path?).then_some(f.line)
+    }
+
+    fn debug_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
+        let s = self.debug.as_ref();
+        let state = s.map(|s| s.state.clone());
+        let live = matches!(state, Some(dap::State::Running | dap::State::Stopped(..) | dap::State::Starting));
+        let paused = matches!(state, Some(dap::State::Stopped(..)));
+        let tool = |id: &'static str, ic: &'static str, label: &'static str, cmd: Cmd, on: bool| {
+            icon_button(id, ic)
+                .tooltip(tip(label, self.keys(cmd)))
+                .when(!on, |d| d.opacity(0.4))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.run(cmd, window, cx);
+                    cx.notify();
+                }))
+        };
+        let status = match (&state, &self.debug_note) {
+            (_, Some(n)) if self.debug_start.is_some() || s.is_none() => n.clone(),
+            (Some(dap::State::Starting), _) => "Starting…".into(),
+            (Some(dap::State::Running), _) => "Running".into(),
+            (Some(dap::State::Stopped(_, why)), _) => format!("Paused ({why})"),
+            (Some(dap::State::Ended(Some(e))), _) => e.clone(),
+            (Some(dap::State::Ended(None)), _) => "Finished".into(),
+            (None, _) => String::new(),
+        };
+        let row = |id: ElementId| {
+            div()
+                .id(id)
+                .h(u(ROW_H))
+                .px(u(10.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(u(6.))
+                .rounded(u(R_ROW))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(HOVER)))
+        };
+        let d = d.child(
+            div()
+                .h(u(36.))
+                .px(u(6.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(u(2.))
+                .child(tool("dbg-go", "play", if paused { "Continue" } else { "Start debugging" }, Cmd::StartDebug, !live || paused))
+                .child(tool("dbg-pause", "ellipsis", "Pause", Cmd::PauseDebug, matches!(state, Some(dap::State::Running))))
+                .child(tool("dbg-over", "arrow-down", "Step over", Cmd::StepOver, paused))
+                .child(tool("dbg-in", "corner-down-left", "Step into", Cmd::StepInto, paused))
+                .child(tool("dbg-out", "arrow-up", "Step out", Cmd::StepOut, paused))
+                .child(tool("dbg-stop", "square", "Stop", Cmd::StopDebug, live))
+                .child(div().flex_1())
+                .child(clip(status).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3))),
+        );
+        let Some(s) = s else {
+            return d.child(
+                note(
+                    "play",
+                    "Run and debug",
+                    "F5 builds and debugs this Cargo project (CodeLLDB) or the open Python file (debugpy). F9 or a click left of a line number sets a breakpoint.",
+                )
+                .child(pill_button("dbg-start", "Start debugging", self.debug_start.is_none()).on_click(cx.listener(|this, _, _, cx| {
+                    this.start_debug();
+                    cx.notify();
+                }))),
+            );
+        };
+        let frames: Vec<_> = s
+            .frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let place = f.path.as_ref().map_or(String::new(), |p| {
+                    format!("{}:{}", p.file_name().unwrap_or_default().to_string_lossy(), f.line + 1)
+                });
+                let on = i == s.frame;
+                row(ElementId::NamedInteger("frame".into(), i as u64))
+                    .when(on, |d| d.bg(rgba(SELECT)))
+                    .text_color(rgba(if f.path.is_some() { TEXT } else { TEXT_3 }))
+                    .child(clip(f.name.clone()).flex_1().font_family(CODE_FONT).text_size(u(SMALL_SIZE)))
+                    .child(div().flex_none().text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3)).child(place))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(s) = &mut this.debug {
+                            s.select_frame(i);
+                        }
+                        cx.notify();
+                    }))
+            })
+            .collect();
+        let vars: Vec<_> = s
+            .vars
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                row(ElementId::NamedInteger("var".into(), i as u64))
+                    .pl(u(10. + 14. * v.depth as f32))
+                    .font_family(CODE_FONT)
+                    .text_size(u(SMALL_SIZE))
+                    .child(div().w(u(12.)).flex_none().when(v.reference != 0, |d| {
+                        d.child(icon_sized(if v.open { "chevron-down" } else { "chevron-right" }, TEXT_3, 11.))
+                    }))
+                    .child(div().flex_none().text_color(rgba(TEXT_2)).child(v.name.clone()))
+                    .child(div().flex_none().text_color(rgba(TEXT_3)).child("="))
+                    .child(clip(v.value.clone()).flex_1().text_color(rgba(TEXT_STRONG)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(s) = &mut this.debug {
+                            s.toggle_var(i);
+                        }
+                        cx.notify();
+                    }))
+            })
+            .collect();
+        let mut bps: Vec<(PathBuf, usize)> = self
+            .breakpoints
+            .iter()
+            .flat_map(|(p, rows)| rows.iter().map(move |&r| (p.clone(), r)))
+            .collect();
+        bps.sort();
+        let bp_rows: Vec<_> = bps
+            .into_iter()
+            .enumerate()
+            .map(|(i, (p, r))| {
+                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let path = p.clone();
+                row(ElementId::NamedInteger("bp".into(), i as u64))
+                    .child(div().size(u(8.)).flex_none().rounded_full().bg(rgba(DIAG_ERROR)))
+                    .child(clip(format!("{name}:{}", r + 1)).flex_1())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_at(path.clone(), r, 0);
+                        cx.notify();
+                    }))
+            })
+            .collect();
+        let out_start = s.output.len().saturating_sub(300);
+        d.child(
+            div()
+                .id("debug-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .when(!frames.is_empty(), |d| d.child(section_head("Call stack".into())).children(frames))
+                .when(!vars.is_empty(), |d| d.child(section_head("Variables".into())).children(vars))
+                .when(!bp_rows.is_empty(), |d| d.child(section_head("Breakpoints".into())).children(bp_rows))
+                .when(!s.output.is_empty(), |d| {
+                    d.child(section_head("Debugger output".into())).child(
+                        div()
+                            .px(u(10.))
+                            .pb(u(8.))
+                            .font_family(CODE_FONT)
+                            .text_size(u(TINY_SIZE))
+                            .text_color(rgba(TEXT_2))
+                            .children(s.output[out_start..].iter().map(|l| div().child(l.clone()))),
+                    )
+                }),
+        )
     }
 
     // ---------- agent ----------

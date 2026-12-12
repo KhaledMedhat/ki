@@ -40,6 +40,8 @@ pub const GIT_DELETED: u32 = 0xe5756bff;
 pub const DIFF_DEL: u32 = 0xe5756b26;
 pub const DIFF_ADD: u32 = 0x81b88b22;
 pub const DIFF_GAP: u32 = 0xffffff06;
+// The line the debugger is paused on.
+pub const DEBUG_LINE: u32 = 0xe2c08d2e;
 pub const DIAG_ERROR: u32 = 0xf14c4cff;
 pub const DIAG_WARN: u32 = 0xb8aa6cff;
 /// Laid over unused code to grey it out.
