@@ -547,7 +547,7 @@ type Hits = Vec<(String, Vec<(usize, usize, String)>)>;
 #[rustfmt::skip]
 const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("File", &[Some(Cmd::OpenFolder), Some(Cmd::QuickOpen), None, Some(Cmd::Save), Some(Cmd::CloseTab), None, Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
-    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::GoToDefinition), Some(Cmd::FindReferences), Some(Cmd::Rename), Some(Cmd::QuickFix), Some(Cmd::Format), Some(Cmd::Complete), Some(Cmd::Problems)]),
+    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), Some(Cmd::AddNextOccurrence), Some(Cmd::SelectAllOccurrences), Some(Cmd::CaretAbove), Some(Cmd::CaretBelow), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::GoToDefinition), Some(Cmd::FindReferences), Some(Cmd::Rename), Some(Cmd::QuickFix), Some(Cmd::Format), Some(Cmd::Complete), Some(Cmd::Problems)]),
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
     ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::NewTerminal), Some(Cmd::CloseTerminal), Some(Cmd::CargoRun), None, Some(Cmd::ExternalTerminal)]),
     ("Help", &[Some(Cmd::Settings), Some(Cmd::Shortcuts), Some(Cmd::Palette)]),
@@ -1590,14 +1590,14 @@ impl Ki {
                 if let Some(b) = self.buf_mut() {
                     cx.write_to_clipboard(ClipboardItem::new_string(b.copy_text()));
                     if cmd == Cmd::Cut {
-                        b.cut();
+                        b.each(Buffer::cut);
                     }
                 }
             }
             Cmd::Paste => {
                 let text = cx.read_from_clipboard().and_then(|c| c.text());
                 if let (Some(b), Some(t)) = (self.buf_mut(), text) {
-                    b.paste(&t);
+                    b.paste_multi(&t);
                 }
             }
             Cmd::Undo => self.buf_mut().map_or((), Buffer::undo),
@@ -1614,6 +1614,20 @@ impl Ki {
             Cmd::FindReferences => self.find_references(),
             Cmd::SignatureHelp => self.request_signature(),
             Cmd::QuickFix => self.request_actions(),
+            Cmd::AddNextOccurrence
+            | Cmd::SelectAllOccurrences
+            | Cmd::CaretAbove
+            | Cmd::CaretBelow => {
+                if let Some(b) = self.buf_mut() {
+                    match cmd {
+                        Cmd::AddNextOccurrence => b.add_next_occurrence(),
+                        Cmd::SelectAllOccurrences => b.select_all_occurrences(),
+                        Cmd::CaretAbove => b.add_caret_vertical(false),
+                        _ => b.add_caret_vertical(true),
+                    }
+                }
+                self.reveal_cursor();
+            }
             Cmd::Fold | Cmd::Unfold | Cmd::FoldAll | Cmd::UnfoldAll => {
                 if let Some(b) = self.buf_mut() {
                     let row = b.cur.row;
@@ -1673,6 +1687,10 @@ impl Ki {
             | Cmd::ProjectSymbol
             | Cmd::SignatureHelp
             | Cmd::QuickFix
+            | Cmd::AddNextOccurrence
+            | Cmd::SelectAllOccurrences
+            | Cmd::CaretAbove
+            | Cmd::CaretBelow
             | Cmd::Fold
             | Cmd::Unfold
             | Cmd::FoldAll
@@ -3201,7 +3219,24 @@ impl Ki {
         if b.marked.is_some() {
             return false; // the input method owns the keys while composing
         }
-        match ks.key.as_str() {
+        let key = ks.key.as_str();
+        let ours = matches!(
+            key,
+            "left" | "right" | "up" | "down" | "pageup" | "pagedown" | "home" | "end"
+                | "backspace" | "delete" | "enter" | "escape"
+        ) || (key == "tab" && !ctrl);
+        if !ours {
+            return false;
+        }
+        if key == "escape" && !b.extra.is_empty() {
+            b.extra.clear(); // Esc: back to one caret
+        } else if (key == "pageup" || key == "pagedown" || (ctrl && (key == "home" || key == "end")))
+            && !b.extra.is_empty()
+        {
+            b.extra.clear(); // big jumps leave the other carets behind
+        }
+        // Every caret does the same thing.
+        b.each(|b| match key {
             "left" if ctrl => b.word(false, shift),
             "right" if ctrl => b.word(true, shift),
             "left" => b.left(shift),
@@ -3218,10 +3253,9 @@ impl Ki {
             "backspace" => b.backspace(ctrl),
             "delete" => b.delete(ctrl),
             "enter" => b.newline(),
-            "tab" if !ctrl => b.tab(),
-            "escape" => b.move_to(b.cur, false),
-            _ => return false,
-        }
+            "tab" => b.tab(),
+            _ => b.move_to(b.cur, false), // escape
+        });
         if b.dirty() {
             self.status = None;
         }
@@ -3354,6 +3388,11 @@ impl Ki {
             return;
         };
         let b = self.buf_mut().unwrap();
+        if ev.modifiers.alt && ev.click_count == 1 {
+            b.add_caret(p);
+            return;
+        }
+        b.extra.clear();
         if ev.modifiers.control && ev.click_count == 1 {
             b.move_to(p, false);
             self.go_to_definition();
@@ -4982,7 +5021,25 @@ impl Ki {
                                                 .w(px(2.))
                                                 .bg(rgba(TEXT_STRONG)),
                                         )
-                                    });
+                                    })
+                                    // the other carets and their selections
+                                    .children(
+                                        b.extra
+                                            .iter()
+                                            .filter(|e| e.0 != e.1)
+                                            .flat_map(|&(c, a)| span(ix, l, (c.min(a), c.max(a))))
+                                            .map(|r| band(r).top_0().bottom_0().bg(rgba(CODE_SELECT)))
+                                            .collect::<Vec<_>>(),
+                                    )
+                                    .children(b.extra.iter().filter(|e| e.0.row == ix).map(|e| {
+                                        div()
+                                            .absolute()
+                                            .top(u(2.))
+                                            .bottom(u(2.))
+                                            .left(caret(window, l).x(l.dbyte(e.0.col)) - px(1.))
+                                            .w(px(2.))
+                                            .bg(rgba(TEXT_STRONG))
+                                    }));
                                 div()
                                     .id(ix)
                                     .w_full()
@@ -6195,7 +6252,11 @@ impl EntityInputHandler for Ki {
                 }
                 let Some(b) = self.buf_mut() else { return };
                 let composing = select.is_some();
-                b.input(range, text, composing, select);
+                if composing || b.extra.is_empty() {
+                    b.input(range, text, composing, select);
+                } else {
+                    b.each(|b| b.input(None, text, false, None));
+                }
                 self.status = None;
                 if !composing {
                     self.after_typing(text);

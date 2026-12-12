@@ -200,6 +200,26 @@ pub struct Buffer {
     pub edits: u64,
     /// Folded regions: (header row, last hidden row), sorted, never nested.
     pub folds: Vec<(usize, usize)>,
+    /// More carets besides `cur`: (caret, anchor) each.
+    pub extra: Vec<(Pos, Pos)>,
+    /// Inside `each`: edits are logged so other carets can follow, and only the first
+    /// caret's edit takes an undo snapshot.
+    in_each: bool,
+    no_snapshot: bool,
+    log: Vec<(Pos, Pos, Pos)>,
+}
+
+/// Where `p` lands after `a..b` was replaced by text ending at `end`.
+fn shift(p: Pos, a: Pos, b: Pos, end: Pos) -> Pos {
+    if p < a {
+        p
+    } else if p < b {
+        end
+    } else if p.row == b.row {
+        Pos::new(end.row, end.col + (p.col - b.col))
+    } else {
+        Pos::new(p.row - b.row + end.row, p.col)
+    }
 }
 
 impl Buffer {
@@ -239,6 +259,10 @@ impl Buffer {
             saved_id: 0,
             edits: 0,
             folds: vec![],
+            extra: vec![],
+            in_each: false,
+            no_snapshot: false,
+            log: vec![],
         };
         if b.lines.is_empty() {
             b.lines.push(Line::new("".into()));
@@ -406,6 +430,21 @@ impl Buffer {
 
     /// Selected text, or the whole current line (with its newline) when nothing is selected.
     pub fn copy_text(&self) -> String {
+        if !self.extra.is_empty() {
+            // every caret's selection (or line), top to bottom, one per line
+            let mut all: Vec<(Pos, Pos)> = std::iter::once((self.cur, self.anchor))
+                .chain(self.extra.iter().copied())
+                .collect();
+            all.sort_by_key(|c| c.0.min(c.1));
+            return all
+                .iter()
+                .map(|&(c, a)| match c == a {
+                    true => self.lines[c.row].text.to_string(),
+                    false => self.slice(c.min(a), c.max(a)),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
         match self.sel() {
             Some((a, b)) => self.slice(a, b),
             None => format!("{}\n", self.lines[self.cur.row].text),
@@ -698,6 +737,147 @@ impl Buffer {
         self.move_to(Pos::new(p.row, b), true);
     }
 
+    // ---------- multiple carets ----------
+
+    /// Runs `f` once per caret, bottom one first, as one undo step; `f` also gets the
+    /// caret's place counted from the top. Carets that meet become one.
+    pub fn each_i(&mut self, mut f: impl FnMut(&mut Buffer, usize)) {
+        if self.extra.is_empty() {
+            return f(self, 0);
+        }
+        let primary = (self.cur, self.anchor);
+        let mut carets: Vec<(Pos, Pos)> =
+            std::iter::once(primary).chain(self.extra.drain(..)).collect();
+        carets.sort_by_key(|c| std::cmp::Reverse(c.0.max(c.1)));
+        let n = carets.len();
+        let mut done: Vec<(Pos, Pos, bool)> = vec![];
+        self.in_each = true;
+        for (k, (c, a)) in carets.into_iter().enumerate() {
+            self.cur = self.clamp(c);
+            self.anchor = self.clamp(a);
+            self.goal = None;
+            self.log.clear();
+            f(self, n - 1 - k);
+            self.no_snapshot = true;
+            for &(ea, eb, end) in &self.log {
+                for d in &mut done {
+                    d.0 = shift(d.0, ea, eb, end);
+                    d.1 = shift(d.1, ea, eb, end);
+                }
+            }
+            done.push((self.cur, self.anchor, (c, a) == primary));
+        }
+        self.in_each = false;
+        self.no_snapshot = false;
+        self.log.clear();
+        let main = done.iter().position(|d| d.2).unwrap_or(0);
+        let (c, a, _) = done.remove(main);
+        self.cur = c;
+        self.anchor = a;
+        let mut seen = vec![c];
+        self.extra = done
+            .into_iter()
+            .filter(|d| {
+                let fresh = !seen.contains(&d.0);
+                seen.push(d.0);
+                fresh
+            })
+            .map(|d| (d.0, d.1))
+            .collect();
+    }
+
+    pub fn each(&mut self, mut f: impl FnMut(&mut Buffer)) {
+        self.each_i(|b, _| f(b));
+    }
+
+    /// Pastes at every caret: one line each when the text has a line per caret.
+    pub fn paste_multi(&mut self, s: &str) {
+        let lines: Vec<&str> = s.split('\n').collect();
+        let spread = !self.extra.is_empty() && lines.len() == self.extra.len() + 1;
+        self.each_i(|b, i| b.paste(if spread { lines[i] } else { s }));
+    }
+
+    /// Adds a caret at `p` (Alt click); the old one stays.
+    pub fn add_caret(&mut self, p: Pos) {
+        let p = self.clamp(p);
+        if p == self.cur || self.extra.iter().any(|e| e.0 == p) {
+            return;
+        }
+        self.extra.push((self.cur, self.anchor));
+        self.cur = p;
+        self.anchor = p;
+    }
+
+    /// A new caret one line above the top caret, or below the bottom one.
+    pub fn add_caret_vertical(&mut self, down: bool) {
+        let rows = std::iter::once(self.cur).chain(self.extra.iter().map(|e| e.0));
+        let edge = if down { rows.max() } else { rows.min() }.unwrap_or(self.cur);
+        let row = if down {
+            edge.row + 1
+        } else {
+            match edge.row.checked_sub(1) {
+                Some(r) => r,
+                None => return,
+            }
+        };
+        if row >= self.lines.len() {
+            return;
+        }
+        let v = self.lines[self.cur.row].vcol(self.cur.col);
+        let col = self.lines[row].col_at(v as f32);
+        self.add_caret(Pos::new(row, col));
+    }
+
+    /// Ctrl D: selects the word at the caret, then each press adds the next place the
+    /// selected text appears (after the last caret, wrapping) as another caret.
+    pub fn add_next_occurrence(&mut self) {
+        let Some((a, b)) = self.sel() else {
+            return self.select_word(self.cur);
+        };
+        let needle = self.slice(a, b);
+        if needle.is_empty() {
+            return;
+        }
+        let all = self.find_all(&needle, true);
+        let last = std::iter::once(self.cur.max(self.anchor))
+            .chain(self.extra.iter().map(|e| e.0.max(e.1)))
+            .max()
+            .unwrap_or(b);
+        let taken = |m: &(Pos, Pos)| {
+            (self.cur.min(self.anchor), self.cur.max(self.anchor)) == *m
+                || self.extra.iter().any(|e| (e.0.min(e.1), e.0.max(e.1)) == *m)
+        };
+        let next = all
+            .iter()
+            .find(|m| m.0 >= last && !taken(m))
+            .or_else(|| all.iter().find(|m| !taken(m)));
+        if let Some(&(s, e)) = next {
+            self.extra.push((self.cur, self.anchor));
+            self.anchor = s;
+            self.cur = e;
+        }
+    }
+
+    /// Ctrl Shift L: a caret on every place the selection (or word) appears.
+    pub fn select_all_occurrences(&mut self) {
+        if self.sel().is_none() {
+            self.select_word(self.cur);
+        }
+        let Some((a, b)) = self.sel() else {
+            return;
+        };
+        let needle = self.slice(a, b);
+        if needle.is_empty() {
+            return;
+        }
+        self.extra = self
+            .find_all(&needle, true)
+            .into_iter()
+            .filter(|m| *m != (a, b))
+            .map(|(s, e)| (e, s))
+            .collect();
+    }
+
     pub fn select_all(&mut self) {
         self.move_to(Pos::default(), false);
         self.doc_edge(true, true);
@@ -716,6 +896,7 @@ impl Buffer {
 
     fn restore(&mut self, s: Snap) {
         self.folds.clear();
+        self.extra.clear();
         self.lines = s.lines.into_iter().map(Line::new).collect();
         self.rehighlight();
         self.cur = s.cur;
@@ -732,7 +913,7 @@ impl Buffer {
         if self.readonly {
             return;
         }
-        if !(typing && self.typing) {
+        if !(typing && self.typing) && !self.no_snapshot {
             let snap = self.snapshot();
             self.undo.push(snap);
             if self.undo.len() > MAX_UNDO {
@@ -770,6 +951,9 @@ impl Buffer {
             parts.into_iter().map(|p| Line::new(p.into())),
         );
         self.rehighlight();
+        if self.in_each {
+            self.log.push((a, b, end));
+        }
         self.cur = end;
         self.anchor = end;
         self.goal = None;
@@ -1153,6 +1337,47 @@ mod tests {
 
     fn buf(t: &str) -> Buffer {
         Buffer::from_text(t, None)
+    }
+
+    #[test]
+    fn several_carets_type_delete_and_paste_together() {
+        let mut b = buf("ab\nab\nab");
+        b.move_to(Pos::new(0, 1), false);
+        b.add_caret_vertical(true);
+        b.add_caret_vertical(true);
+        assert_eq!(b.extra.len(), 2);
+        b.each(|b| b.input(None, "X", false, None));
+        assert_eq!(b.text(), "aXb\naXb\naXb");
+        b.each(|b| b.backspace(false));
+        assert_eq!(b.text(), "ab\nab\nab");
+        // two carets on one line keep their places
+        let mut l = buf("a a a");
+        l.move_to(Pos::new(0, 0), false);
+        l.add_next_occurrence(); // selects "a"
+        l.add_next_occurrence();
+        l.add_next_occurrence();
+        assert_eq!(l.extra.len(), 2);
+        l.each(|b| b.input(None, "bb", false, None));
+        assert_eq!(l.text(), "bb bb bb");
+        l.undo();
+        assert_eq!(l.text(), "a a a"); // one undo step
+        // Enter at two carets: the lower one moves down with the new line
+        let mut e = buf("a
+b");
+        e.move_to(Pos::new(0, 1), false);
+        e.add_caret(Pos::new(1, 1));
+        e.each(|b| b.newline());
+        e.each(|b| b.input(None, "!", false, None));
+        assert_eq!(e.text(), "a
+!
+b
+!");
+        // a line per caret spreads out
+        let mut p = buf("1\n2");
+        p.move_to(Pos::new(0, 1), false);
+        p.add_caret(Pos::new(1, 1));
+        p.paste_multi("x\ny");
+        assert_eq!(p.text(), "1x\n2y");
     }
 
     #[test]
