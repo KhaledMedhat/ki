@@ -101,6 +101,11 @@ const ASSETS: &[(&str, &[u8])] = embed!(
     "icons/at-sign.svg",
     "icons/sparkles.svg",
     "icons/terminal.svg",
+    "icons/file-plus.svg",
+    "icons/folder-plus.svg",
+    "icons/refresh.svg",
+    "icons/collapse.svg",
+    "icons/columns.svg",
     "icons/folder.svg",
     "icons/folder-search.svg",
     "icons/folder-open.svg",
@@ -550,6 +555,19 @@ fn ext_details(ext: Ext) -> (&'static str, String) {
     }
 }
 
+/// The project's own logo, if it has one: a logo, favicon or app icon in the usual places.
+fn project_logo(root: &Path) -> Option<PathBuf> {
+    const NAMES: &[&str] = &[
+        "logo.svg", "logo.png", "icon.svg", "icon.png", "favicon.svg", "apple-touch-icon.png", "favicon.png",
+        "favicon-32x32.png", "android-chrome-192x192.png", "logo192.png",
+    ];
+    const DIRS: &[&str] = &[
+        "", "public", "static", "assets", "assets/brand", "assets/images", "images", "img", "app", "src",
+        "src/app", "src/assets", "web/public", "apps/web/public", "resources", "docs", ".github",
+    ];
+    NAMES.iter().flat_map(|n| DIRS.iter().map(move |d| root.join(d).join(n))).find(|p| p.is_file())
+}
+
 // ---------- model ----------
 
 struct Entry {
@@ -605,6 +623,39 @@ struct ExtRow {
     ready: bool,
     /// Downloaded by KI, so it can be removed.
     removable: bool,
+}
+
+/// What a tab's menu does to tab `i`.
+#[derive(Clone, Copy, PartialEq)]
+enum TabAct {
+    Close,
+    CloseOthers,
+    CloseRight,
+    CloseSaved,
+    CloseAll,
+    SplitRight,
+    CopyPath,
+    CopyRelPath,
+    RevealInTree,
+    Reveal,
+}
+
+/// A row of a right-click menu.
+#[derive(Clone, Copy)]
+enum MenuItem {
+    Cmd(Cmd),
+    Tab(TabAct, usize),
+    Sep,
+}
+
+/// A tab being dragged to a new place.
+struct DragTab(usize, SharedString);
+
+/// One editor pane of a split.
+struct Pane {
+    tab: usize,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    wrap: Wrap,
 }
 
 /// A tree row being dragged.
@@ -856,13 +907,19 @@ struct Ki {
     reveal_h: bool,
     wrap: Wrap,
     reveal_wrap: bool,
-    /// The tab in the other editor pane, when the editor is split; the focused pane
-    /// always shows `active`.
-    split: Option<usize>,
-    /// The focused pane is the left one.
-    active_left: bool,
-    split_bounds: Rc<Cell<Bounds<Pixels>>>,
-    split_wrap: Wrap,
+    /// Editor panes left to right when split (empty, or two or more). The focused one is
+    /// `panes[focus_at]`: it shows `active` and keeps its state in `code_bounds` / `wrap`;
+    /// its own fields here are unused until the focus moves away.
+    panes: Vec<Pane>,
+    focus_at: usize,
+    /// Started without a folder: the start page shows, `root` is only home.
+    no_folder: bool,
+    /// The Open editors list is unfolded.
+    open_eds: bool,
+    /// The project's own logo (shown instead of KI's), if it has one.
+    logo: Option<PathBuf>,
+    /// An open right-click menu (editor, tab, open editors) and where.
+    ctx_menu: Option<(Vec<MenuItem>, Point<Pixels>)>,
     /// Where the focused pane's minimap was painted.
     mini_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// A newer release (tag, download URL), once the check finds one.
@@ -1324,10 +1381,13 @@ fn tie_children_to_ki() -> bool {
 }
 
 impl Ki {
-    fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
-        let git = git::status(&root);
+    /// `root` None: started with no folder (first run): a start page, nothing watched.
+    fn new(root: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let no_folder = root.is_none();
+        let root = root.unwrap_or_else(home_dir);
+        let git = if no_folder { git::Status::default() } else { git::status(&root) };
         let profile = git::profile(&root);
-        let watcher = watch(&root);
+        let watcher = if no_folder { None } else { watch(&root) };
         // ponytail: checks for disk changes 4 times a second; a channel wake-up would idle better.
         cx.spawn(async move |this, cx| {
             loop {
@@ -1354,8 +1414,9 @@ impl Ki {
         .detach();
         let mut ki = Self {
             focus: cx.focus_handle(),
-            entries: read_dir_sorted(&root, 0),
-            branch: git_branch(&root),
+            entries: if no_folder { vec![] } else { read_dir_sorted(&root, 0) },
+            branch: if no_folder { None } else { git_branch(&root) },
+            no_folder,
             root,
             files: vec![],
             tabs: vec![],
@@ -1375,10 +1436,11 @@ impl Ki {
             reveal_h: false,
             wrap: Wrap::default(),
             reveal_wrap: false,
-            split: None,
-            active_left: true,
-            split_bounds: Rc::default(),
-            split_wrap: Wrap::default(),
+            panes: vec![],
+            focus_at: 0,
+            open_eds: false,
+            logo: None,
+            ctx_menu: None,
             mini_bounds: Rc::default(),
             update: None,
             update_rx: Some(Self::check_updates()),
@@ -1452,9 +1514,14 @@ impl Ki {
             session_saved: String::new(),
             edited_at: HashMap::new(),
         };
-        ki.settings.load_project(&ki.root);
+        if !no_folder {
+            ki.logo = project_logo(&ki.root);
+            ki.settings.load_project(&ki.root);
+        }
         ki.apply_all_settings();
-        ki.restore_session();
+        if !no_folder {
+            ki.restore_session();
+        }
         ki
     }
 
@@ -1467,11 +1534,13 @@ impl Ki {
         self.files.clear();
         self.tabs.clear();
         self.active = None;
-        self.split = None;
+        self.panes.clear();
         self.watcher = watch(&root);
         self.intel = Default::default();
         self.settings.load_project(&root);
         remember_folder(&root);
+        self.logo = project_logo(&root);
+        self.no_folder = false;
         self.root = root;
         self.folders.clear();
         self.restore_session();
@@ -1505,6 +1574,9 @@ impl Ki {
 
     /// Files for Go to file and Search: the project's relative, added folders' absolute.
     fn walk_all(&self) -> Vec<String> {
+        if self.no_folder {
+            return vec![];
+        }
         let mut v = walk(&self.root);
         for f in &self.folders {
             v.extend(walk(f).into_iter().map(|r| f.join(r).to_string_lossy().replace('\\', "/")));
@@ -1669,6 +1741,17 @@ impl Ki {
         }
         if let Some(i) = self.entries.iter().position(|e| e.path == dir && e.is_dir && !e.expanded) {
             toggle_dir(&mut self.entries, i);
+        }
+    }
+
+    /// Closes every folder (added workspace folders stay open, their contents closed).
+    fn tree_collapse(&mut self) {
+        let keep = usize::from(!self.folders.is_empty());
+        self.entries.retain(|e| e.depth <= keep);
+        for e in &mut self.entries {
+            if e.depth == keep {
+                e.expanded = false;
+            }
         }
     }
 
@@ -2039,6 +2122,9 @@ impl Ki {
     // ponytail: checked every frame and written on each change (cursor moves too); a few
     // hundred bytes, so cheap; debounce if it ever shows up in a profile.
     fn save_session(&mut self) {
+        if self.no_folder {
+            return;
+        }
         let s = session::Session {
             tabs: self
                 .tabs
@@ -2084,24 +2170,98 @@ impl Ki {
 
     fn close(&mut self, i: usize) {
         let was_active = self.active == Some(i);
+        if was_active && self.panes.len() > 1 {
+            // The pane goes with its file; the next pane takes the focus.
+            let f = self.focus_at;
+            let next = if f + 1 < self.panes.len() { f + 1 } else { f - 1 };
+            self.focus_pane(self.panes[next].tab);
+            self.panes.remove(f);
+            if self.focus_at > f {
+                self.focus_at -= 1;
+            }
+        } else {
+            // A pane showing the closed file goes too (panes_fix drops it).
+            let f = self.focus_at;
+            for (k, p) in self.panes.iter_mut().enumerate() {
+                if k != f && p.tab == i {
+                    p.tab = usize::MAX;
+                }
+            }
+        }
         self.tabs.remove(i);
-        self.split = match self.split {
-            Some(s) if s == i => None,
-            Some(s) => Some(s - usize::from(s > i)),
-            None => None,
+        for p in &mut self.panes {
+            if p.tab > i && p.tab != usize::MAX {
+                p.tab -= 1;
+            }
+        }
+        if !(was_active && !self.panes.is_empty()) {
+            self.active = self.active.and_then(|a| active_after_close(a, i, self.tabs.len()));
+        } else if let Some(a) = self.active.filter(|&a| a > i) {
+            self.active = Some(a - 1);
+        }
+        self.panes_fix();
+    }
+
+    /// Keeps the panes sound: no pane repeats the focused file, one pane is no split.
+    fn panes_fix(&mut self) {
+        let (f, a) = (self.focus_at, self.active);
+        let mut k = 0;
+        let mut removed_before = 0;
+        self.panes.retain(|p| {
+            let keep = k == f || (Some(p.tab) != a && p.tab != usize::MAX);
+            if !keep && k < f {
+                removed_before += 1;
+            }
+            k += 1;
+            keep
+        });
+        self.focus_at = f.saturating_sub(removed_before);
+        if self.panes.len() < 2 || self.active.is_none() {
+            self.panes.clear();
+            self.focus_at = 0;
+        }
+    }
+
+    /// Opens tab `t` (or another open file) in a new pane right of the focused one.
+    fn split_right(&mut self, t: Option<usize>) {
+        let Some(a) = self.active else { return };
+        let shown: Vec<usize> = self.pane_tabs();
+        let unused = |skip: usize| (0..self.tabs.len()).filter(|i| !shown.contains(i) && *i != skip).min_by_key(|i| i.abs_diff(a));
+        let (stay, new) = match t {
+            Some(t) if t != a && !shown.contains(&t) => (a, t),
+            Some(t) if shown.contains(&t) && t != a => return self.focus_pane(t),
+            _ => match unused(a) {
+                // The focused file moves right; the nearest other file stays in its place.
+                Some(u) => (u, a),
+                None => {
+                    self.status = Some("Open another file to split the editor".into());
+                    return;
+                }
+            },
         };
-        if was_active && self.split.is_some() {
-            let s = self.split.unwrap();
-            self.focus_pane(s); // the other pane takes over
-            self.split = None;
-            return;
+        if self.panes.is_empty() {
+            self.panes.push(Pane { tab: a, bounds: Rc::default(), wrap: Wrap::default() });
+            self.focus_at = 0;
         }
-        self.active = self
-            .active
-            .and_then(|a| active_after_close(a, i, self.tabs.len()));
-        if self.active == self.split {
-            self.split = None;
-        }
+        // The focused pane shows `stay`, the new one (focused next) shows `new`.
+        self.active = Some(stay);
+        let at = self.focus_at + 1;
+        self.panes.insert(at, Pane { tab: new, bounds: Rc::default(), wrap: Wrap::default() });
+        self.focus_pane(new);
+    }
+
+    /// The tab in every pane, left to right (none when not split).
+    fn pane_tabs(&self) -> Vec<usize> {
+        self.panes
+            .iter()
+            .enumerate()
+            .map(|(k, p)| if k == self.focus_at { self.active.unwrap_or(usize::MAX) } else { p.tab })
+            .collect()
+    }
+
+    /// The pane, other than the focused one, showing tab `ti`.
+    fn other_pane(&self, ti: usize) -> Option<usize> {
+        (0..self.panes.len()).find(|&k| k != self.focus_at && self.panes[k].tab == ti)
     }
 
     fn active_tab(&self) -> Option<&Tab> {
@@ -2134,12 +2294,15 @@ impl Ki {
 
     /// Lays out the wrapped rows of both editor panes when anything they hang on changed.
     fn update_wrap(&mut self, window: &Window) {
-        let (w0, w1) = (self.code_bounds.get().size.width, self.split_bounds.get().size.width);
-        if let Some(w) = self.layout_wrap(self.active, w0, &self.wrap, window) {
+        self.panes_fix();
+        if let Some(w) = self.layout_wrap(self.active, self.code_bounds.get().size.width, &self.wrap, window) {
             self.wrap = w;
         }
-        if let Some(w) = self.layout_wrap(self.split, w1, &self.split_wrap, window) {
-            self.split_wrap = w;
+        for k in (0..self.panes.len()).filter(|&k| k != self.focus_at) {
+            let p = &self.panes[k];
+            if let Some(w) = self.layout_wrap(Some(p.tab), p.bounds.get().size.width, &p.wrap, window) {
+                self.panes[k].wrap = w;
+            }
         }
     }
 
@@ -2182,8 +2345,8 @@ impl Ki {
     fn wrap_of(&self, ti: usize) -> Option<&Wrap> {
         let w = if self.active == Some(ti) {
             &self.wrap
-        } else if self.split == Some(ti) {
-            &self.split_wrap
+        } else if let Some(k) = self.other_pane(ti) {
+            &self.panes[k].wrap
         } else {
             return None;
         };
@@ -2198,25 +2361,25 @@ impl Ki {
         self.active.is_some_and(|a| self.wrap_of(a).is_some())
     }
 
-    /// Moves the focus to the other editor pane, if `ti` is the tab it shows.
+    /// Moves the focus to the editor pane showing `ti`, if one does.
     fn focus_pane(&mut self, ti: usize) {
-        if self.split != Some(ti) {
-            return;
-        }
-        self.split = self.active;
+        let Some(j) = self.other_pane(ti) else { return };
+        let f = self.focus_at;
+        // The focused pane's state goes back to its slot; the new one's comes out.
+        self.panes[f].tab = self.active.unwrap_or(usize::MAX);
+        self.panes[f].bounds.set(self.code_bounds.get());
+        std::mem::swap(&mut self.panes[f].wrap, &mut self.wrap);
+        self.code_bounds.set(self.panes[j].bounds.get());
+        std::mem::swap(&mut self.wrap, &mut self.panes[j].wrap);
+        self.focus_at = j;
         self.active = Some(ti);
-        self.active_left = !self.active_left;
-        let b = self.code_bounds.get();
-        self.code_bounds.set(self.split_bounds.get());
-        self.split_bounds.set(b);
-        std::mem::swap(&mut self.wrap, &mut self.split_wrap);
         self.hide_hover();
         self.intel_close_completion();
     }
 
     /// Shows tab `i` in the focused pane (or focuses the pane already showing it).
     fn show_tab(&mut self, i: usize) {
-        if self.split == Some(i) {
+        if self.other_pane(i).is_some() {
             self.focus_pane(i);
         } else {
             self.active = Some(i);
@@ -2579,6 +2742,14 @@ impl Ki {
         }
     }
 
+    /// The project's logo where KI's mark would go, else KI's.
+    fn project_mark(&self, size: f32) -> AnyElement {
+        match &self.logo {
+            Some(p) => img(p.clone()).size(u(size)).object_fit(gpui::ObjectFit::Contain).rounded(u(4.)).into_any_element(),
+            None => ki_mark(18., TEXT_STRONG).into_any_element(),
+        }
+    }
+
     fn root_name(&self) -> String {
         self.root
             .file_name()
@@ -2775,17 +2946,10 @@ impl Ki {
                 }
             }
             Cmd::ShowDebug => self.show_panel(Panel::Debug),
-            Cmd::SplitEditor => {
-                if self.split.take().is_none() {
-                    match self.active {
-                        Some(a) if self.tabs.len() > 1 => {
-                            // The file stays focused on the right; its neighbour fills the left.
-                            self.split = Some(if a > 0 { a - 1 } else { a + 1 });
-                            self.active_left = false;
-                        }
-                        _ => self.status = Some("Open a second file to split the editor".into()),
-                    }
-                }
+            Cmd::SplitEditor => self.split_right(None),
+            Cmd::SingleEditor => {
+                self.panes.clear();
+                self.focus_at = 0;
             }
             Cmd::ToggleWordWrap => {
                 let on = self.wrapping();
@@ -5053,6 +5217,23 @@ impl Ki {
     }
 
     fn files_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
+        if self.no_folder {
+            return d.child(
+                div()
+                    .px(u(10.))
+                    .pt(u(14.))
+                    .flex()
+                    .flex_col()
+                    .gap(u(10.))
+                    .text_size(u(SMALL_SIZE))
+                    .text_color(rgba(TEXT_2))
+                    .child("No folder open")
+                    .child(pill_button("side-open", "Open folder…", true).on_click(cx.listener(|this, _, window, cx| {
+                        this.run(Cmd::OpenFolder, window, cx);
+                        cx.notify();
+                    }))),
+            );
+        }
         let section = |title: &'static str, right: AnyElement| {
             div()
                 .h(u(32.))
@@ -5111,7 +5292,7 @@ impl Ki {
                             .justify_center()
                             .rounded(u(R_ROW))
                             .bg(rgba(RAISED))
-                            .child(ki_mark(18., TEXT_STRONG)),
+                            .child(self.project_mark(20.)),
                     )
                     .child(
                         div()
@@ -5143,34 +5324,134 @@ impl Ki {
                         cx.notify();
                     })),
             )
-            // open editors
+            // open editors: folded by default, at most six rows tall when open
             .when(!self.tabs.is_empty(), |d| {
-                d.child(section(
-                    "Open editors",
-                    div().child(self.tabs.len().to_string()).into_any_element(),
-                ))
-                .children(self.tabs.iter().enumerate().map(|(i, t)| {
-                    row(
-                        ElementId::NamedInteger("open".into(), i as u64),
-                        self.active == Some(i),
+                let n = self.tabs.len();
+                d.child(
+                    section("Open editors", div().child(n.to_string()).into_any_element())
+                        .id("open-head")
+                        .cursor_pointer()
+                        .rounded(u(R_ROW))
+                        .hover(|s| s.bg(rgba(HOVER)))
+                        .child(icon_sized(if self.open_eds { "chevron-down" } else { "chevron-right" }, TEXT_2, ICON_SM))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_eds = !this.open_eds;
+                            cx.notify();
+                        })),
+                )
+                .when(self.open_eds, |d| {
+                    d.child(
+                        div()
+                            .id("open-list")
+                            .flex_none()
+                            .max_h(u(ROW_H * 6.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .children(self.tabs.iter().enumerate().map(|(i, t)| {
+                                row(ElementId::NamedInteger("open".into(), i as u64), self.active == Some(i))
+                                    .group("open-row")
+                                    .child(if t.path().is_some() {
+                                        file_mark(&t.title, TEXT_3)
+                                    } else {
+                                        icon("settings", TEXT_3).into_any_element()
+                                    })
+                                    .child(clip(t.title.clone()))
+                                    .child(div().flex_1())
+                                    .when(t.dirty(), |d| d.child(dot().group_hover("open-row", |s| s.invisible())))
+                                    .child(
+                                        div()
+                                            .id(ElementId::NamedInteger("open-x".into(), i as u64))
+                                            .size(u(20.))
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(u(6.))
+                                            .invisible()
+                                            .group_hover("open-row", |s| s.visible())
+                                            .hover(|s| s.bg(rgba(HOVER)))
+                                            .child(icon_sized("x", TEXT_2, 13.))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.request_close(i, window, cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            this.ctx_menu = Some((Self::tab_menu_items(i), ev.position));
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Middle,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.request_close(i, window, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_drag(DragTab(i, t.title.clone()), |d, _, _, cx| {
+                                        let name = d.1.clone();
+                                        cx.new(|_| DragGhost(name))
+                                    })
+                                    .drag_over::<DragTab>(|s, _, _, _| s.bg(rgba(SELECT)))
+                                    .on_drop(cx.listener(move |this, d: &DragTab, _, cx| {
+                                        this.move_tab(d.0, i);
+                                        cx.notify();
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if i < this.tabs.len() {
+                                            this.show_tab(i);
+                                            cx.notify();
+                                        }
+                                    }))
+                            })),
                     )
-                    .child(if t.path().is_some() {
-                        file_mark(&t.title, TEXT_3)
-                    } else {
-                        icon("settings", TEXT_3).into_any_element()
-                    })
-                    .child(clip(t.title.clone()))
-                    .when(t.dirty(), |d| d.child(div().flex_1()).child(dot()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.show_tab(i);
-                        cx.notify();
-                    }))
-                }))
+                })
             })
             // files
             .child(section(
                 "Files",
-                icon_sized("chevron-down", TEXT_2, ICON_SM).into_any_element(),
+                div()
+                    .flex()
+                    .gap(u(2.))
+                    .child(
+                        bar_button("files-new", "file-plus")
+                            .tooltip(tip("New file", None))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tree_act(TreeAct::NewFile, this.tree_sel.clone(), cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        bar_button("files-new-folder", "folder-plus")
+                            .tooltip(tip("New folder", None))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tree_act(TreeAct::NewFolder, this.tree_sel.clone(), cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        bar_button("files-refresh", "refresh")
+                            .tooltip(tip("Refresh", None))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tree_refresh();
+                                this.files.clear();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        bar_button("files-collapse", "collapse")
+                            .tooltip(tip("Collapse folders", None))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tree_collapse();
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
             ))
             .child(
                 div()
@@ -5443,6 +5724,202 @@ impl Ki {
                                 .when(!keys.is_empty(), |d| d.child(div().text_color(rgba(TEXT_3)).child(keys)))
                                 .into_any_element()
                         }
+                    })),
+            ),
+        )
+    }
+
+    // ---------- context menus (editor, tabs, open editors) ----------
+
+    fn editor_menu_items() -> Vec<MenuItem> {
+        use MenuItem::{Cmd as C, Sep};
+        vec![
+            C(Cmd::GoToDefinition),
+            C(Cmd::FindReferences),
+            C(Cmd::Rename),
+            C(Cmd::QuickFix),
+            C(Cmd::Format),
+            Sep,
+            C(Cmd::Cut),
+            C(Cmd::Copy),
+            C(Cmd::Paste),
+            Sep,
+            C(Cmd::SelectAll),
+            C(Cmd::AddNextOccurrence),
+            Sep,
+            C(Cmd::SplitEditor),
+            C(Cmd::Palette),
+        ]
+    }
+
+    fn tab_menu_items(i: usize) -> Vec<MenuItem> {
+        use MenuItem::{Sep, Tab};
+        vec![
+            Tab(TabAct::Close, i),
+            Tab(TabAct::CloseOthers, i),
+            Tab(TabAct::CloseRight, i),
+            Tab(TabAct::CloseSaved, i),
+            Tab(TabAct::CloseAll, i),
+            Sep,
+            Tab(TabAct::SplitRight, i),
+            Sep,
+            Tab(TabAct::CopyPath, i),
+            Tab(TabAct::CopyRelPath, i),
+            Tab(TabAct::RevealInTree, i),
+            Tab(TabAct::Reveal, i),
+        ]
+    }
+
+    /// Closes the tabs `pick` chooses, from the right; ones with unsaved changes stay open.
+    fn close_where(&mut self, pick: impl Fn(usize, &Tab) -> bool) {
+        let mut kept = 0;
+        for j in (0..self.tabs.len()).rev() {
+            if !pick(j, &self.tabs[j]) {
+                continue;
+            }
+            if self.tabs[j].dirty() {
+                kept += 1;
+            } else {
+                self.close(j);
+            }
+        }
+        if kept > 0 {
+            self.status = Some(format!("Kept {kept} with unsaved changes open").into());
+        }
+    }
+
+    fn tab_act(&mut self, act: TabAct, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let path = self.tabs[i].path().map(Path::to_path_buf);
+        match act {
+            TabAct::Close => self.request_close(i, window, cx),
+            TabAct::CloseOthers => self.close_where(|j, _| j != i),
+            TabAct::CloseRight => self.close_where(|j, _| j > i),
+            TabAct::CloseSaved => self.close_where(|_, t| !t.dirty()),
+            TabAct::CloseAll => self.close_where(|_, _| true),
+            TabAct::SplitRight => self.split_right(Some(i)),
+            TabAct::CopyPath => self.tree_act(TreeAct::CopyPath, path, cx),
+            TabAct::CopyRelPath => self.tree_act(TreeAct::CopyRelPath, path, cx),
+            TabAct::Reveal => self.tree_act(TreeAct::Reveal, path, cx),
+            TabAct::RevealInTree => {
+                if let Some(p) = path {
+                    self.show_panel(Panel::Files);
+                    self.show_sidebar = true;
+                    if let Some(d) = p.parent() {
+                        self.tree_expand(d);
+                    }
+                    self.tree_sel = Some(p);
+                }
+            }
+        }
+    }
+
+    /// Moves tab `from` to where tab `to` is; panes keep their files.
+    fn move_tab(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+            return;
+        }
+        let t = self.tabs.remove(from);
+        self.tabs.insert(to, t);
+        let map = |x: usize| match x {
+            _ if x == from => to,
+            _ if from < to && x > from && x <= to => x - 1,
+            _ if from > to && x >= to && x < from => x + 1,
+            _ => x,
+        };
+        self.active = self.active.map(map);
+        for p in &mut self.panes {
+            if p.tab != usize::MAX {
+                p.tab = map(p.tab);
+            }
+        }
+    }
+
+    fn ctx_menu_card(&self, items: Vec<MenuItem>, at: Point<Pixels>, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab_on = |a: TabAct, i: usize| -> bool {
+            let has_path = self.tabs.get(i).is_some_and(|t| t.path().is_some());
+            match a {
+                TabAct::CloseRight => i + 1 < self.tabs.len(),
+                TabAct::CloseOthers | TabAct::SplitRight => self.tabs.len() > 1,
+                TabAct::CopyPath | TabAct::CopyRelPath | TabAct::Reveal | TabAct::RevealInTree => has_path,
+                _ => true,
+            }
+        };
+        let reveal = if cfg!(windows) {
+            "Reveal in File Explorer"
+        } else if cfg!(target_os = "macos") {
+            "Reveal in Finder"
+        } else {
+            "Open containing folder"
+        };
+        deferred(
+            anchored().position(at).snap_to_window().child(
+                Self::popover_card()
+                    .id("ctx-menu")
+                    .occlude()
+                    .min_w(u(240.))
+                    .p(u(6.))
+                    .text_size(u(SMALL_SIZE))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.ctx_menu = None;
+                        cx.notify();
+                    }))
+                    .children(items.into_iter().enumerate().map(|(n, item)| {
+                        let (label, keys, on): (String, String, bool) = match item {
+                            MenuItem::Sep => {
+                                return div().h_px().mx(u(4.)).my(u(5.)).bg(rgba(LINE)).into_any_element();
+                            }
+                            MenuItem::Cmd(c) => (
+                                keymap::COMMANDS.iter().find(|x| x.0 == c).map_or("", |x| x.2).to_string(),
+                                self.keys(c).unwrap_or_default(),
+                                self.enabled(c),
+                            ),
+                            MenuItem::Tab(a, i) => (
+                                match a {
+                                    TabAct::Close => "Close",
+                                    TabAct::CloseOthers => "Close others",
+                                    TabAct::CloseRight => "Close to the right",
+                                    TabAct::CloseSaved => "Close saved",
+                                    TabAct::CloseAll => "Close all",
+                                    TabAct::SplitRight => "Open to the side",
+                                    TabAct::CopyPath => "Copy path",
+                                    TabAct::CopyRelPath => "Copy relative path",
+                                    TabAct::RevealInTree => "Reveal in file tree",
+                                    TabAct::Reveal => reveal,
+                                }
+                                .to_string(),
+                                match a {
+                                    TabAct::Close => self.keys(Cmd::CloseTab).unwrap_or_default(),
+                                    _ => String::new(),
+                                },
+                                tab_on(a, i),
+                            ),
+                        };
+                        div()
+                            .id(("ctx-item", n))
+                            .h(u(28.))
+                            .px(u(10.))
+                            .flex()
+                            .items_center()
+                            .gap(u(24.))
+                            .rounded(u(6.))
+                            .text_color(rgba(if on { TEXT } else { TEXT_3 }))
+                            .when(on, |d| {
+                                d.cursor_pointer().hover(|s| s.bg(rgba(HOVER))).on_click(cx.listener(move |this, _, window, cx| {
+                                    this.ctx_menu = None;
+                                    match item {
+                                        MenuItem::Cmd(c) => this.run(c, window, cx),
+                                        MenuItem::Tab(a, i) => this.tab_act(a, i, window, cx),
+                                        MenuItem::Sep => {}
+                                    }
+                                    cx.notify();
+                                }))
+                            })
+                            .child(div().flex_1().child(label))
+                            .when(!keys.is_empty(), |d| d.child(div().text_color(rgba(TEXT_3)).child(keys)))
+                            .into_any_element()
                     })),
             ),
         )
@@ -6816,7 +7293,31 @@ impl Ki {
                     .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
                     .hover(|s| s.bg(rgba(HOVER)))
                     .when(on, |d| d.bg(rgba(RAISED)))
-                    .when(self.split == Some(i), |d| d.bg(rgba(HOVER)))
+                    .when(self.other_pane(i).is_some(), |d| d.bg(rgba(HOVER)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.ctx_menu = Some((Self::tab_menu_items(i), ev.position));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| {
+                            this.request_close(i, window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .on_drag(DragTab(i, t.title.clone()), |d, _, _, cx| {
+                        let name = d.1.clone();
+                        cx.new(|_| DragGhost(name))
+                    })
+                    .drag_over::<DragTab>(|s, _, _, _| s.bg(rgba(SELECT)))
+                    .on_drop(cx.listener(move |this, d: &DragTab, _, cx| {
+                        this.move_tab(d.0, i);
+                        cx.notify();
+                    }))
                     .when(t.path().is_some(), |d| d.child(file_mark(&t.title, TEXT_3)))
                     .child(clip(t.title.clone()).max_w(u(200.)))
                     .child(
@@ -6864,7 +7365,81 @@ impl Ki {
             }))
     }
 
-    fn empty_state(&self) -> AnyElement {
+    /// The start page with no folder open: open one, or pick a recent one.
+    fn welcome(&self, cx: &mut Context<Self>) -> AnyElement {
+        let recent = recent_folders();
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .pb(u(80.))
+            .child(
+                div()
+                    .w(u(420.))
+                    .flex()
+                    .flex_col()
+                    .gap(u(18.))
+                    .child(ki_mark(56., TEXT_STRONG))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(u(4.))
+                            .child(div().text_size(u(26.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child("KI"))
+                            .child(div().text_color(rgba(TEXT_2)).child("Open a folder to start working.")),
+                    )
+                    .child(
+                        div().flex().gap(u(8.)).child(
+                            pill_button("welcome-open", "Open folder…", true)
+                                .child(div().text_color(rgba(ON_ACCENT)).opacity(0.7).children(self.keys(Cmd::OpenFolder)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.run(Cmd::OpenFolder, window, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .when(!recent.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(u(2.))
+                                .child(div().pb(u(4.)).text_size(u(SMALL_SIZE)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_2)).child("Recent"))
+                                .children(recent.into_iter().take(6).enumerate().map(|(i, p)| {
+                                    let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+                                    let full = tilde(&p.display().to_string());
+                                    div()
+                                        .id(("recent", i))
+                                        .h(u(30.))
+                                        .px(u(8.))
+                                        .mx(u(-8.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(u(10.))
+                                        .rounded(u(R_ROW))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(HOVER)))
+                                        .child(icon("folder", TEXT_2))
+                                        .child(div().flex_none().text_color(rgba(FOCUS)).child(name))
+                                        .child(clip_path(full).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_root(p.clone());
+                                            cx.notify();
+                                        }))
+                                })),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The editor area with no file open; with no folder open, a start page.
+    fn empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.no_folder {
+            return self.welcome(cx);
+        }
         div()
             .flex_1()
             .flex()
@@ -6914,7 +7489,10 @@ impl Ki {
             Some(w) => w.segs.len(),
             None => tab.buf().map_or(0, |b| b.screen_len()),
         };
-        let bounds = if focused { &self.code_bounds } else { &self.split_bounds }.clone();
+        let bounds = match self.other_pane(ti) {
+            Some(k) if !focused => self.panes[k].bounds.clone(),
+            _ => self.code_bounds.clone(),
+        };
         let (focus, view) = (self.focus.clone(), cx.entity());
         let typing = !self.term_active() && focused;
         div()
@@ -6923,6 +7501,16 @@ impl Ki {
             .min_h_0()
             .flex()
             .flex_col()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    if this.active != Some(ti) {
+                        this.focus_pane(ti);
+                    }
+                    this.ctx_menu = Some((Self::editor_menu_items(), ev.position));
+                    cx.notify();
+                }),
+            )
             .child(
                 uniform_list(
                     "lines",
@@ -8988,20 +9576,19 @@ impl Ki {
     }
 
     fn main_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match (self.active, self.split) {
-            (Some(a), Some(s)) => {
-                let (l, r) = if self.active_left { (a, s) } else { (s, a) };
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(self.pane(l, cx))
-                    .child(div().w(px(1.)).flex_none().bg(rgba(LINE)))
-                    .child(self.pane(r, cx))
-                    .into_any_element()
-            }
-            (Some(a), None) => self.pane(a, cx),
-            _ => self.empty_state(),
+        let tabs = self.pane_tabs();
+        let body = match self.active {
+            Some(_) if tabs.len() > 1 && tabs.iter().all(|&t| t < self.tabs.len()) => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .children(tabs.into_iter().enumerate().flat_map(|(k, t)| {
+                    let line = (k > 0).then(|| div().w(px(1.)).flex_none().bg(rgba(LINE)).into_any_element());
+                    line.into_iter().chain([self.pane(t, cx)])
+                }))
+                .into_any_element(),
+            Some(a) => self.pane(a, cx),
+            _ => self.empty_state(cx),
         };
         div()
             .flex_1()
@@ -9046,6 +9633,7 @@ impl Ki {
                     .when(self.show_agent, |d| d.child(self.agent_panel(cx))),
             )
             .child(self.status_bar(cx))
+            .children(self.ctx_menu.clone().map(|(items, at)| self.ctx_menu_card(items, at, cx)))
             .capture_any_mouse_down(cx.listener(|this, _, _, _| this.tree_focus = false))
     }
 
@@ -9126,7 +9714,7 @@ impl Ki {
                                     .justify_center()
                                     .rounded(u(R_ROW))
                                     .bg(rgba(RAISED))
-                                    .child(ki_mark(18., TEXT_STRONG)),
+                                    .child(self.project_mark(20.)),
                             )
                             .child(
                                 div()
@@ -9784,14 +10372,34 @@ fn remember_folder(root: &Path) {
     let f = last_folder_file();
     let _ = std::fs::create_dir_all(f.parent().unwrap_or(Path::new(".")));
     let _ = std::fs::write(f, root.to_string_lossy().as_bytes());
+    let mut recent = recent_folders();
+    recent.retain(|p| !p.as_os_str().eq_ignore_ascii_case(root.as_os_str()));
+    recent.insert(0, root.to_path_buf());
+    recent.truncate(10);
+    let text: Vec<String> = recent.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    let _ = std::fs::write(settings::config_dir().join("recent-folders.txt"), text.join("\n"));
+}
+
+/// Folders opened lately, newest first (only ones still there).
+fn recent_folders() -> Vec<PathBuf> {
+    std::fs::read_to_string(settings::config_dir().join("recent-folders.txt"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| PathBuf::from(l.trim()))
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default()
 }
 
 /// The folder to open: the one named on the command line; else the current folder when
 /// started from a shell in it; else (started from the Start menu, Finder or a dock) the
 /// folder open last time, or home.
-fn start_folder() -> PathBuf {
+fn start_folder() -> Option<PathBuf> {
     if let Some(a) = std::env::args().nth(1) {
-        return PathBuf::from(a);
+        return Some(PathBuf::from(a));
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
@@ -9799,20 +10407,20 @@ fn start_folder() -> PathBuf {
         || Some(&cwd) == exe_dir.as_ref()
         || cwd.to_string_lossy().to_lowercase().ends_with("system32");
     if !launched {
-        return cwd;
+        return Some(cwd);
     }
+    // Nothing opened before (a fresh install): start empty, like VS Code.
     std::fs::read_to_string(last_folder_file())
         .ok()
         .map(|s| PathBuf::from(s.trim()))
         .filter(|p| p.is_dir())
-        .or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from))
-        .unwrap_or(cwd)
 }
 
 fn main() {
-    let root = start_folder();
-    let root = std::path::absolute(&root).unwrap_or(root);
-    remember_folder(&root);
+    let root = start_folder().map(|r| std::path::absolute(&r).unwrap_or(r));
+    if let Some(r) = &root {
+        remember_folder(r);
+    }
     #[cfg(windows)]
     tie_children_to_ki();
 
@@ -9834,7 +10442,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 let view = cx.new(|cx| Ki::new(root, cx));
                 view.read(cx).focus.clone().focus(window, cx);
                 let weak = view.downgrade();
