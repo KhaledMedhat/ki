@@ -87,6 +87,7 @@ impl Ki {
                 }
             }
             Key::Zoom => set_zoom(s.get(Key::Zoom) as u32),
+            Key::AutoClose => editor::set_auto_close(s.on(Key::AutoClose)),
             Key::SidebarWidth => self.sidebar_w = s.get(Key::SidebarWidth),
             _ => {}
         }

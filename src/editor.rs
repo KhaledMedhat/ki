@@ -20,6 +20,22 @@ fn tab() -> usize {
 pub fn set_tab_size(n: usize) {
     TAB_SIZE.store(n.clamp(1, 16), std::sync::atomic::Ordering::Relaxed);
 }
+
+static AUTO_CLOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Settings, Close brackets and quotes.
+pub fn set_auto_close(on: bool) {
+    AUTO_CLOSE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+const PAIRS: [(char, char); 6] = [
+    ('(', ')'),
+    ('[', ']'),
+    ('{', '}'),
+    ('"', '"'),
+    ('\'', '\''),
+    ('`', '`'),
+];
 const MAX_UNDO: usize = 1000;
 /// Bigger files are shown without colours.
 const MAX_HIGHLIGHT: usize = 2 << 20;
@@ -681,6 +697,12 @@ impl Buffer {
             (None, None) => self.sel().unwrap_or((self.cur, self.cur)),
         };
         let (a, b) = (a.min(b), a.max(b));
+        let plain = !mark
+            && self.marked.is_none()
+            && Some((a, b)) == self.sel().or(Some((self.cur, self.cur)));
+        if plain && self.type_pair(text) {
+            return;
+        }
         self.replace(a, b, text, true);
         if mark && !text.is_empty() {
             self.marked = Some((a, self.cur));
@@ -732,7 +754,125 @@ impl Buffer {
         self.replace_sel(&" ".repeat(tab() - v % tab()), true);
     }
 
+    fn char_at(&self, p: Pos) -> Option<char> {
+        self.lines.get(p.row)?.text.chars().nth(p.col)
+    }
+
+    /// One typed character with bracket help: an opener adds its closer (or wraps the
+    /// selection), a closer already next to the caret is stepped over. True if done here.
+    fn type_pair(&mut self, text: &str) -> bool {
+        let mut it = text.chars();
+        let (Some(ch), None) = (it.next(), it.next()) else {
+            return false;
+        };
+        if !AUTO_CLOSE.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let next = self.char_at(self.cur);
+        let prev = self
+            .cur
+            .col
+            .checked_sub(1)
+            .and_then(|c| self.char_at(Pos::new(self.cur.row, c)));
+        if self.sel().is_none() && next == Some(ch) && PAIRS.iter().any(|p| p.1 == ch) {
+            self.right(false);
+            return true;
+        }
+        let Some(&(open, close)) = PAIRS.iter().find(|p| p.0 == ch) else {
+            return false;
+        };
+        if let Some((a, b)) = self.sel() {
+            let inner = self.slice(a, b);
+            self.replace(a, b, &format!("{open}{inner}{close}"), false);
+            self.anchor = Pos::new(a.row, a.col + 1);
+            self.cur = Pos::new(b.row, b.col + (a.row == b.row) as usize);
+            return true;
+        }
+        let quote = open == close;
+        let free_after = next.is_none_or(|c| c.is_whitespace() || ")]}>,;:".contains(c));
+        let free_before =
+            !quote || prev.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == open));
+        if !(free_after && free_before) {
+            return false;
+        }
+        let at = self.cur;
+        self.replace(at, at, &format!("{open}{close}"), true);
+        self.cur = Pos::new(at.row, at.col + 1);
+        self.anchor = self.cur;
+        true
+    }
+
+    /// The bracket at or just before the caret and its partner, if both are found.
+    // ponytail: counts brackets without knowing strings or comments, within 5000 lines.
+    pub fn matching_bracket(&self) -> Option<(Pos, Pos)> {
+        let opens = "([{";
+        let closes = ")]}";
+        let here = [
+            self.cur,
+            Pos::new(self.cur.row, self.cur.col.wrapping_sub(1)),
+        ];
+        let (at, ch) = here.into_iter().find_map(|p| {
+            let c = self.char_at(p)?;
+            (opens.contains(c) || closes.contains(c)).then_some((p, c))
+        })?;
+        let forward = opens.contains(ch);
+        let (o, c) = if forward {
+            let i = opens.find(ch)?;
+            (ch, closes.as_bytes()[i] as char)
+        } else {
+            let i = closes.find(ch)?;
+            (opens.as_bytes()[i] as char, ch)
+        };
+        let mut depth = 0i32;
+        let rows: Box<dyn Iterator<Item = usize>> = if forward {
+            Box::new(at.row..self.lines.len().min(at.row + 5000))
+        } else {
+            Box::new((at.row.saturating_sub(5000)..=at.row).rev())
+        };
+        for r in rows {
+            let chars: Vec<char> = self.lines[r].text.chars().collect();
+            let cols: Box<dyn Iterator<Item = usize>> = match (forward, r == at.row) {
+                (true, true) => Box::new(at.col..chars.len()),
+                (true, false) => Box::new(0..chars.len()),
+                (false, true) => Box::new((0..=at.col.min(chars.len().saturating_sub(1))).rev()),
+                (false, false) => Box::new((0..chars.len()).rev()),
+            };
+            for col in cols {
+                let x = chars[col];
+                if x == o {
+                    depth += if forward { 1 } else { -1 };
+                } else if x == c {
+                    depth += if forward { -1 } else { 1 };
+                }
+                if depth == 0 {
+                    return Some((at, Pos::new(r, col)));
+                }
+            }
+        }
+        None
+    }
+
     pub fn backspace(&mut self, word: bool) {
+        if !word
+            && self.sel().is_none()
+            && AUTO_CLOSE.load(std::sync::atomic::Ordering::Relaxed)
+            && self.cur.col > 0
+        {
+            // ( | ) : one backspace removes the empty pair
+            let prev = self.char_at(Pos::new(self.cur.row, self.cur.col - 1));
+            let next = self.char_at(self.cur);
+            if PAIRS
+                .iter()
+                .any(|&(o, c)| Some(o) == prev && Some(c) == next)
+            {
+                let (a, b) = (
+                    Pos::new(self.cur.row, self.cur.col - 1),
+                    Pos::new(self.cur.row, self.cur.col + 1),
+                );
+                self.replace(a, b, "", false);
+                return;
+            }
+        }
         if self.sel().is_none() {
             let to = if word {
                 self.word_end(self.cur, false)
@@ -862,6 +1002,34 @@ mod tests {
 
     fn buf(t: &str) -> Buffer {
         Buffer::from_text(t, None)
+    }
+
+    #[test]
+    fn brackets_close_step_over_and_match() {
+        let mut b = buf("x");
+        b.move_to(Pos::new(0, 1), false);
+        b.input(None, "(", false, None);
+        assert_eq!((b.text(), b.cur.col), ("x()".to_string(), 2));
+        b.input(None, ")", false, None);
+        assert_eq!((b.text(), b.cur.col), ("x()".to_string(), 3));
+        b.left(false);
+        b.backspace(false);
+        assert_eq!(b.text(), "x");
+        // a quote after a letter stays single (don't)
+        b.input(None, "'", false, None);
+        assert_eq!(b.text(), "x'");
+        // wrap a selection
+        let mut w = buf("ab");
+        w.select(Pos::new(0, 0), Pos::new(0, 2));
+        w.input(None, "[", false, None);
+        assert_eq!(w.text(), "[ab]");
+        let mut m = buf("f(a, (b))");
+        m.move_to(Pos::new(0, 1), false);
+        assert_eq!(m.matching_bracket(), Some((Pos::new(0, 1), Pos::new(0, 8))));
+        m.move_to(Pos::new(0, 8), false);
+        assert_eq!(m.matching_bracket(), Some((Pos::new(0, 8), Pos::new(0, 1))));
+        m.move_to(Pos::new(0, 7), false);
+        assert_eq!(m.matching_bracket(), Some((Pos::new(0, 7), Pos::new(0, 5))));
     }
 
     #[test]

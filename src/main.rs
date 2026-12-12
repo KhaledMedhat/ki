@@ -4781,6 +4781,7 @@ impl Ki {
                             }
                             v
                         };
+                        let brackets = b.matching_bracket();
                         range
                             .map(|ix| {
                                 let l = &b.lines[ix];
@@ -4816,6 +4817,24 @@ impl Ki {
                                                             FIND_MATCH
                                                         }))
                                                 })
+                                            })
+                                            .collect::<Vec<_>>(),
+                                    )
+                                    .children(
+                                        brackets
+                                            .into_iter()
+                                            .flat_map(|(x, y)| [x, y])
+                                            .filter(|p| p.row == ix)
+                                            .flat_map(|p| {
+                                                span(ix, l, (p, Pos::new(p.row, p.col + 1)))
+                                            })
+                                            .map(|r| {
+                                                band(r)
+                                                    .top(u(2.))
+                                                    .bottom(u(2.))
+                                                    .rounded(u(2.))
+                                                    .border_1()
+                                                    .border_color(rgba(TEXT_3))
                                             })
                                             .collect::<Vec<_>>(),
                                     )
