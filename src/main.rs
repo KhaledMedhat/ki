@@ -3,6 +3,7 @@
 #![allow(linker_messages)] // tree-sitter grammars make the MSVC linker chatty
 mod caret;
 mod editor;
+mod files;
 mod fuzzy;
 mod git;
 mod intel;
@@ -37,7 +38,7 @@ use caret::Caret;
 use editor::{Buffer, Pos};
 use gpui::{
     AnyElement, AnyView, App, AssetSource, Bounds, ClipboardItem, Context, CursorStyle, Div,
-    ElementId, ElementInputHandler, EntityInputHandler, FocusHandle, Font, FontWeight,
+    ElementId, ExternalPaths, ElementInputHandler, EntityInputHandler, FocusHandle, Font, FontWeight,
     HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions,
     Pixels, Point, PromptLevel, ScrollEvent, ScrollHandle, ScrollStrategy, ShapedLine,
     SharedString, Stateful, StyledText, Svg, TextRun, TitlebarOptions, UTF16Selection,
@@ -476,6 +477,52 @@ struct Entry {
     expanded: bool,
 }
 
+/// A name being typed in the file tree.
+#[derive(Clone, PartialEq)]
+enum TreeEdit {
+    New { dir: PathBuf, folder: bool },
+    Rename(PathBuf),
+}
+
+/// What the file tree's menu and keys do.
+#[derive(Clone, Copy, PartialEq)]
+enum TreeAct {
+    NewFile,
+    NewFolder,
+    Cut,
+    Copy,
+    Paste,
+    Duplicate,
+    Rename,
+    Delete,
+    CopyPath,
+    CopyRelPath,
+    Reveal,
+    Terminal,
+}
+
+/// A tree row being dragged.
+struct DragEntry(PathBuf);
+
+/// What follows the mouse while a tree row is dragged.
+struct DragGhost(SharedString);
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(u(10.))
+            .py(u(4.))
+            .rounded(u(R_ROW))
+            .bg(rgba(OVERLAY))
+            .border_1()
+            .border_color(rgba(LINE_STRONG))
+            .shadow_md()
+            .text_size(u(SMALL_SIZE))
+            .text_color(rgba(TEXT_STRONG))
+            .child(self.0.clone())
+    }
+}
+
 enum Doc {
     File { path: PathBuf, buf: Buffer },
     Settings,
@@ -629,6 +676,7 @@ enum Field {
     Replace,
     Rename,
     Settings,
+    TreeName,
 }
 
 /// Find in files: per file, (row, byte column, line).
@@ -713,6 +761,15 @@ struct Ki {
     breakpoints: HashMap<PathBuf, Vec<usize>>,
     /// The terminal tab debugged programs run in.
     debug_term: Option<usize>,
+    /// The file tree's selected row, and whether keys go to the tree.
+    tree_sel: Option<PathBuf>,
+    tree_focus: bool,
+    /// The tree's right-click menu: on a row (None: the project folder), at a point.
+    tree_menu: Option<(Option<PathBuf>, Point<Pixels>)>,
+    tree_edit: Option<TreeEdit>,
+    tree_name: String,
+    /// Cut or copied in the tree: (path, cut).
+    tree_clip: Option<(PathBuf, bool)>,
     debug: Option<dap::Session>,
     /// What the debugger is doing before a session exists, or why it could not start.
     debug_note: Option<String>,
@@ -1201,6 +1258,12 @@ impl Ki {
             branch_list: vec![],
             breakpoints: HashMap::new(),
             debug_term: None,
+            tree_sel: None,
+            tree_focus: false,
+            tree_menu: None,
+            tree_edit: None,
+            tree_name: String::new(),
+            tree_clip: None,
             debug: None,
             debug_note: None,
             debug_start: None,
@@ -1378,6 +1441,295 @@ impl Ki {
                     );
                 }
                 _ => {}
+            }
+        }
+        true
+    }
+
+    // ---------- file tree actions ----------
+
+    /// The folder an action on `target` works in: a folder itself, a file's folder, or the project.
+    fn tree_dir(&self, target: Option<&Path>) -> PathBuf {
+        match target {
+            Some(p) if p.is_dir() => p.to_path_buf(),
+            Some(p) => p.parent().map_or(self.root.clone(), Path::to_path_buf),
+            None => self.root.clone(),
+        }
+    }
+
+    /// Opens folder `dir` in the tree (and its parents), if it is in it.
+    fn tree_expand(&mut self, dir: &Path) {
+        if dir == self.root {
+            return;
+        }
+        if let Some(parent) = dir.parent() {
+            self.tree_expand(parent);
+        }
+        if let Some(i) = self.entries.iter().position(|e| e.path == dir && e.is_dir && !e.expanded) {
+            toggle_dir(&mut self.entries, i);
+        }
+    }
+
+    fn tree_refresh(&mut self) {
+        self.entries = reread_tree(&self.root, &self.entries);
+        self.git = git::status(&self.root);
+        if !self.files.is_empty() {
+            self.files = walk(&self.root);
+        }
+    }
+
+    /// Open tabs, breakpoints and the selection follow a file or folder that moved.
+    fn tree_retarget(&mut self, old: &Path, new: &Path) {
+        for t in &mut self.tabs {
+            if let Doc::File { path, .. } = &mut t.doc
+                && let Some(p) = files::moved(path, old, new)
+            {
+                t.title = p.file_name().map_or(t.title.clone(), |n| n.to_string_lossy().into_owned().into());
+                *path = p;
+            }
+        }
+        let bps: Vec<_> = self.breakpoints.keys().filter(|k| k.starts_with(old)).cloned().collect();
+        for k in bps {
+            if let (Some(v), Some(p)) = (self.breakpoints.remove(&k), files::moved(&k, old, new)) {
+                self.breakpoints.insert(p, v);
+            }
+        }
+        if let Some(p) = self.tree_sel.as_deref().and_then(|s| files::moved(s, old, new)) {
+            self.tree_sel = Some(p);
+        }
+    }
+
+    fn tree_act(&mut self, act: TreeAct, target: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.tree_menu = None;
+        let t = target.as_deref();
+        let done = |r: Result<PathBuf, String>, this: &mut Self| -> Option<PathBuf> {
+            match r {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    this.status = Some(e.into());
+                    None
+                }
+            }
+        };
+        match act {
+            TreeAct::NewFile | TreeAct::NewFolder => {
+                let dir = self.tree_dir(t);
+                self.tree_expand(&dir);
+                self.tree_edit = Some(TreeEdit::New { dir, folder: act == TreeAct::NewFolder });
+                self.tree_name.clear();
+                self.field = Some(Field::TreeName);
+                self.show_panel_files();
+            }
+            TreeAct::Rename => {
+                let Some(p) = target else { return };
+                self.tree_name = p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                self.tree_edit = Some(TreeEdit::Rename(p));
+                self.field = Some(Field::TreeName);
+            }
+            TreeAct::Delete => {
+                let Some(p) = target else { return };
+                let name = p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                match files::delete(&p) {
+                    Ok(()) => {
+                        // Tabs of deleted files close unless they hold unsaved work.
+                        let gone: Vec<usize> = (0..self.tabs.len())
+                            .rev()
+                            .filter(|&i| self.tabs[i].path().is_some_and(|q| q.starts_with(&p)) && !self.tabs[i].dirty())
+                            .collect();
+                        for i in gone {
+                            self.close(i);
+                        }
+                        let bin = if cfg!(windows) { "the Recycle Bin" } else { "the Trash" };
+                        self.status = Some(format!("Moved {name} to {bin}").into());
+                        self.tree_sel = None;
+                        self.tree_refresh();
+                    }
+                    Err(e) => self.status = Some(format!("Could not delete {name}: {e}").into()),
+                }
+            }
+            TreeAct::Cut | TreeAct::Copy => {
+                if let Some(p) = target {
+                    let name = p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                    self.status = Some(format!("{} {name}; paste it into a folder", if act == TreeAct::Cut { "Cut" } else { "Copied" }).into());
+                    self.tree_clip = Some((p, act == TreeAct::Cut));
+                }
+            }
+            TreeAct::Paste => {
+                let Some((from, cut)) = self.tree_clip.clone() else { return };
+                let dir = self.tree_dir(t);
+                let r = if cut { files::move_into(&from, &dir) } else { files::copy_into(&from, &dir) };
+                if let Some(to) = done(r, self) {
+                    if cut {
+                        self.tree_retarget(&from, &to);
+                        self.tree_clip = None;
+                    }
+                    self.tree_expand(&dir);
+                    self.tree_sel = Some(to);
+                    self.tree_refresh();
+                }
+            }
+            TreeAct::Duplicate => {
+                let Some(p) = target else { return };
+                let dir = self.tree_dir(p.parent());
+                if let Some(to) = done(files::copy_into(&p, &dir), self) {
+                    self.tree_sel = Some(to);
+                    self.tree_refresh();
+                }
+            }
+            TreeAct::CopyPath | TreeAct::CopyRelPath => {
+                let p = target.unwrap_or_else(|| self.root.clone());
+                let text = if act == TreeAct::CopyRelPath {
+                    p.strip_prefix(&self.root).unwrap_or(&p).to_string_lossy().replace('\\', "/")
+                } else {
+                    p.to_string_lossy().into_owned()
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            TreeAct::Reveal => {
+                let p = target.unwrap_or_else(|| self.root.clone());
+                if cfg!(windows) {
+                    spawn_free(Command::new("explorer").arg(format!("/select,{}", p.display())));
+                } else if cfg!(target_os = "macos") {
+                    spawn_free(Command::new("open").arg("-R").arg(&p));
+                } else {
+                    spawn_free(Command::new(file_manager()).arg(self.tree_dir(Some(&p))));
+                }
+            }
+            TreeAct::Terminal => {
+                let dir = self.tree_dir(t);
+                self.term_new(cx);
+                let d = dir.display().to_string().replace('\'', "''");
+                self.term_run(&format!("cd '{d}'"), cx);
+            }
+        }
+    }
+
+    fn show_panel_files(&mut self) {
+        self.panel = Panel::Files;
+        self.show_sidebar = true;
+    }
+
+    /// Enter in the tree's name box: make the file or folder, or rename.
+    fn tree_commit(&mut self) {
+        let Some(edit) = self.tree_edit.clone() else {
+            self.field = None;
+            return;
+        };
+        let name = self.tree_name.clone();
+        let r = match &edit {
+            TreeEdit::New { dir, folder } => files::create(dir, &name, *folder),
+            TreeEdit::Rename(p) => files::rename(p, &name),
+        };
+        match r {
+            Ok(to) => {
+                self.field = None;
+                self.tree_edit = None;
+                self.tree_focus = true;
+                if let TreeEdit::Rename(p) = &edit {
+                    self.tree_retarget(p, &to);
+                }
+                if let Some(parent) = to.parent() {
+                    let parent = parent.to_path_buf();
+                    self.tree_refresh();
+                    self.tree_expand(&parent);
+                }
+                self.tree_sel = Some(to.clone());
+                if matches!(edit, TreeEdit::New { folder: false, .. }) {
+                    self.open(to);
+                    self.tree_focus = false;
+                }
+            }
+            // Keep the box open so the name can be fixed.
+            Err(e) => self.status = Some(e.into()),
+        }
+    }
+
+    /// Moves a dragged row (or copies files dropped from outside) into the folder at `target`.
+    fn tree_drop(&mut self, from: &[PathBuf], target: Option<&Path>, copy: bool) {
+        let dir = self.tree_dir(target);
+        for f in from {
+            let r = if copy { files::copy_into(f, &dir) } else { files::move_into(f, &dir) };
+            match r {
+                Ok(to) => {
+                    if !copy {
+                        self.tree_retarget(f, &to);
+                    }
+                    self.tree_sel = Some(to);
+                }
+                Err(e) => self.status = Some(e.into()),
+            }
+        }
+        self.tree_refresh();
+        self.tree_expand(&dir);
+    }
+
+    /// Keys while the tree has focus. False: not a tree key, let it go on.
+    fn tree_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let ks = &ev.keystroke;
+        let m = &ks.modifiers;
+        let sel = self.tree_sel.clone();
+        let ix = sel.as_ref().and_then(|s| self.entries.iter().position(|e| &e.path == s));
+        let act = match (m.control || m.platform, m.shift || m.alt, ks.key.as_str()) {
+            (true, false, "c") => Some(TreeAct::Copy),
+            (true, false, "x") => Some(TreeAct::Cut),
+            (true, false, "v") => Some(TreeAct::Paste),
+            (true, false, "d") => Some(TreeAct::Duplicate),
+            (false, false, "f2") => Some(TreeAct::Rename),
+            (false, false, "delete") => Some(TreeAct::Delete),
+            _ => None,
+        };
+        if let Some(a) = act {
+            if a != TreeAct::Paste && sel.is_none() {
+                return true;
+            }
+            self.tree_act(a, sel, cx);
+            return true;
+        }
+        if m.control || m.alt || m.platform {
+            self.tree_focus = false;
+            return false;
+        }
+        let n = self.entries.len();
+        match ks.key.as_str() {
+            "up" | "down" if n > 0 => {
+                let i = match (ix, ks.key.as_str()) {
+                    (None, _) => 0,
+                    (Some(i), "up") => i.saturating_sub(1),
+                    (Some(i), _) => (i + 1).min(n - 1),
+                };
+                self.tree_sel = Some(self.entries[i].path.clone());
+            }
+            "right" | "left" => {
+                if let Some(i) = ix {
+                    let e = &self.entries[i];
+                    let open = ks.key == "right";
+                    if e.is_dir && e.expanded != open {
+                        toggle_dir(&mut self.entries, i);
+                    } else if !open {
+                        // Already closed (or a file): go to the folder above.
+                        let d = e.depth;
+                        if let Some(p) = self.entries[..i].iter().rposition(|x| x.depth + 1 == d && d > 0) {
+                            self.tree_sel = Some(self.entries[p].path.clone());
+                        }
+                    }
+                }
+            }
+            "enter" => {
+                if let Some(i) = ix {
+                    let file = !self.entries[i].is_dir;
+                    self.click_entry(i);
+                    if file {
+                        self.tree_focus = false;
+                    }
+                }
+            }
+            "escape" => {
+                self.tree_clip = None;
+                self.tree_focus = false;
+            }
+            _ => {
+                self.tree_focus = false;
+                return false;
             }
         }
         true
@@ -3522,6 +3874,7 @@ impl Ki {
             Field::Replace => &mut self.find_with,
             Field::Rename => &mut self.intel.rename_to,
             Field::Settings => &mut self.set_query,
+            Field::TreeName => &mut self.tree_name,
         }
     }
 
@@ -3546,6 +3899,7 @@ impl Ki {
             Field::Replace => self.replace_one(),
             Field::Rename => self.do_rename(),
             Field::Settings => self.field = None,
+            Field::TreeName => self.tree_commit(),
         }
     }
 
@@ -3579,6 +3933,11 @@ impl Ki {
                 self.set_sel = 0;
             }
             "escape" if finding => self.close_find(),
+            "escape" if f == Field::TreeName => {
+                self.field = None;
+                self.tree_edit = None;
+                self.tree_focus = true;
+            }
             "escape" => self.field = None,
             "backspace" => {
                 self.field_text(f).pop();
@@ -3713,6 +4072,8 @@ impl Ki {
             .flatten()
         {
             h
+        } else if self.popover == Popover::None && self.field.is_none() && self.tree_focus && self.tree_key(ev, cx) {
+            true
         } else if let Some(s) = keymap::stroke(&ev.keystroke)
             && self.keymap_key(s, window, cx)
         {
@@ -4532,16 +4893,54 @@ impl Ki {
                 icon_sized("chevron-down", TEXT_2, ICON_SM).into_any_element(),
             ))
             .child(
-                uniform_list(
+                div()
+                    .id("tree-area")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            this.tree_menu = Some((None, ev.position));
+                            this.tree_focus = true;
+                            cx.notify();
+                        }),
+                    )
+                    .drag_over::<DragEntry>(|s, _, _, _| s.bg(rgba(HOVER)))
+                    .on_drop(cx.listener(|this, d: &DragEntry, _, cx| {
+                        this.tree_drop(std::slice::from_ref(&d.0), None, false);
+                        cx.notify();
+                    }))
+                    .on_drop(cx.listener(|this, d: &ExternalPaths, _, cx| {
+                        this.tree_drop(d.paths(), None, true);
+                        cx.notify();
+                    }))
+                    .child(uniform_list(
                     "tree",
-                    self.entries.len(),
+                    self.entries.len() + usize::from(self.tree_new_at().is_some()),
                     cx.processor(move |this, range: Range<usize>, _window, cx| {
                         let open = this
                             .active_tab()
                             .and_then(|t| t.path().map(Path::to_path_buf));
+                        let marked = this.tree_sel.clone().or(open.clone());
+                        let new_at = this.tree_new_at();
                         range
-                            .map(|ix| {
+                            .map(|row| {
+                                // The new-name box sits among the rows, before entry `at`.
+                                let ix = match new_at {
+                                    Some((at, _)) if row == at => return this.tree_name_row(new_at.unwrap().1, cx),
+                                    Some((at, _)) if row > at => row - 1,
+                                    _ => row,
+                                };
                                 let e = &this.entries[ix];
+                                let renaming = this.field == Some(Field::TreeName)
+                                    && this.tree_edit == Some(TreeEdit::Rename(e.path.clone()));
+                                if renaming {
+                                    return this.tree_name_row(e.depth, cx);
+                                }
+                                let path = e.path.clone();
+                                let cut = this.tree_clip.as_ref().is_some_and(|(p, c)| *c && *p == e.path);
                                 let change = this.tree_change(&e.path, e.is_dir);
                                 let lead = if e.is_dir {
                                     icon(
@@ -4569,12 +4968,46 @@ impl Ki {
                                     .cursor_pointer()
                                     .whitespace_nowrap()
                                     .text_color(rgba(match change {
+                                        _ if cut => TEXT_3,
                                         Some((_, c)) => c,
-                                        None if open.as_ref() == Some(&e.path) => TEXT_STRONG,
+                                        None if marked.as_ref() == Some(&e.path) => TEXT_STRONG,
                                         None => TEXT,
                                     }))
                                     .hover(|s| s.bg(rgba(HOVER)))
-                                    .when(open.as_ref() == Some(&e.path), |d| d.bg(rgba(SELECT)))
+                                    .when(marked.as_ref() == Some(&e.path), |d| {
+                                        d.bg(rgba(SELECT)).when(this.tree_focus, |d| d.border_1().border_color(rgba(FOCUS)))
+                                    })
+                                    .on_drag(DragEntry(path.clone()), {
+                                        let name = e.name.clone();
+                                        move |_, _, _, cx| cx.new(|_| DragGhost(name.clone()))
+                                    })
+                                    .drag_over::<DragEntry>(|s, _, _, _| s.bg(rgba(SELECT)))
+                                    .on_drop({
+                                        let path = path.clone();
+                                        cx.listener(move |this, d: &DragEntry, _, cx| {
+                                            this.tree_drop(std::slice::from_ref(&d.0), Some(&path), false);
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        })
+                                    })
+                                    .on_drop({
+                                        let path = path.clone();
+                                        cx.listener(move |this, d: &ExternalPaths, _, cx| {
+                                            this.tree_drop(d.paths(), Some(&path), true);
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        })
+                                    })
+                                    .on_mouse_down(MouseButton::Right, {
+                                        let path = path.clone();
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            this.tree_sel = Some(path.clone());
+                                            this.tree_focus = true;
+                                            this.tree_menu = Some((Some(path.clone()), ev.position));
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        })
+                                    })
                                     .child(lead)
                                     .child(clip(e.name.clone()))
                                     .child(div().flex_1())
@@ -4588,15 +5021,143 @@ impl Ki {
                                         ))
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.field == Some(Field::TreeName) {
+                                            this.field = None;
+                                            this.tree_edit = None;
+                                        }
+                                        this.tree_sel = Some(this.entries[ix].path.clone());
+                                        this.tree_focus = true;
                                         this.click_entry(ix);
                                         cx.notify();
                                     }))
+                                    .into_any_element()
                             })
                             .collect()
                     }),
                 )
-                .flex_1(),
+                .flex_1()),
             )
+            .children(self.tree_menu.clone().map(|(target, at)| self.tree_menu_card(target, at, cx)))
+    }
+
+    /// Where the new-name box goes: (row before which it sits, its depth).
+    fn tree_new_at(&self) -> Option<(usize, usize)> {
+        if self.field != Some(Field::TreeName) {
+            return None;
+        }
+        let Some(TreeEdit::New { dir, .. }) = &self.tree_edit else { return None };
+        if *dir == self.root {
+            return Some((0, 0));
+        }
+        let i = self.entries.iter().position(|e| &e.path == dir)?;
+        Some((i + 1, self.entries[i].depth + 1))
+    }
+
+    /// The one-line name box shown in the tree while creating or renaming.
+    fn tree_name_row(&self, depth: usize, _cx: &mut Context<Self>) -> AnyElement {
+        let folder = matches!(self.tree_edit, Some(TreeEdit::New { folder: true, .. }));
+        let lead = if folder {
+            icon("chevron-right", TEXT_2).into_any_element()
+        } else {
+            file_mark(&self.tree_name, TEXT_3)
+        };
+        div()
+            .id("tree-name")
+            .w_full()
+            .h(u(ROW_H))
+            .flex()
+            .items_center()
+            .gap(u(6.))
+            .pl(u(10. + depth as f32 * 14.))
+            .pr(u(10.))
+            .child(lead)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(u(ROW_H - 4.))
+                    .px(u(6.))
+                    .flex()
+                    .items_center()
+                    .rounded(u(4.))
+                    .bg(rgba(OVERLAY))
+                    .border_1()
+                    .border_color(rgba(FOCUS))
+                    .text_color(rgba(TEXT_STRONG))
+                    .child(clip_path(self.tree_name.clone()))
+                    .child(div().w(u(2.)).h(u(16.)).flex_none().bg(rgba(TEXT_STRONG))),
+            )
+            .into_any_element()
+    }
+
+    /// The file tree's right-click menu.
+    fn tree_menu_card(&self, target: Option<PathBuf>, at: Point<Pixels>, cx: &mut Context<Self>) -> impl IntoElement {
+        let reveal = if cfg!(windows) {
+            "Reveal in File Explorer"
+        } else if cfg!(target_os = "macos") {
+            "Reveal in Finder"
+        } else {
+            "Open containing folder"
+        };
+        let on_item = target.is_some();
+        let paste = self.tree_clip.is_some();
+        let items: Vec<Option<(TreeAct, &str, &str, bool)>> = vec![
+            Some((TreeAct::NewFile, "New file…", "", true)),
+            Some((TreeAct::NewFolder, "New folder…", "", true)),
+            None,
+            Some((TreeAct::Cut, "Cut", "Ctrl X", on_item)),
+            Some((TreeAct::Copy, "Copy", "Ctrl C", on_item)),
+            Some((TreeAct::Paste, "Paste", "Ctrl V", paste)),
+            Some((TreeAct::Duplicate, "Duplicate", "Ctrl D", on_item)),
+            None,
+            Some((TreeAct::Rename, "Rename…", "F2", on_item)),
+            Some((TreeAct::Delete, "Delete", "Del", on_item)),
+            None,
+            Some((TreeAct::CopyPath, "Copy path", "", true)),
+            Some((TreeAct::CopyRelPath, "Copy relative path", "", on_item)),
+            Some((TreeAct::Reveal, reveal, "", true)),
+            Some((TreeAct::Terminal, "Open in terminal", "", true)),
+        ];
+        deferred(
+            anchored().position(at).snap_to_window().child(
+                Self::popover_card()
+                    .id("tree-menu")
+                    .occlude()
+                    .min_w(u(240.))
+                    .p(u(6.))
+                    .text_size(u(SMALL_SIZE))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.tree_menu = None;
+                        cx.notify();
+                    }))
+                    .children(items.into_iter().enumerate().map(|(i, item)| match item {
+                        None => div().h_px().mx(u(4.)).my(u(5.)).bg(rgba(LINE)).into_any_element(),
+                        Some((act, label, keys, on)) => {
+                            let target = target.clone();
+                            div()
+                                .id(("tree-act", i))
+                                .h(u(28.))
+                                .px(u(10.))
+                                .flex()
+                                .items_center()
+                                .gap(u(24.))
+                                .rounded(u(6.))
+                                .text_color(rgba(if on { TEXT } else { TEXT_3 }))
+                                .when(on, |d| {
+                                    d.cursor_pointer().hover(|s| s.bg(rgba(HOVER))).on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.tree_act(act, target.clone(), cx);
+                                            cx.notify();
+                                        },
+                                    ))
+                                })
+                                .child(div().flex_1().child(label))
+                                .when(!keys.is_empty(), |d| d.child(div().text_color(rgba(TEXT_3)).child(keys)))
+                                .into_any_element()
+                        }
+                    })),
+            ),
+        )
     }
 
     // ---------- main area ----------
@@ -4766,6 +5327,7 @@ impl Ki {
             Field::Replace => self.find_with.clone(),
             Field::Rename => self.intel.rename_to.clone(),
             Field::Settings => self.set_query.clone(),
+            Field::TreeName => self.tree_name.clone(),
         };
         let empty = value.is_empty();
         div()
@@ -7417,6 +7979,7 @@ impl Ki {
                     .when(self.show_agent, |d| d.child(self.agent_panel(cx))),
             )
             .child(self.status_bar(cx))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.tree_focus = false))
     }
 
     fn editor_card(&self, body: AnyElement, cx: &mut Context<Self>) -> impl IntoElement {
