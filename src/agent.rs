@@ -53,8 +53,13 @@ impl Provider {
         let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
             .map(|p| std::env::split_paths(&p).collect())
             .unwrap_or_default();
-        if let Some(home) = std::env::var_os("USERPROFILE") {
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
             dirs.push(Path::new(&home).join(".local").join("bin"));
+        }
+        // The Codex desktop app keeps its own codex.exe, one folder per version.
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let bin = Path::new(&local).join("OpenAI").join("Codex").join("bin");
+            dirs.extend(std::fs::read_dir(bin).into_iter().flatten().flatten().map(|e| e.path()));
         }
         let exts: &[&str] = if cfg!(windows) { &["exe", "cmd"] } else { &[""] };
         dirs.iter().find_map(|d| {
@@ -326,6 +331,18 @@ mod tests {
         let ev: Vec<Event> = run.events.iter().collect();
         eprintln!("{ev:?}");
         assert!(matches!(ev.first(), Some(Event::Session(_))));
+        assert!(ev.iter().any(|e| matches!(e, Event::Text(t) if t.to_lowercase().contains("pong"))));
+        assert_eq!(ev.last(), Some(&Event::Done(None)));
+    }
+
+    #[test]
+    #[ignore]
+    fn zz_live_codex() {
+        let exe = Provider::Codex.find().expect("codex installed");
+        let run = start(Provider::Codex, &exe, &std::env::temp_dir(), 0, None, "Reply with just the word pong.").unwrap();
+        let ev: Vec<Event> = run.events.iter().collect();
+        eprintln!("{ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, Event::Session(_))));
         assert!(ev.iter().any(|e| matches!(e, Event::Text(t) if t.to_lowercase().contains("pong"))));
         assert_eq!(ev.last(), Some(&Event::Done(None)));
     }

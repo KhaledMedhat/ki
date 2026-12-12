@@ -511,4 +511,50 @@ mod tests {
         drop(s);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// Needs python with debugpy on PATH.
+    #[test]
+    #[ignore]
+    fn zz_live_debugpy() {
+        let root = std::env::temp_dir().join(format!("ki-dap-py-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("demo.py");
+        std::fs::write(&file, "answer = 40 + 2
+print(answer)
+done = answer * 2
+print(done)
+").unwrap();
+        let python = python().expect("python on PATH");
+        let mut s = Session::start(
+            &python,
+            &["-m".into(), "debugpy.adapter".into()],
+            &root,
+            "debugpy",
+            json!({"type": "python", "request": "launch", "program": file, "cwd": root, "console": "internalConsole", "justMyCode": true}),
+            vec![(file.clone(), vec![1])],
+        )
+        .unwrap();
+        let wait = |s: &mut Session, f: &dyn Fn(&Session) -> bool| {
+            for _ in 0..300 {
+                s.tick();
+                if f(s) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("timed out: {:?} {:?}", s.state, s.output);
+        };
+        wait(&mut s, &|s| matches!(s.state, State::Stopped(..)) && !s.vars.is_empty());
+        assert_eq!(s.frames[s.frame].line, 1);
+        let answer = s.vars.iter().find(|v| v.name == "answer").expect("answer");
+        assert_eq!(answer.value, "42");
+        s.step("next");
+        wait(&mut s, &|s| matches!(s.state, State::Stopped(..)) && s.frames.get(s.frame).is_some_and(|f| f.line == 2));
+        s.step("continue");
+        wait(&mut s, &|s| matches!(s.state, State::Ended(_)));
+        assert!(s.output.iter().any(|l| l.contains("84")), "{:?}", s.output);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
