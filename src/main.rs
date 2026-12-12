@@ -494,6 +494,62 @@ fn file_mark(name: &str, color: u32) -> AnyElement {
     }
 }
 
+/// An extension's picture on a rounded tile: its language's logo, a theme's colours, or an icon.
+fn ext_logo(ext: Ext, size: f32) -> AnyElement {
+    let inner = size * 0.56;
+    let logo = |file: &str| -> AnyElement {
+        match file_logo(file) {
+            Some(Ok(p)) => img(p).size(u(inner)).into_any_element(),
+            Some(Err((p, tint))) => svg().path(p).size(u(inner)).text_color(rgba(tint)).into_any_element(),
+            None => icon_sized(file_icon(file), TEXT_2, inner).into_any_element(),
+        }
+    };
+    let tile = div()
+        .size(u(size))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(u(size * 0.22))
+        .bg(rgba(RAISED))
+        .border_1()
+        .border_color(rgba(LINE));
+    match ext {
+        Ext::Server(i) => {
+            let e = servers::SERVERS[i].exts().first().copied().unwrap_or("txt");
+            tile.child(logo(&format!("x.{e}")))
+        }
+        Ext::Debugpy => tile.child(logo("x.py")),
+        Ext::CodeLldb => tile.child(icon_sized("play", FOCUS, inner)),
+        Ext::Agent(_) => tile.child(icon_sized("sparkles", FOCUS, inner)),
+        Ext::Theme(i) => {
+            let (bg, accent) = theme::theme_swatch(i);
+            tile.bg(gpui::rgba(bg)).child(div().size(u(size * 0.36)).rounded_full().bg(gpui::rgba(accent)))
+        }
+    }
+    .into_any_element()
+}
+
+/// An extension's kind and a paragraph about it, for its page.
+fn ext_details(ext: Ext) -> (&'static str, String) {
+    match ext {
+        Ext::Server(i) => (
+            "Language server",
+            format!(
+                "{} gives KI completions, hover cards, go to definition, find references, rename, quick fixes, formatting and problems for its files. KI starts it when you open one of them, and stops it when KI closes.",
+                servers::SERVERS[i].name
+            ),
+        ),
+        Ext::CodeLldb => ("Debugger", "CodeLLDB lets KI debug Rust, C and C++: breakpoints, stepping, the call stack and variables. KI downloads it the first time you debug, or now with Install.".into()),
+        Ext::Debugpy => ("Debugger", "debugpy lets KI debug Python: breakpoints, stepping, the call stack and variables. It installs with pip into your own Python.".into()),
+        Ext::Agent(p) => (
+            "Coding agent",
+            format!("{} works in the Agent panel on your own sign-in and subscription. KI only drives the command-line tool you already have; nothing goes through KI.", p.name()),
+        ),
+        Ext::Theme(i) => ("Colour theme", format!("{} recolours the whole of KI: the editor, panels, syntax, git and problem colours. Pick an accent colour in Settings, Appearance.", theme::THEME_NAMES[i])),
+    }
+}
+
 // ---------- model ----------
 
 struct Entry {
@@ -576,6 +632,8 @@ impl Render for DragGhost {
 enum Doc {
     File { path: PathBuf, buf: Buffer },
     Settings,
+    /// An extension's page.
+    Extension(Ext),
     /// A file as of the last commit beside how it is now: `rows` pair their lines.
     Diff {
         rel: String,
@@ -733,6 +791,7 @@ enum Field {
     Rename,
     Settings,
     TreeName,
+    ExtQuery,
     /// A text setting being edited (its draft is `set_draft`).
     SetText(settings::Key),
 }
@@ -831,6 +890,7 @@ struct Ki {
     tree_edit: Option<TreeEdit>,
     tree_name: String,
     set_draft: String,
+    ext_query: String,
     /// Cut or copied in the tree: (path, cut).
     tree_clip: Option<(PathBuf, bool)>,
     ext_rows: Vec<ExtRow>,
@@ -1335,6 +1395,7 @@ impl Ki {
             tree_edit: None,
             tree_name: String::new(),
             set_draft: String::new(),
+            ext_query: String::new(),
             tree_clip: None,
             ext_rows: vec![],
             ext_jobs: vec![],
@@ -2435,6 +2496,7 @@ impl Ki {
         let body = match &self.tabs[ti].doc {
             Doc::File { .. } => self.code_view(ti, cx),
             Doc::Diff { .. } => self.diff_view(ti, cx),
+            Doc::Extension(e) => self.ext_page(*e, cx),
             Doc::Settings if self.active == Some(ti) => self.settings_view(cx),
             Doc::Settings => div()
                 .id(("pane", ti))
@@ -4081,6 +4143,7 @@ impl Ki {
             Field::Rename => &mut self.intel.rename_to,
             Field::Settings => &mut self.set_query,
             Field::TreeName => &mut self.tree_name,
+            Field::ExtQuery => &mut self.ext_query,
             Field::SetText(_) => &mut self.set_draft,
         }
     }
@@ -4105,7 +4168,7 @@ impl Ki {
             Field::Find => self.find_step(1, false),
             Field::Replace => self.replace_one(),
             Field::Rename => self.do_rename(),
-            Field::Settings => self.field = None,
+            Field::Settings | Field::ExtQuery => self.field = None,
             Field::TreeName => self.tree_commit(),
             Field::SetText(k) => {
                 let v = self.set_draft.trim().to_string();
@@ -5567,6 +5630,7 @@ impl Ki {
             Field::Rename => self.intel.rename_to.clone(),
             Field::Settings => self.set_query.clone(),
             Field::TreeName => self.tree_name.clone(),
+            Field::ExtQuery => self.ext_query.clone(),
             Field::SetText(_) => self.set_draft.clone(),
         };
         let empty = value.is_empty();
@@ -6193,118 +6257,237 @@ impl Ki {
         ended
     }
 
+    /// What can be done to an extension now: (label, filled). The first is the main one.
+    fn ext_actions(&self, r: &ExtRow) -> Vec<(&'static str, bool)> {
+        if self.ext_jobs.iter().any(|j| j.0 == r.ext) {
+            return vec![];
+        }
+        match r.ext {
+            Ext::Theme(_) if r.ready => vec![],
+            Ext::Theme(_) => vec![("Use", true)],
+            Ext::Agent(_) if r.ready => vec![("Sign in", false)],
+            Ext::Agent(_) => vec![("Install", true)],
+            Ext::Server(i) if self.ext_off(servers::SERVERS[i].name) => vec![("Enable", true)],
+            Ext::Server(_) if r.removable => vec![("Disable", false), ("Uninstall", false)],
+            Ext::Server(_) if r.ready => vec![("Disable", false)],
+            Ext::Server(_) => vec![("Install", true), ("Disable", false)],
+            Ext::CodeLldb if r.removable => vec![("Uninstall", false)],
+            Ext::Debugpy if r.state == "Needs Python" => vec![],
+            _ if !r.ready => vec![("Install", true)],
+            _ => vec![],
+        }
+    }
+
+    fn ext_do(&mut self, ext: Ext, label: &str) {
+        match (ext, label) {
+            (Ext::Server(i), "Enable") => {
+                self.ext_set_off(servers::SERVERS[i].name, false);
+                self.ext_refresh();
+            }
+            (Ext::Server(i), "Disable") => {
+                self.ext_set_off(servers::SERVERS[i].name, true);
+                self.ext_refresh();
+            }
+            (_, "Uninstall") => self.ext_remove(ext),
+            _ => self.ext_install(ext),
+        }
+    }
+
+    /// Opens an extension's page in a tab (or goes to it).
+    fn open_ext(&mut self, ext: Ext) {
+        if let Some(i) = self.tabs.iter().position(|t| matches!(t.doc, Doc::Extension(e) if e == ext)) {
+            self.active = Some(i);
+            return;
+        }
+        let name = self.ext_rows.iter().find(|r| r.ext == ext).map_or_else(String::new, |r| r.name.clone());
+        self.push_tab(name.into(), Doc::Extension(ext));
+    }
+
     fn extensions_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
-        let sections: [(&str, fn(&Ext) -> bool); 4] = [
-            ("Languages", |e| matches!(e, Ext::Server(_))),
-            ("Debuggers", |e| matches!(e, Ext::CodeLldb | Ext::Debugpy)),
-            ("Agents", |e| matches!(e, Ext::Agent(_))),
-            ("Themes", |e| matches!(e, Ext::Theme(_))),
+        let q = self.ext_query.trim().to_lowercase();
+        let hit = |r: &&ExtRow| q.is_empty() || r.name.to_lowercase().contains(&q) || r.about.to_lowercase().contains(&q);
+        let sections: [(&str, fn(&ExtRow) -> bool); 3] = [
+            ("Installed", |r| r.ready && !matches!(r.ext, Ext::Theme(_))),
+            ("Available", |r| !r.ready && !matches!(r.ext, Ext::Theme(_))),
+            ("Themes", |r| matches!(r.ext, Ext::Theme(_))),
         ];
-        let mut list = div()
-            .id("ext-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .pb(u(12.));
+        let mut list = div().id("ext-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().pb(u(12.));
+        let mut any = false;
         for (title, is) in sections {
-            list = list.child(section_head(title.into()));
-            for (k, r) in self.ext_rows.iter().enumerate().filter(|(_, r)| is(&r.ext)) {
+            let rows: Vec<(usize, &ExtRow)> = self.ext_rows.iter().enumerate().filter(|(_, r)| is(r) && hit(r)).collect();
+            if rows.is_empty() {
+                continue;
+            }
+            any = true;
+            list = list.child(section_head(title.into()).child(
+                div().text_size(u(TINY_SIZE)).font_weight(FontWeight::NORMAL).text_color(rgba(TEXT_3)).child(rows.len().to_string()),
+            ));
+            for (k, r) in rows {
                 list = list.child(self.ext_row(k, r, cx));
             }
         }
-        d.child(list)
+        if !any {
+            list = list.child(div().px(u(10.)).py(u(12.)).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)).child("No extensions match"));
+        }
+        d.child(div().px(u(2.)).pt(u(4.)).pb(u(4.)).child(self.text_field("ext-search", Field::ExtQuery, "Search extensions", cx)))
+            .child(list)
     }
 
     fn ext_row(&self, k: usize, r: &ExtRow, cx: &mut Context<Self>) -> impl IntoElement {
         let ext = r.ext;
         let busy = self.ext_jobs.iter().any(|j| j.0 == ext);
-        // The main button, if there is something to do.
-        let main: Option<(&str, bool)> = match ext {
-            _ if busy => None,
-            Ext::Theme(_) => (!r.ready).then_some(("Use", true)),
-            Ext::Agent(_) => Some((if r.ready { "Sign in" } else { "Install" }, !r.ready)),
-            Ext::Server(i) if self.ext_off(servers::SERVERS[i].name) => Some(("Turn on", false)),
-            _ if r.removable => Some(("Remove", false)),
-            Ext::Debugpy if r.state == "Needs Python" => None,
-            _ if !r.ready => Some(("Install", true)),
-            _ => None,
-        };
-        let off_toggle = match ext {
-            Ext::Server(i) if !busy && !self.ext_off(servers::SERVERS[i].name) => Some(i),
-            _ => None,
-        };
+        let actions = self.ext_actions(r);
+        let open = self.active_tab().is_some_and(|t| matches!(t.doc, Doc::Extension(e) if e == ext));
         div()
             .id(("ext", k))
             .group("ext")
-            .min_h(u(48.))
+            .flex_none()
+            .h(u(66.))
             .px(u(10.))
-            .py(u(6.))
             .flex()
             .items_center()
-            .gap(u(8.))
+            .gap(u(10.))
             .rounded(u(R_ROW))
+            .cursor_pointer()
             .hover(|s| s.bg(rgba(HOVER)))
+            .when(open, |d| d.bg(rgba(SELECT)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_ext(ext);
+                cx.notify();
+            }))
+            .child(ext_logo(ext, 36.))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(u(1.))
+                    .gap(u(2.))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(u(6.))
-                            .child(clip(r.name.clone()).text_color(rgba(TEXT_STRONG)))
+                            .child(clip(r.name.clone()).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)))
                             .when(r.ready, |d| d.child(div().size(u(6.)).flex_none().rounded_full().bg(rgba(GIT_ADDED)))),
                     )
-                    .child(clip(r.about.clone()).text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3)))
+                    .child(clip(r.about.clone()).text_size(u(TINY_SIZE)).text_color(rgba(TEXT_2)))
                     .child(
-                        clip(if busy { "Installing…".to_string() } else { r.state.clone() })
-                            .text_size(u(TINY_SIZE))
-                            .text_color(rgba(if busy { FOCUS } else { TEXT_2 })),
+                        div()
+                            .h(u(20.))
+                            .flex()
+                            .items_center()
+                            .gap(u(6.))
+                            .child(
+                                clip(if busy { "Installing…".to_string() } else { r.state.clone() })
+                                    .flex_1()
+                                    .text_size(u(TINY_SIZE))
+                                    .text_color(rgba(if busy { FOCUS } else { TEXT_3 })),
+                            )
+                            .when_some(actions.first().copied(), |d, (label, primary)| {
+                                d.child(
+                                    pill_button(("ext-do", k), label, primary)
+                                        .h(u(20.))
+                                        .px(u(8.))
+                                        .text_size(u(TINY_SIZE))
+                                        .when(!primary, |d| d.cursor_pointer().text_color(rgba(TEXT_2)).hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT))))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.ext_do(ext, label);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     ),
             )
-            .when_some(off_toggle, |d, i| {
-                d.child(
-                    div()
-                        .id(("ext-off", k))
-                        .px(u(6.))
-                        .h(u(24.))
-                        .flex()
-                        .items_center()
-                        .rounded(u(6.))
-                        .text_size(u(TINY_SIZE))
-                        .text_color(rgba(TEXT_3))
-                        .invisible()
-                        .group_hover("ext", |s| s.visible())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT)))
-                        .tooltip(tip("Don't start this language server", None))
-                        .child("Turn off")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ext_set_off(servers::SERVERS[i].name, true);
-                            this.ext_refresh();
-                            cx.notify();
-                        })),
-                )
-            })
-            .when_some(main, |d, (label, primary)| {
-                d.child(pill_button(("ext-do", k), label, primary).h(u(26.)).on_click(cx.listener(move |this, _, _, cx| {
-                    match (ext, label) {
-                        (Ext::Server(i), "Turn on") => {
-                            this.ext_set_off(servers::SERVERS[i].name, false);
-                            this.ext_refresh();
-                        }
-                        (_, "Remove") => this.ext_remove(ext),
-                        _ => this.ext_install(ext),
-                    }
-                    cx.notify();
-                })))
-            })
+    }
+
+    /// An extension's own page, in a tab.
+    fn ext_page(&self, ext: Ext, cx: &mut Context<Self>) -> AnyElement {
+        let Some((k, r)) = self.ext_rows.iter().enumerate().find(|(_, r)| r.ext == ext) else {
+            return div().flex_1().into_any_element();
+        };
+        let busy = self.ext_jobs.iter().any(|j| j.0 == ext);
+        let (kind, long) = ext_details(ext);
+        let fact = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .gap(u(12.))
+                .py(u(6.))
+                .border_b_1()
+                .border_color(rgba(LINE))
+                .child(div().w(u(120.)).flex_none().text_color(rgba(TEXT_3)).child(label))
+                .child(div().flex_1().min_w_0().text_color(rgba(TEXT)).child(value))
+        };
+        let types = match ext {
+            Ext::Server(i) => servers::SERVERS[i].exts().iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join("  "),
+            Ext::CodeLldb => ".rs  .c  .cpp".into(),
+            Ext::Debugpy => ".py".into(),
+            _ => String::new(),
+        };
+        div()
+            .id("ext-page")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .max_w(u(760.))
+                    .px(u(32.))
+                    .py(u(28.))
+                    .flex()
+                    .flex_col()
+                    .gap(u(20.))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(u(20.))
+                            .child(ext_logo(ext, 88.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(u(6.))
+                                    .child(div().text_size(u(22.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child(r.name.clone()))
+                                    .child(div().text_color(rgba(TEXT_2)).child(r.about.clone()))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(u(6.))
+                                            .text_size(u(SMALL_SIZE))
+                                            .text_color(rgba(if busy { FOCUS } else { TEXT_3 }))
+                                            .when(r.ready, |d| d.child(div().size(u(7.)).rounded_full().bg(rgba(GIT_ADDED))))
+                                            .child(if busy { "Installing…".to_string() } else { r.state.clone() }),
+                                    )
+                                    .child(div().pt(u(6.)).flex().gap(u(8.)).children(self.ext_actions(r).into_iter().enumerate().map(
+                                        |(j, (label, primary))| {
+                                            pill_button(("ext-page-do", k * 8 + j), label, primary)
+                                                .h(u(30.))
+                                                .when(!primary, |d| d.cursor_pointer().text_color(rgba(TEXT)).hover(|s| s.bg(rgba(HOVER))))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.ext_do(ext, label);
+                                                    cx.notify();
+                                                }))
+                                        },
+                                    ))),
+                            ),
+                    )
+                    .child(div().text_color(rgba(TEXT)).child(long))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .text_size(u(SMALL_SIZE))
+                            .child(fact("Kind", kind.into()))
+                            .when(!types.is_empty(), |d| d.child(fact("File types", types)))
+                            .child(fact("Status", r.state.clone()))
+                            .child(fact("Runs", "On this computer only. KI hosts nothing.".into())),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn profile_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
