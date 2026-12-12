@@ -501,6 +501,28 @@ enum TreeAct {
     Terminal,
 }
 
+/// What a row of the Extensions panel is.
+#[derive(Clone, Copy, PartialEq)]
+enum Ext {
+    Server(usize),
+    CodeLldb,
+    Debugpy,
+    Agent(agent::Provider),
+    Theme(usize),
+}
+
+/// One row of the Extensions panel, worked out when the panel opens or a job ends.
+struct ExtRow {
+    ext: Ext,
+    name: String,
+    about: String,
+    state: String,
+    /// Installed (or in use, for a theme).
+    ready: bool,
+    /// Downloaded by KI, so it can be removed.
+    removable: bool,
+}
+
 /// A tree row being dragged.
 struct DragEntry(PathBuf);
 
@@ -776,6 +798,9 @@ struct Ki {
     tree_name: String,
     /// Cut or copied in the tree: (path, cut).
     tree_clip: Option<(PathBuf, bool)>,
+    ext_rows: Vec<ExtRow>,
+    /// Installs running in the background.
+    ext_jobs: Vec<(Ext, mpsc::Receiver<Result<(), String>>)>,
     debug: Option<dap::Session>,
     /// What the debugger is doing before a session exists, or why it could not start.
     debug_note: Option<String>,
@@ -1211,7 +1236,7 @@ impl Ki {
                     .timer(Duration::from_millis(250))
                     .await;
                 let Ok(()) = this.update(cx, |this, cx| {
-                    if this.auto_save_tick() | this.shift_breakpoints() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() {
+                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() {
                         cx.notify();
                     }
                     let Some((_, rx)) = &this.watcher else { return };
@@ -1270,6 +1295,8 @@ impl Ki {
             tree_edit: None,
             tree_name: String::new(),
             tree_clip: None,
+            ext_rows: vec![],
+            ext_jobs: vec![],
             debug: None,
             debug_note: None,
             debug_start: None,
@@ -3866,6 +3893,7 @@ impl Ki {
         match p {
             Panel::Git => self.git = git::status(&self.root),
             Panel::Profile => self.profile = git::profile(&self.root),
+            Panel::Extensions => self.ext_refresh(),
             _ => {}
         }
         self.field = (p == Panel::Search).then_some(Field::Search);
@@ -4730,7 +4758,7 @@ impl Ki {
                                 Panel::Files => self.files_panel(d, cx),
                                 Panel::Search => self.search_panel(d, cx),
                                 Panel::Git => self.git_panel(d, cx),
-                                Panel::Extensions => self.extensions_panel(d),
+                                Panel::Extensions => self.extensions_panel(d, cx),
                                 Panel::Profile => self.profile_panel(d, cx),
                                 Panel::Problems => self.problems_panel(d, cx),
                                 Panel::Debug => self.debug_panel(d, cx),
@@ -5765,12 +5793,312 @@ impl Ki {
         )
     }
 
-    fn extensions_panel(&self, d: Div) -> Div {
-        d.child(note(
-            "blocks",
-            "Extensions arrive in a later version",
-            "You'll be able to add languages, themes and tools to KI here.",
-        ))
+    // ---------- extensions ----------
+
+    /// Language servers turned off in the Extensions panel.
+    fn ext_off(&self, name: &str) -> bool {
+        self.settings.text("extensions.disabled").split(',').any(|n| n == name)
+    }
+
+    fn ext_set_off(&mut self, name: &str, off: bool) {
+        let mut v: Vec<String> = self
+            .settings
+            .text("extensions.disabled")
+            .split(',')
+            .filter(|n| !n.is_empty() && *n != name)
+            .map(String::from)
+            .collect();
+        if off {
+            v.push(name.into());
+        }
+        self.settings.set_text("extensions.disabled", &v.join(","));
+        self.save_settings();
+        if off {
+            // Stop it now; turning it back on starts it with the next file.
+            self.stop_server(name);
+        }
+    }
+
+    /// Works out every row's state (runs a few quick checks, so not every frame).
+    fn ext_refresh(&mut self) {
+        let mut rows = vec![];
+        let theme = self.settings.get(settings::Key::Theme) as usize;
+        for (i, name) in theme::THEME_NAMES.iter().enumerate() {
+            rows.push(ExtRow {
+                ext: Ext::Theme(i),
+                name: (*name).into(),
+                about: "Colour theme".into(),
+                state: if i == theme { "In use".into() } else { String::new() },
+                ready: i == theme,
+                removable: false,
+            });
+        }
+        for (i, sv) in servers::SERVERS.iter().enumerate() {
+            let (state, ready) = if self.ext_off(sv.name) {
+                ("Turned off", false)
+            } else if sv.on_path() {
+                ("On PATH", true)
+            } else if sv.downloaded() {
+                ("Installed", true)
+            } else {
+                ("Downloads on first use", false)
+            };
+            let exts: Vec<String> = sv.exts().iter().take(4).map(|e| format!(".{e}")).collect();
+            rows.push(ExtRow {
+                ext: Ext::Server(i),
+                name: sv.name.into(),
+                about: format!("Language server · {}", exts.join(" ")),
+                state: state.into(),
+                ready,
+                removable: sv.downloaded(),
+            });
+        }
+        let lldb = servers::codelldb_ready();
+        rows.push(ExtRow {
+            ext: Ext::CodeLldb,
+            name: "CodeLLDB".into(),
+            about: "Debugger · Rust, C, C++".into(),
+            state: if lldb { "Installed" } else { "Downloads on first use" }.into(),
+            ready: lldb,
+            removable: lldb,
+        });
+        let py = dap::python();
+        let debugpy = py.as_ref().is_some_and(|p| {
+            let mut c = Command::new(p);
+            c.args(["-c", "import debugpy"]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000);
+            }
+            c.status().is_ok_and(|s| s.success())
+        });
+        rows.push(ExtRow {
+            ext: Ext::Debugpy,
+            name: "debugpy".into(),
+            about: "Debugger · Python".into(),
+            state: match (&py, debugpy) {
+                (None, _) => "Needs Python",
+                (_, true) => "Installed",
+                _ => "Not installed",
+            }
+            .into(),
+            ready: debugpy,
+            removable: false,
+        });
+        for p in agent::PROVIDERS {
+            let found = p.find().is_some();
+            rows.push(ExtRow {
+                ext: Ext::Agent(p),
+                name: p.name().into(),
+                about: "Coding agent · your own sign-in".into(),
+                state: if found { "Installed" } else { "Not installed" }.into(),
+                ready: found,
+                removable: false,
+            });
+        }
+        self.ext_rows = rows;
+    }
+
+    /// Gets `ext` in the background (or, for agents, in a terminal the user can watch).
+    fn ext_install(&mut self, ext: Ext) {
+        let root = self.root.clone();
+        let job: Box<dyn FnOnce() -> Result<(), String> + Send> = match ext {
+            Ext::Server(i) => Box::new(move || servers::SERVERS[i].command(&root).map(|_| ())),
+            Ext::CodeLldb => Box::new(|| servers::codelldb().map(|_| ())),
+            Ext::Debugpy => {
+                let Some(py) = dap::python() else {
+                    self.status = Some("Install Python first (python.org), then debugpy".into());
+                    return;
+                };
+                Box::new(move || {
+                    let mut c = Command::new(py);
+                    c.args(["-m", "pip", "install", "--user", "--quiet", "debugpy"]);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        c.creation_flags(0x0800_0000);
+                    }
+                    let out = c.output().map_err(|e| e.to_string())?;
+                    if out.status.success() {
+                        Ok(())
+                    } else {
+                        Err(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("pip failed").to_string())
+                    }
+                })
+            }
+            Ext::Agent(p) => {
+                open_terminal(&self.root, Some(if p.find().is_some() { p.login() } else { p.install() }));
+                return;
+            }
+            Ext::Theme(i) => {
+                self.change_setting(settings::Key::Theme, i as f32);
+                self.ext_refresh();
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(job()));
+        self.ext_jobs.push((ext, rx));
+    }
+
+    fn ext_remove(&mut self, ext: Ext) {
+        let r = match ext {
+            Ext::Server(i) => {
+                let sv = &servers::SERVERS[i];
+                self.stop_server(sv.name);
+                sv.remove()
+            }
+            Ext::CodeLldb => servers::remove_codelldb(),
+            _ => Ok(()),
+        };
+        if let Err(e) = r {
+            self.status = Some(format!("Could not remove it: {e}").into());
+        }
+        self.ext_refresh();
+    }
+
+    /// Finished installs. True if any ended.
+    fn ext_tick(&mut self) -> bool {
+        let mut ended = false;
+        let mut i = 0;
+        while i < self.ext_jobs.len() {
+            match self.ext_jobs[i].1.try_recv() {
+                Ok(r) => {
+                    let ext = self.ext_jobs.remove(i).0;
+                    let name = self.ext_rows.iter().find(|r| r.ext == ext).map_or(String::new(), |r| r.name.clone());
+                    self.status = Some(match r {
+                        Ok(()) => format!("{name} is installed"),
+                        Err(e) => format!("Could not install {name}: {e}"),
+                    }
+                    .into());
+                    ended = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.ext_jobs.remove(i);
+                    ended = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => i += 1,
+            }
+        }
+        if ended {
+            self.ext_refresh();
+        }
+        ended
+    }
+
+    fn extensions_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
+        let sections: [(&str, fn(&Ext) -> bool); 4] = [
+            ("Languages", |e| matches!(e, Ext::Server(_))),
+            ("Debuggers", |e| matches!(e, Ext::CodeLldb | Ext::Debugpy)),
+            ("Agents", |e| matches!(e, Ext::Agent(_))),
+            ("Themes", |e| matches!(e, Ext::Theme(_))),
+        ];
+        let mut list = div()
+            .id("ext-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .pb(u(12.));
+        for (title, is) in sections {
+            list = list.child(section_head(title.into()));
+            for (k, r) in self.ext_rows.iter().enumerate().filter(|(_, r)| is(&r.ext)) {
+                list = list.child(self.ext_row(k, r, cx));
+            }
+        }
+        d.child(list)
+    }
+
+    fn ext_row(&self, k: usize, r: &ExtRow, cx: &mut Context<Self>) -> impl IntoElement {
+        let ext = r.ext;
+        let busy = self.ext_jobs.iter().any(|j| j.0 == ext);
+        // The main button, if there is something to do.
+        let main: Option<(&str, bool)> = match ext {
+            _ if busy => None,
+            Ext::Theme(_) => (!r.ready).then_some(("Use", true)),
+            Ext::Agent(_) => Some((if r.ready { "Sign in" } else { "Install" }, !r.ready)),
+            Ext::Server(i) if self.ext_off(servers::SERVERS[i].name) => Some(("Turn on", false)),
+            _ if r.removable => Some(("Remove", false)),
+            Ext::Debugpy if r.state == "Needs Python" => None,
+            _ if !r.ready => Some(("Install", true)),
+            _ => None,
+        };
+        let off_toggle = match ext {
+            Ext::Server(i) if !busy && !self.ext_off(servers::SERVERS[i].name) => Some(i),
+            _ => None,
+        };
+        div()
+            .id(("ext", k))
+            .group("ext")
+            .min_h(u(48.))
+            .px(u(10.))
+            .py(u(6.))
+            .flex()
+            .items_center()
+            .gap(u(8.))
+            .rounded(u(R_ROW))
+            .hover(|s| s.bg(rgba(HOVER)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(u(1.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(u(6.))
+                            .child(clip(r.name.clone()).text_color(rgba(TEXT_STRONG)))
+                            .when(r.ready, |d| d.child(div().size(u(6.)).flex_none().rounded_full().bg(rgba(GIT_ADDED)))),
+                    )
+                    .child(clip(r.about.clone()).text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3)))
+                    .child(
+                        clip(if busy { "Installing…".to_string() } else { r.state.clone() })
+                            .text_size(u(TINY_SIZE))
+                            .text_color(rgba(if busy { FOCUS } else { TEXT_2 })),
+                    ),
+            )
+            .when_some(off_toggle, |d, i| {
+                d.child(
+                    div()
+                        .id(("ext-off", k))
+                        .px(u(6.))
+                        .h(u(24.))
+                        .flex()
+                        .items_center()
+                        .rounded(u(6.))
+                        .text_size(u(TINY_SIZE))
+                        .text_color(rgba(TEXT_3))
+                        .invisible()
+                        .group_hover("ext", |s| s.visible())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT)))
+                        .tooltip(tip("Don't start this language server", None))
+                        .child("Turn off")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.ext_set_off(servers::SERVERS[i].name, true);
+                            this.ext_refresh();
+                            cx.notify();
+                        })),
+                )
+            })
+            .when_some(main, |d, (label, primary)| {
+                d.child(pill_button(("ext-do", k), label, primary).h(u(26.)).on_click(cx.listener(move |this, _, _, cx| {
+                    match (ext, label) {
+                        (Ext::Server(i), "Turn on") => {
+                            this.ext_set_off(servers::SERVERS[i].name, false);
+                            this.ext_refresh();
+                        }
+                        (_, "Remove") => this.ext_remove(ext),
+                        _ => this.ext_install(ext),
+                    }
+                    cx.notify();
+                })))
+            })
     }
 
     fn profile_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
@@ -5947,6 +6275,7 @@ impl Ki {
                     item("dock-git", "git-compare", Panel::Git, Some(Cmd::ShowGit))
                         .when(changes > 0, |d| d.child(badge)),
                 )
+                .child(item("dock-ext", "blocks", Panel::Extensions, Some(Cmd::ShowExtensions)))
                 .child(
                     item("dock-debug", "play", Panel::Debug, Some(Cmd::ShowDebug)).when(
                         self.debug.as_ref().is_some_and(|s| !matches!(s.state, dap::State::Ended(_))),

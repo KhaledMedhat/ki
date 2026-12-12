@@ -101,13 +101,18 @@ fn server_name(p: &Path) -> Option<&'static str> {
 }
 
 impl Ki {
+    /// Stops language server `name` (it starts again with the next file that needs it).
+    pub(crate) fn stop_server(&mut self, name: &str) {
+        self.intel.servers.remove(name);
+    }
+
     /// Starts the server of every open file's language that isn't running yet.
     pub(crate) fn ensure_lsp(&mut self, cx: &mut Context<Self>) {
         for t in &self.tabs {
             let Some(s) = t.path().and_then(servers::for_path) else {
                 continue;
             };
-            if self.intel.servers.contains_key(s.name) {
+            if self.intel.servers.contains_key(s.name) || self.ext_off(s.name) {
                 continue;
             }
             let (tx, rx) = mpsc::channel();

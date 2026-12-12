@@ -126,6 +126,30 @@ impl Server {
         })
     }
 
+    /// The file extensions it serves.
+    pub fn exts(&self) -> &'static [&'static str] {
+        self.exts
+    }
+
+    /// True when it is on PATH already (KI then never downloads it).
+    pub fn on_path(&self) -> bool {
+        match &self.get {
+            Get::Github { bin, .. } => which(&exe(bin)).is_some(),
+            Get::Go => which(&exe("gopls")).is_some(),
+            _ => false,
+        }
+    }
+
+    /// True when KI has downloaded it.
+    pub fn downloaded(&self) -> bool {
+        self.dir().join(".ok").is_file()
+    }
+
+    /// Deletes KI's download (servers sharing a package, like HTML, CSS and JSON, go together).
+    pub fn remove(&self) -> Result<(), String> {
+        std::fs::remove_dir_all(self.dir()).map_err(|e| e.to_string())
+    }
+
     /// True when starting needs a download first.
     pub fn needs_download(&self) -> bool {
         let on_path = match &self.get {
@@ -287,6 +311,11 @@ pub fn codelldb() -> Result<PathBuf, String> {
         Ok(())
     })?;
     find(&dir, &exe("codelldb")).ok_or_else(|| "the CodeLLDB download has no codelldb.exe".into())
+}
+
+/// Deletes the CodeLLDB download.
+pub fn remove_codelldb() -> Result<(), String> {
+    std::fs::remove_dir_all(home().join("codelldb")).map_err(|e| e.to_string())
 }
 
 /// True once CodeLLDB is on disk (so starting needs no download).
