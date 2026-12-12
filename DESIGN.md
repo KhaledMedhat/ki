@@ -81,7 +81,7 @@ Lowercase **ki** wordmark, the i-dot a diamond spark (気). `assets/brand/ki.svg
 
 ## Packaging
 
-- **Windows**: `installer/ki.nsi` (NSIS): `makensis /DVERSION=x installer\ki.nsi` makes `targetelease\KI-Setup-x.exe`. Per user, no admin: installs to `%LOCALAPPDATA%\Programs\KI` (where Install KI and updates expect it), a Start menu entry, an Apps & features entry with an uninstaller. A running KI is moved aside, not overwritten. Uninstalling keeps settings.
+- **Windows**: `installer/ki.nsi` (NSIS): `makensis /DVERSION=x installer\ki.nsi` makes `target\release\KI-Setup-x.exe`. Per user, no admin: installs to `%LOCALAPPDATA%\Programs\KI` (where Install KI and updates expect it), a Start menu entry, an Apps & features entry with an uninstaller. A running KI is moved aside, not overwritten. Uninstalling keeps settings.
 - **macOS**: CI bundles `KI.app` (`installer/Info.plist`, `ki.icns`), signs it ad hoc and puts it in `KI-x-macos-arm64.dmg` with an Applications link. Not notarized: the first time, right-click KI > Open (or `xattr -dr com.apple.quarantine /Applications/KI.app`).
 - **Linux**: CI makes `ki-x-linux-x86_64.tar.gz` (`bin/ki`, a `.desktop` entry, the icon), laid out to unpack into `~/.local`.
 - **Start folder**: a folder on the command line wins; started from a shell, the current folder; started from the Start menu, Finder or a dock, the folder open last time (`last-folder.txt` in the settings folder), else home.
