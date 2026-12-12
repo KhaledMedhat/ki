@@ -410,7 +410,7 @@ fn run(cmd: &mut Command) -> Result<(), String> {
         .into())
 }
 
-fn fetch(url: &str, to: &Path) -> Result<(), String> {
+pub(crate) fn fetch(url: &str, to: &Path) -> Result<(), String> {
     run(Command::new(system("curl.exe"))
         .args(["-fsSL", "--retry", "2", "-o"])
         .arg(to)
@@ -418,7 +418,7 @@ fn fetch(url: &str, to: &Path) -> Result<(), String> {
     .map_err(|e| format!("download failed: {e}"))
 }
 
-fn fetch_text(url: &str) -> Result<String, String> {
+pub(crate) fn fetch_text(url: &str) -> Result<String, String> {
     let out = Command::new(system("curl.exe"))
         .args(["-fsSL", url])
         .output()

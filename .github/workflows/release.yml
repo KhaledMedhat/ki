@@ -1,0 +1,20 @@
+# Push a tag like v0.2.0 to build KI on Windows and publish ki.exe as a release.
+# KI's "Check for updates" looks at the latest release (while the repository's releases are public).
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release
+      - run: cargo build --release
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: target/release/ki.exe
+          generate_release_notes: true

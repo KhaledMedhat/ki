@@ -8,6 +8,7 @@ mod keymap;
 mod lsp;
 mod agent;
 mod dap;
+mod update;
 mod servers;
 mod session;
 mod settings;
@@ -619,7 +620,7 @@ const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), Some(Cmd::AddNextOccurrence), Some(Cmd::SelectAllOccurrences), Some(Cmd::CaretAbove), Some(Cmd::CaretBelow), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::GoToDefinition), Some(Cmd::FindReferences), Some(Cmd::Rename), Some(Cmd::QuickFix), Some(Cmd::Format), Some(Cmd::Complete), Some(Cmd::Problems)]),
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), Some(Cmd::ToggleWordWrap), Some(Cmd::SplitEditor), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
     ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::NewTerminal), Some(Cmd::CloseTerminal), Some(Cmd::CargoRun), None, Some(Cmd::ExternalTerminal)]),
-    ("Help", &[Some(Cmd::Settings), Some(Cmd::Shortcuts), Some(Cmd::Palette)]),
+    ("Help", &[Some(Cmd::Settings), Some(Cmd::Shortcuts), Some(Cmd::Palette), None, Some(Cmd::CheckUpdates), Some(Cmd::InstallKi)]),
 ];
 
 /// State of the Keyboard shortcuts tab.
@@ -676,6 +677,13 @@ struct Ki {
     split_wrap: Wrap,
     /// Where the focused pane's minimap was painted.
     mini_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// A newer release (tag, download URL), once the check finds one.
+    update: Option<(String, String)>,
+    update_rx: Option<std::sync::mpsc::Receiver<Result<Option<(String, String)>, String>>>,
+    /// The check was asked for by hand: say what it found even when nothing.
+    update_loud: bool,
+    /// The new KI is in place; it runs after a restart.
+    updated: bool,
     /// The gutter row whose git change card is open, in the focused file.
     hunk_card: Option<usize>,
     /// Local branches, read when the branch picker opens.
@@ -1107,7 +1115,7 @@ impl Ki {
                     .timer(Duration::from_millis(250))
                     .await;
                 let Ok(()) = this.update(cx, |this, cx| {
-                    if this.auto_save_tick() | this.agent_tick() | this.debug_tick(cx) {
+                    if this.auto_save_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() {
                         cx.notify();
                     }
                     let Some((_, rx)) = &this.watcher else { return };
@@ -1152,6 +1160,10 @@ impl Ki {
             split_bounds: Rc::default(),
             split_wrap: Wrap::default(),
             mini_bounds: Rc::default(),
+            update: None,
+            update_rx: Some(Self::check_updates()),
+            update_loud: false,
+            updated: false,
             hunk_card: None,
             branch_list: vec![],
             breakpoints: HashMap::new(),
@@ -2091,6 +2103,17 @@ impl Ki {
             Cmd::Settings => self.open_settings(None),
             Cmd::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
             Cmd::SwitchBranch => self.open_branches(),
+            Cmd::InstallKi => {
+                self.status = Some(match update::install() {
+                    Ok(p) => format!("Installed to {}; KI is in the Start menu", p.display()).into(),
+                    Err(e) => e.into(),
+                })
+            }
+            Cmd::CheckUpdates => {
+                self.update_loud = true;
+                self.update_rx = Some(Self::check_updates());
+                self.status = Some("Looking for a newer KI…".into());
+            }
             Cmd::StartDebug => self.start_debug(),
             Cmd::StopDebug => {
                 if let Some(s) = &mut self.debug {
@@ -2313,6 +2336,7 @@ impl Ki {
             | Cmd::Copy
             | Cmd::Paste
             | Cmd::SelectAll => file,
+            Cmd::InstallKi => !update::is_installed(),
             _ => true,
         }
     }
@@ -6342,6 +6366,46 @@ impl Ki {
             .into_any_element()
     }
 
+    // ---------- updates ----------
+
+    fn check_updates() -> std::sync::mpsc::Receiver<Result<Option<(String, String)>, String>> {
+        update::cleanup();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::check());
+        });
+        rx
+    }
+
+    fn update_tick(&mut self) -> bool {
+        let Some(r) = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return false;
+        };
+        self.update_rx = None;
+        match r {
+            Ok(Some(u)) => self.update = Some(u),
+            Ok(None) if self.update_loud => self.status = Some("KI is up to date".into()),
+            Err(e) if self.update_loud => self.status = Some(format!("Could not check for updates: {e}").into()),
+            _ => {}
+        }
+        self.update_loud = false;
+        true
+    }
+
+    fn apply_update(&mut self) {
+        let Some((tag, url)) = self.update.take() else { return };
+        self.status = Some(match update::apply(&url) {
+            Ok(()) => {
+                self.updated = true;
+                format!("KI {tag} is ready; restart to use it").into()
+            }
+            Err(e) => {
+                self.update = Some((tag, url));
+                e.into()
+            }
+        });
+    }
+
     // ---------- debugging ----------
 
     /// Adds or removes a breakpoint on `row` of the focused file.
@@ -7163,6 +7227,41 @@ impl Ki {
                                 .child(warnings.to_string()),
                         )
                     })
+            })
+            .when_some(self.update.clone(), |d, (tag, _)| {
+                d.child(
+                    item()
+                        .id("status-update")
+                        .cursor_pointer()
+                        .text_color(rgba(FOCUS))
+                        .hover(|s| s.text_color(rgba(TEXT)))
+                        .child(icon_sized("arrow-down", FOCUS, 13.))
+                        .child(format!("Update to {tag}"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.apply_update();
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(self.updated, |d| {
+                d.child(
+                    item()
+                        .id("status-restart")
+                        .cursor_pointer()
+                        .text_color(rgba(FOCUS))
+                        .hover(|s| s.text_color(rgba(TEXT)))
+                        .child(icon_sized("rotate-ccw", FOCUS, 13.))
+                        .child("Restart KI")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Ok(exe) = std::env::current_exe() {
+                                let root = this.root.clone();
+                                this.guard_unsaved(None, window, cx, move |_, window, _| {
+                                    spawn_free(Command::new(&exe).arg(&root));
+                                    window.remove_window();
+                                });
+                            }
+                        })),
+                )
             })
             .when(zoom() != 100, |d| d.child(format!("Zoom {}%", zoom())))
             .when_some(self.status.clone(), |d, s| d.child(clip(s)))
