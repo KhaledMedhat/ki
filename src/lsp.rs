@@ -434,6 +434,40 @@ pub fn completion_items(result: &Value) -> Vec<Item> {
     v.into_iter().map(|x| x.1).collect()
 }
 
+/// The active signature of a signatureHelp reply: its label, the byte range of the
+/// active parameter in it, and its docs.
+pub fn signature(result: &Value) -> Option<(String, Option<(usize, usize)>, String)> {
+    let sigs = result["signatures"].as_array()?;
+    let s = sigs
+        .get(result["activeSignature"].as_u64().unwrap_or(0) as usize)
+        .or(sigs.first())?;
+    let label = s["label"].as_str()?.to_string();
+    let n = s["activeParameter"]
+        .as_u64()
+        .or(result["activeParameter"].as_u64())
+        .unwrap_or(0) as usize;
+    let p = &s["parameters"][n]["label"];
+    let range = match (p.as_str(), p.as_array()) {
+        (Some(t), _) => label.find(t).map(|i| (i, i + t.len())),
+        (_, Some(a)) => {
+            // UTF-16 offsets into the label
+            let at = |c16: u64| {
+                let ch = col_from16(&label, c16 as usize);
+                label.char_indices().nth(ch).map_or(label.len(), |(i, _)| i)
+            };
+            Some((at(a.first()?.as_u64()?), at(a.get(1)?.as_u64()?)))
+        }
+        _ => None,
+    };
+    let doc = s["documentation"]
+        .as_str()
+        .or(s["documentation"]["value"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some((label, range, doc))
+}
+
 /// The first place of a definition reply (Location, Location[] or LocationLink[]).
 pub fn location(result: &Value) -> Option<(PathBuf, (usize, usize))> {
     locations(result).into_iter().next()
@@ -459,6 +493,17 @@ pub fn locations(result: &Value) -> Vec<(PathBuf, (usize, usize))> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_marks_the_active_parameter() {
+        let r = json!({ "signatures": [{ "label": "fn add(a: i32, b: i32) -> i32",
+            "parameters": [{ "label": "a: i32" }, { "label": [15, 21] }] }],
+            "activeParameter": 1 });
+        let (label, range, _) = signature(&r).unwrap();
+        let (a, b) = range.unwrap();
+        assert_eq!(&label[a..b], "b: i32");
+        assert!(signature(&Value::Null).is_none());
+    }
 
     #[test]
     fn locations_of_every_reply_shape() {

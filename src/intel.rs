@@ -14,6 +14,8 @@ enum Wait {
     Definition,
     /// Every use of this name.
     References(String),
+    /// Parameter hints for the call at the caret.
+    Signature,
     /// Formatting of a file at this edit count; save after if true.
     Format(PathBuf, u64, bool),
     Completion(Pos),
@@ -68,6 +70,8 @@ pub struct Intel {
     /// When the mouse left the card's word; the card goes after a short grace.
     hover_leave: Option<Instant>,
     completion: Option<Completion>,
+    /// Parameter hints: the row they belong to, label, active parameter bytes, docs.
+    signature: Option<(usize, String, Option<(usize, usize)>, String)>,
     complete_id: (&'static str, u64),
     pub rename_to: String,
     rename_at: Option<(PathBuf, Pos)>,
@@ -300,6 +304,12 @@ impl Ki {
                     {
                         h.blocks = lsp::hover_blocks(&result);
                     }
+                }
+                Some(Wait::Signature) => {
+                    let row = self.active_tab().and_then(Tab::buf).map(|b| b.cur.row);
+                    self.intel.signature = row
+                        .zip(lsp::signature(&result))
+                        .map(|(row, (label, active, doc))| (row, label, active, doc));
                 }
                 Some(Wait::Format(p, at, save)) => self.apply_format(&p, at, save, &result),
                 Some(Wait::References(word)) => self.show_references(word, lsp::locations(&result)),
@@ -804,6 +814,12 @@ impl Ki {
         let trigger = text == "."
             || (text == ":" && before(2) == Some(':'))
             || (text == ">" && before(2) == Some('-'));
+        // Parameter hints: open on ( and , ; gone on ) or once the caret leaves the line.
+        match text {
+            "(" | "," => self.request_signature(),
+            ")" => self.intel.signature = None,
+            _ => {}
+        }
         let auto = self.settings.on(settings::Key::AutoComplete);
         if auto && ((typed_ident && starts_word && self.intel.completion.is_none()) || trigger) {
             self.request_completion();
@@ -856,6 +872,12 @@ impl Ki {
 
     /// Keys for an open completion list. False: not ours.
     pub(crate) fn completion_key(&mut self, key: &str) -> bool {
+        if key == "escape"
+            && self.intel.completion.is_none()
+            && self.intel.signature.take().is_some()
+        {
+            return true;
+        }
         let list = self.completion_list();
         let Some(c) = &mut self.intel.completion else {
             return false;
@@ -1016,6 +1038,77 @@ impl Ki {
         // Notes about other files' servers stay out of the way; "no server" too.
         let note = self.server_note().filter(|n| !n.starts_with("No code"));
         (errors, warnings, busy.or(note))
+    }
+
+    /// The parameter hints card, to hang above the caret on `row`.
+    pub(crate) fn signature_card(&self, row: usize) -> Option<AnyElement> {
+        let (r, label, active, doc) = self.intel.signature.as_ref()?;
+        if *r != row {
+            return None;
+        }
+        let hl: Vec<(Range<usize>, HighlightStyle)> = active
+            .filter(|(a, b)| a < b && *b <= label.len())
+            .map(|(a, b)| {
+                (
+                    a..b,
+                    HighlightStyle {
+                        color: Some(rgba(TEXT_STRONG).into()),
+                        background_color: Some(rgba(CODE_SELECT).into()),
+                        font_weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    },
+                )
+            })
+            .into_iter()
+            .collect();
+        Some(
+            div()
+                .max_w(u(560.))
+                .p(u(8.))
+                .flex()
+                .flex_col()
+                .gap(u(6.))
+                .rounded(u(R_ROW))
+                .bg(rgba(OVERLAY))
+                .border_1()
+                .border_color(rgba(LINE_STRONG))
+                .shadow_md()
+                .whitespace_normal()
+                .child(
+                    div()
+                        .font_family(CODE_FONT)
+                        .text_size(u(SMALL_SIZE))
+                        .text_color(rgba(CODE))
+                        .child(StyledText::new(label.clone()).with_highlights(hl)),
+                )
+                .when(!doc.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .font_family(UI_FONT)
+                            .text_size(u(SMALL_SIZE))
+                            .text_color(rgba(TEXT_2))
+                            .child(doc.lines().take(6).collect::<Vec<_>>().join("\n")),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn request_signature(&mut self) {
+        let Some(cur) = self.active_tab().and_then(Tab::buf).map(|b| b.cur) else {
+            return;
+        };
+        if self
+            .lsp_at(
+                Wait::Signature,
+                "textDocument/signatureHelp",
+                cur,
+                json!({}),
+            )
+            .is_none()
+        {
+            self.no_server();
+        }
     }
 
     /// The completion list, to hang under the cursor.

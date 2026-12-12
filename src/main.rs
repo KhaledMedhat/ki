@@ -1503,6 +1503,7 @@ impl Ki {
             Cmd::ShowExtensions => self.show_panel(Panel::Extensions),
             Cmd::GoToDefinition => self.go_to_definition(),
             Cmd::FindReferences => self.find_references(),
+            Cmd::SignatureHelp => self.request_signature(),
             Cmd::Format => {
                 if let Some(p) = self.active_tab().and_then(Tab::path).map(Path::to_path_buf)
                     && !self.format_file(&p, false)
@@ -1546,6 +1547,7 @@ impl Ki {
             Cmd::GoToDefinition
             | Cmd::FindReferences
             | Cmd::Format
+            | Cmd::SignatureHelp
             | Cmd::Complete
             | Cmd::Rename => file,
             Cmd::Save
@@ -4737,6 +4739,23 @@ impl Ki {
                                                 div().absolute().left(x).top(u(code_line())).child(
                                                     deferred(
                                                         anchored().snap_to_window().child(card),
+                                                    )
+                                                    .with_priority(2),
+                                                ),
+                                            )
+                                        },
+                                    )
+                                    .when_some(
+                                        on.then(|| this.signature_card(ix)).flatten(),
+                                        |d, card| {
+                                            let x = caret(window, l).x(l.dbyte(b.cur.col));
+                                            d.child(
+                                                div().absolute().left(x).top_0().child(
+                                                    deferred(
+                                                        anchored()
+                                                            .anchor(gpui::Anchor::BottomLeft)
+                                                            .snap_to_window()
+                                                            .child(card),
                                                     )
                                                     .with_priority(2),
                                                 ),
