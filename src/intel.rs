@@ -14,6 +14,8 @@ enum Wait {
     Definition,
     /// Every use of this name.
     References(String),
+    /// Formatting of a file at this edit count; save after if true.
+    Format(PathBuf, u64, bool),
     Completion(Pos),
     Rename,
     /// Pulled problems of a file.
@@ -299,6 +301,7 @@ impl Ki {
                         h.blocks = lsp::hover_blocks(&result);
                     }
                 }
+                Some(Wait::Format(p, at, save)) => self.apply_format(&p, at, save, &result),
                 Some(Wait::References(word)) => self.show_references(word, lsp::locations(&result)),
                 Some(Wait::Definition) => match lsp::location(&result) {
                     Some((p, (l, c))) => self.goto16(p, l, c),
@@ -394,7 +397,7 @@ impl Ki {
         }
     }
 
-    fn no_server(&mut self) {
+    pub(crate) fn no_server(&mut self) {
         if let Some(n) = self.server_note() {
             self.status = Some(n.into());
         }
@@ -419,6 +422,60 @@ impl Ki {
             &s
         };
         rel.replace('\\', "/")
+    }
+
+    /// Asks `path`'s server to format it. False when no server runs for it.
+    pub(crate) fn format_file(&mut self, path: &Path, save: bool) -> bool {
+        let Some(at) = self
+            .tabs
+            .iter()
+            .find(|t| t.path() == Some(path))
+            .and_then(Tab::buf)
+            .map(|b| b.edits)
+        else {
+            return false;
+        };
+        let tab = self.settings.get(settings::Key::TabSize) as u64;
+        self.lsp_sync();
+        let Some(r) = self.running(path) else {
+            return false;
+        };
+        let id = r.client.request(
+            "textDocument/formatting",
+            json!({ "textDocument": { "uri": lsp::uri(path) },
+                    "options": { "tabSize": tab, "insertSpaces": true } }),
+        );
+        r.wait
+            .insert(id, Wait::Format(path.to_path_buf(), at, save));
+        true
+    }
+
+    /// Puts a formatting reply into the file, unless it changed since it was asked for.
+    fn apply_format(&mut self, path: &Path, at: u64, save: bool, result: &Value) {
+        let edits = lsp::text_edits(result);
+        let Some(i) = self.tabs.iter().position(|t| t.path() == Some(path)) else {
+            return;
+        };
+        let Doc::File { buf, .. } = &mut self.tabs[i].doc else {
+            return;
+        };
+        if buf.edits != at {
+            return; // typed meanwhile: the edits no longer fit
+        }
+        let old = buf.text_lf();
+        let new = lsp::apply_edits(&old, &edits);
+        if new == old {
+            if !save {
+                self.status = Some("Already formatted".into());
+            }
+            return;
+        }
+        buf.set_text(&new);
+        if save {
+            self.write_tab(i);
+        } else {
+            self.status = Some("Formatted".into());
+        }
     }
 
     pub(crate) fn find_references(&mut self) {

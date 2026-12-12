@@ -37,6 +37,7 @@ pub enum Key {
     TreeColours,
     AutoComplete,
     Hover,
+    FormatOnSave,
 }
 
 pub enum Kind {
@@ -86,6 +87,7 @@ pub const DEFS: &[Def] = &[
     Def { key: Key::TreeColours, id: "git.tree_colours", cat: Cat::Files, label: "Git colours in the file tree", about: "Colour changed files and show their git letter", kind: Kind::Toggle, default: 1. },
     Def { key: Key::AutoComplete, id: "intel.complete_while_typing", cat: Cat::Editor, label: "Suggest while typing", about: "Open completions on their own when you type a name, . or :: (Ctrl Space always works)", kind: Kind::Toggle, default: 1. },
     Def { key: Key::Hover, id: "intel.hover", cat: Cat::Editor, label: "Hover cards", about: "Show the type, docs and problems of the code under the resting mouse", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::FormatOnSave, id: "editor.format_on_save", cat: Cat::Editor, label: "Format on save", about: "Let the language server tidy the file each time it is saved", kind: Kind::Toggle, default: 0. },
 ];
 
 pub struct Settings {

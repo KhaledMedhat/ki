@@ -314,20 +314,23 @@ pub fn hover_blocks(result: &Value) -> Vec<(bool, String)> {
 /// as (line, UTF-16 column).
 pub type Edits = Vec<((usize, usize), (usize, usize), String)>;
 
+/// A TextEdit[] (formatting replies, workspace edits).
+pub fn text_edits(a: &Value) -> Edits {
+    a.as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            (
+                pos(&e["range"]["start"]),
+                pos(&e["range"]["end"]),
+                e["newText"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
 pub fn workspace_edits(v: &Value) -> Vec<(PathBuf, Edits)> {
-    let edits = |a: &Value| -> Edits {
-        a.as_array()
-            .into_iter()
-            .flatten()
-            .map(|e| {
-                (
-                    pos(&e["range"]["start"]),
-                    pos(&e["range"]["end"]),
-                    e["newText"].as_str().unwrap_or("").to_string(),
-                )
-            })
-            .collect()
-    };
+    let edits = text_edits;
     let mut out = vec![];
     if let Some(changes) = v["changes"].as_object() {
         for (u, e) in changes {

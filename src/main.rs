@@ -545,7 +545,7 @@ type Hits = Vec<(String, Vec<(usize, usize, String)>)>;
 #[rustfmt::skip]
 const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("File", &[Some(Cmd::OpenFolder), Some(Cmd::QuickOpen), None, Some(Cmd::Save), Some(Cmd::CloseTab), None, Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
-    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::GoToDefinition), Some(Cmd::FindReferences), Some(Cmd::Rename), Some(Cmd::Complete), Some(Cmd::Problems)]),
+    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::GoToDefinition), Some(Cmd::FindReferences), Some(Cmd::Rename), Some(Cmd::Format), Some(Cmd::Complete), Some(Cmd::Problems)]),
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
     ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::NewTerminal), Some(Cmd::CloseTerminal), Some(Cmd::CargoRun), None, Some(Cmd::ExternalTerminal)]),
     ("Help", &[Some(Cmd::Settings), Some(Cmd::Shortcuts), Some(Cmd::Palette)]),
@@ -1312,7 +1312,19 @@ impl Ki {
 
     // ---------- saving and unsaved changes ----------
 
+    /// Saves tab `i`, then formats it (and saves again) if Format on save is on.
     fn save_tab(&mut self, i: usize) -> bool {
+        let ok = self.write_tab(i);
+        if ok
+            && self.settings.on(settings::Key::FormatOnSave)
+            && let Some(p) = self.tabs[i].path().map(Path::to_path_buf)
+        {
+            self.format_file(&p, true);
+        }
+        ok
+    }
+
+    fn write_tab(&mut self, i: usize) -> bool {
         let Doc::File { path, buf } = &mut self.tabs[i].doc else {
             return true;
         };
@@ -1491,6 +1503,13 @@ impl Ki {
             Cmd::ShowExtensions => self.show_panel(Panel::Extensions),
             Cmd::GoToDefinition => self.go_to_definition(),
             Cmd::FindReferences => self.find_references(),
+            Cmd::Format => {
+                if let Some(p) = self.active_tab().and_then(Tab::path).map(Path::to_path_buf)
+                    && !self.format_file(&p, false)
+                {
+                    self.no_server();
+                }
+            }
             Cmd::Problems => self.show_panel(Panel::Problems),
             Cmd::Complete => self.request_completion(),
             Cmd::Rename => self.start_rename(),
@@ -1524,7 +1543,11 @@ impl Ki {
             Cmd::CloseTab => self.active.is_some(),
             Cmd::CloseTerminal => self.show_term,
             Cmd::Find | Cmd::Replace | Cmd::FindNext | Cmd::FindPrev => file,
-            Cmd::GoToDefinition | Cmd::FindReferences | Cmd::Complete | Cmd::Rename => file,
+            Cmd::GoToDefinition
+            | Cmd::FindReferences
+            | Cmd::Format
+            | Cmd::Complete
+            | Cmd::Rename => file,
             Cmd::Save
             | Cmd::Undo
             | Cmd::Redo
