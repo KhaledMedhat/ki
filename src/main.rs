@@ -674,6 +674,8 @@ struct Ki {
     active_left: bool,
     split_bounds: Rc<Cell<Bounds<Pixels>>>,
     split_wrap: Wrap,
+    /// Where the focused pane's minimap was painted.
+    mini_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The gutter row whose git change card is open, in the focused file.
     hunk_card: Option<usize>,
     /// Local branches, read when the branch picker opens.
@@ -1149,6 +1151,7 @@ impl Ki {
             active_left: true,
             split_bounds: Rc::default(),
             split_wrap: Wrap::default(),
+            mini_bounds: Rc::default(),
             hunk_card: None,
             branch_list: vec![],
             breakpoints: HashMap::new(),
@@ -1524,7 +1527,7 @@ impl Ki {
 
     /// New wrapped rows for tab `ti` in a pane `width` wide, or None if `old` still holds.
     fn layout_wrap(&self, ti: Option<usize>, width: Pixels, old: &Wrap, window: &Window) -> Option<Wrap> {
-        let (cw, w) = (self.cw, width - self.gutter_w() - self.cw * 2.);
+        let (cw, w) = (self.cw, width - self.gutter_w() - self.minimap_w() - self.cw * 2.);
         let Some((path, b)) = ti
             .and_then(|i| self.tabs.get(i))
             .and_then(|t| Some((t.path()?, t.buf()?)))
@@ -4051,7 +4054,104 @@ impl Ki {
 
     /// Width of the code area right of the gutter.
     fn code_view_w(&self) -> Pixels {
-        self.code_bounds.get().size.width - self.gutter_w()
+        self.code_bounds.get().size.width - self.gutter_w() - self.minimap_w()
+    }
+
+    fn minimap_w(&self) -> Pixels {
+        if self.settings.on(settings::Key::Minimap) { u(MINIMAP_W) } else { px(0.) }
+    }
+
+    /// The focused file's outline at the right edge, with the part on screen marked.
+    fn minimap(&self, ti: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = &self.tabs[ti];
+        let spans: Vec<(u16, u16)> = t.buf().map_or(vec![], |b| {
+            b.lines
+                .iter()
+                .map(|l| {
+                    let indent = l.display.len() - l.display.trim_start().len();
+                    (indent.min(400) as u16, l.width.min(400) as u16)
+                })
+                .collect()
+        });
+        let screen = self.wrap_of(ti).map_or_else(|| t.buf().map_or(1, |b| b.screen_len()), |w| w.segs.len());
+        let scroll = t.scroll.clone();
+        let (view_h, line_px) = (self.code_bounds.get().size.height, u(code_line()));
+        let mini = self.mini_bounds.clone();
+        div()
+            .id("minimap")
+            .absolute()
+            .top(u(10.))
+            .bottom_0()
+            .right_0()
+            .w(u(MINIMAP_W))
+            .cursor_pointer()
+            .child(
+                canvas(
+                    move |b, _, _| mini.set(b),
+                    move |b, _, window, _| {
+                        let n = spans.len().max(1);
+                        let h = f32::from(b.size.height);
+                        let lh = (h / n as f32).min(2.);
+                        let step = if lh >= 1. { 1 } else { (n as f32 / h).ceil() as usize };
+                        let x0 = b.origin.x + px(6.);
+                        for i in (0..spans.len()).step_by(step) {
+                            let (a, w) = spans[i];
+                            if w <= a {
+                                continue;
+                            }
+                            let y = b.origin.y + px(i as f32 * lh);
+                            let len = (w - a).min(58) as f32;
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(point(x0 + px(a.min(58) as f32), y), size(px(len), px((lh * 0.75).max(1.)))),
+                                rgba(MINIMAP_LINE),
+                            ));
+                        }
+                        // The part on screen, in the same scale (screen rows ~ lines).
+                        let offset = -f32::from(scroll.0.borrow().base_handle.offset().y);
+                        let first = offset / f32::from(line_px);
+                        let shown = f32::from(view_h) / f32::from(line_px);
+                        let k = n as f32 / screen.max(1) as f32;
+                        let lh_all = if lh >= 1. { lh } else { h / n as f32 };
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                point(b.origin.x, b.origin.y + px(first * k * lh_all)),
+                                size(b.size.width, px((shown * k * lh_all).max(8.))),
+                            ),
+                            rgba(MINIMAP_VIEW),
+                        ));
+                    },
+                )
+                .size_full(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.minimap_jump(ti, ev.position.y);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    this.minimap_jump(ti, ev.position.y);
+                    cx.notify();
+                }
+            }))
+    }
+
+    /// Scrolls tab `ti` so the line under `y` on its minimap is in the middle.
+    fn minimap_jump(&mut self, ti: usize, y: Pixels) {
+        let b = self.mini_bounds.get();
+        let Some(t) = self.tabs.get(ti) else { return };
+        let Some(buf) = t.buf() else { return };
+        let n = buf.lines.len();
+        let h = f32::from(b.size.height).max(1.);
+        let lh = (h / n as f32).min(2.);
+        let line = ((f32::from(y - b.origin.y) / lh).max(0.) as usize).min(n - 1);
+        let item = match self.wrap_of(ti) {
+            Some(_) => self.wrap_seg(line, 0).unwrap_or(0),
+            None => buf.row_to_screen(line),
+        };
+        t.scroll.scroll_to_item(item, ScrollStrategy::Center);
     }
 
     /// Sets the horizontal scroll, kept between 0 and the widest line.
@@ -5934,6 +6034,7 @@ impl Ki {
                 .track_scroll(&tab.scroll)
                 .flex_1()
                 .pt(u(10.))
+                .when(focused, |d| d.mr(self.minimap_w()))
                 .font_family(CODE_FONT)
                 .text_size(u(code_size()))
                 .text_color(rgba(CODE)),
@@ -5964,6 +6065,9 @@ impl Ki {
                         }
                     })),
             )
+            .when(focused && self.settings.on(settings::Key::Minimap), |d| {
+                d.child(self.minimap(ti, cx))
+            })
             .when(self.find && focused, |d| d.child(self.find_bar(cx)))
             .when(focused && self.field == Some(Field::Rename), |d| {
                 d.child(self.rename_bar(cx))
