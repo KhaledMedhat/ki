@@ -559,7 +559,7 @@ type Hits = Vec<(String, Vec<(usize, usize, String)>)>;
 const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("File", &[Some(Cmd::OpenFolder), Some(Cmd::QuickOpen), None, Some(Cmd::Save), Some(Cmd::CloseTab), None, Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
     ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), Some(Cmd::AddNextOccurrence), Some(Cmd::SelectAllOccurrences), Some(Cmd::CaretAbove), Some(Cmd::CaretBelow), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::GoToDefinition), Some(Cmd::FindReferences), Some(Cmd::Rename), Some(Cmd::QuickFix), Some(Cmd::Format), Some(Cmd::Complete), Some(Cmd::Problems)]),
-    ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), Some(Cmd::ToggleWordWrap), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
+    ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), Some(Cmd::ToggleWordWrap), Some(Cmd::SplitEditor), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
     ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::NewTerminal), Some(Cmd::CloseTerminal), Some(Cmd::CargoRun), None, Some(Cmd::ExternalTerminal)]),
     ("Help", &[Some(Cmd::Settings), Some(Cmd::Shortcuts), Some(Cmd::Palette)]),
 ];
@@ -608,6 +608,13 @@ struct Ki {
     reveal_h: bool,
     wrap: Wrap,
     reveal_wrap: bool,
+    /// The tab in the other editor pane, when the editor is split; the focused pane
+    /// always shows `active`.
+    split: Option<usize>,
+    /// The focused pane is the left one.
+    active_left: bool,
+    split_bounds: Rc<Cell<Bounds<Pixels>>>,
+    split_wrap: Wrap,
     /// First press of a chord, waiting for the second.
     pending_chord: Option<String>,
     panel: Panel,
@@ -1065,6 +1072,10 @@ impl Ki {
             reveal_h: false,
             wrap: Wrap::default(),
             reveal_wrap: false,
+            split: None,
+            active_left: true,
+            split_bounds: Rc::default(),
+            split_wrap: Wrap::default(),
             panel: Panel::Files,
             field: None,
             query: String::new(),
@@ -1127,6 +1138,7 @@ impl Ki {
         self.files.clear();
         self.tabs.clear();
         self.active = None;
+        self.split = None;
         self.watcher = watch(&root);
         self.intel = Default::default();
         self.root = root;
@@ -1251,7 +1263,7 @@ impl Ki {
 
     fn open(&mut self, path: PathBuf) {
         if let Some(i) = self.tabs.iter().position(|t| t.path() == Some(&path)) {
-            self.active = Some(i);
+            self.show_tab(i);
             return;
         }
         let title = path
@@ -1370,10 +1382,25 @@ impl Ki {
     }
 
     fn close(&mut self, i: usize) {
+        let was_active = self.active == Some(i);
         self.tabs.remove(i);
+        self.split = match self.split {
+            Some(s) if s == i => None,
+            Some(s) => Some(s - usize::from(s > i)),
+            None => None,
+        };
+        if was_active && self.split.is_some() {
+            let s = self.split.unwrap();
+            self.focus_pane(s); // the other pane takes over
+            self.split = None;
+            return;
+        }
         self.active = self
             .active
             .and_then(|a| active_after_close(a, i, self.tabs.len()));
+        if self.active == self.split {
+            self.split = None;
+        }
     }
 
     fn active_tab(&self) -> Option<&Tab> {
@@ -1404,20 +1431,30 @@ impl Ki {
         self.settings.on(settings::Key::WordWrap)
     }
 
-    /// Lays out the wrapped rows of the active file when anything they hang on changed.
+    /// Lays out the wrapped rows of both editor panes when anything they hang on changed.
     fn update_wrap(&mut self, window: &Window) {
-        let (cw, w) = (self.cw, self.code_view_w() - self.cw * 2.);
-        let Some((path, b)) = self
-            .active_tab()
+        let (w0, w1) = (self.code_bounds.get().size.width, self.split_bounds.get().size.width);
+        if let Some(w) = self.layout_wrap(self.active, w0, &self.wrap, window) {
+            self.wrap = w;
+        }
+        if let Some(w) = self.layout_wrap(self.split, w1, &self.split_wrap, window) {
+            self.split_wrap = w;
+        }
+    }
+
+    /// New wrapped rows for tab `ti` in a pane `width` wide, or None if `old` still holds.
+    fn layout_wrap(&self, ti: Option<usize>, width: Pixels, old: &Wrap, window: &Window) -> Option<Wrap> {
+        let (cw, w) = (self.cw, width - self.gutter_w() - self.cw * 2.);
+        let Some((path, b)) = ti
+            .and_then(|i| self.tabs.get(i))
             .and_then(|t| Some((t.path()?, t.buf()?)))
             .filter(|_| self.wrapping() && w > cw * 10.)
         else {
-            self.wrap.key = None;
-            return;
+            return old.key.is_some().then(Wrap::default);
         };
         let key = (path.to_path_buf(), b.edits, b.folds.clone(), f32::from(w) as i32, layout_key());
-        if self.wrap.key.as_ref() == Some(&key) {
-            return;
+        if old.key.as_ref() == Some(&key) {
+            return None;
         }
         let (mut segs, mut first) = (vec![], vec![usize::MAX; b.lines.len()]);
         for i in 0..b.screen_len() {
@@ -1437,15 +1474,85 @@ impl Ki {
                 segs.push((row, s, e, x(s), x1));
             }
         }
-        self.wrap = Wrap { key: Some(key), segs, first };
+        Some(Wrap { key: Some(key), segs, first })
+    }
+
+    /// The wrapped rows of tab `ti`, if it is in a pane and they fit it as it is now.
+    fn wrap_of(&self, ti: usize) -> Option<&Wrap> {
+        let w = if self.active == Some(ti) {
+            &self.wrap
+        } else if self.split == Some(ti) {
+            &self.split_wrap
+        } else {
+            return None;
+        };
+        let k = w.key.as_ref()?;
+        let t = self.tabs.get(ti)?;
+        let b = t.buf()?;
+        (t.path()? == k.0 && b.edits == k.1 && b.folds == k.2).then_some(w)
     }
 
     /// True if the wrapped rows were laid out for the active file as it is now.
     fn wrap_fresh(&self) -> bool {
-        let Some(k) = &self.wrap.key else { return false };
-        self.active_tab()
-            .and_then(|t| Some((t.path()?, t.buf()?)))
-            .is_some_and(|(p, b)| k.0 == p && k.1 == b.edits && k.2 == b.folds)
+        self.active.is_some_and(|a| self.wrap_of(a).is_some())
+    }
+
+    /// Moves the focus to the other editor pane, if `ti` is the tab it shows.
+    fn focus_pane(&mut self, ti: usize) {
+        if self.split != Some(ti) {
+            return;
+        }
+        self.split = self.active;
+        self.active = Some(ti);
+        self.active_left = !self.active_left;
+        let b = self.code_bounds.get();
+        self.code_bounds.set(self.split_bounds.get());
+        self.split_bounds.set(b);
+        std::mem::swap(&mut self.wrap, &mut self.split_wrap);
+        self.hide_hover();
+        self.intel_close_completion();
+    }
+
+    /// Shows tab `i` in the focused pane (or focuses the pane already showing it).
+    fn show_tab(&mut self, i: usize) {
+        if self.split == Some(i) {
+            self.focus_pane(i);
+        } else {
+            self.active = Some(i);
+        }
+    }
+
+    /// One editor pane: the code (or a stand-in for a tab only the focused pane draws).
+    fn pane(&self, ti: usize, cx: &mut Context<Self>) -> AnyElement {
+        let body = match &self.tabs[ti].doc {
+            Doc::File { .. } => self.code_view(ti, cx),
+            Doc::Settings if self.active == Some(ti) => self.settings_view(cx),
+            Doc::Settings => div()
+                .id(("pane", ti))
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(rgba(TEXT_3))
+                .child("Settings")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.focus_pane(ti);
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(body)
+            .into_any_element()
     }
 
     /// The wrapped screen row showing display byte `d` of file row `row`.
@@ -1631,6 +1738,18 @@ impl Ki {
             Cmd::Shortcuts => self.open_settings(Some(settings::Cat::Shortcuts)),
             Cmd::Settings => self.open_settings(None),
             Cmd::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
+            Cmd::SplitEditor => {
+                if self.split.take().is_none() {
+                    match self.active {
+                        Some(a) if self.tabs.len() > 1 => {
+                            // The file stays focused on the right; its neighbour fills the left.
+                            self.split = Some(if a > 0 { a - 1 } else { a + 1 });
+                            self.active_left = false;
+                        }
+                        _ => self.status = Some("Open a second file to split the editor".into()),
+                    }
+                }
+            }
             Cmd::ToggleWordWrap => {
                 let on = self.wrapping();
                 self.change_setting(settings::Key::WordWrap, if on { 0. } else { 1. });
@@ -3839,7 +3958,7 @@ impl Ki {
                     .child(clip(t.title.clone()))
                     .when(t.dirty(), |d| d.child(div().flex_1()).child(dot()))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active = Some(i);
+                        this.show_tab(i);
                         cx.notify();
                     }))
                 }))
@@ -4807,6 +4926,7 @@ impl Ki {
                     .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
                     .hover(|s| s.bg(rgba(HOVER)))
                     .when(on, |d| d.bg(rgba(RAISED)))
+                    .when(self.split == Some(i), |d| d.bg(rgba(HOVER)))
                     .when(t.path().is_some(), |d| d.child(file_mark(&t.title, TEXT_3)))
                     .child(clip(t.title.clone()).max_w(u(200.)))
                     .child(
@@ -4847,7 +4967,7 @@ impl Ki {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if i < this.tabs.len() {
-                            this.active = Some(i);
+                            this.show_tab(i);
                             cx.notify();
                         }
                     }))
@@ -4896,16 +5016,17 @@ impl Ki {
             .into_any_element()
     }
 
-    fn code_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let tab = self.active_tab().unwrap();
-        let len = if self.wrap_fresh() {
-            self.wrap.segs.len()
-        } else {
-            tab.buf().map_or(0, |b| b.screen_len())
+    /// The code of tab `ti`; only the focused pane has a caret, cards and the find bar.
+    fn code_view(&self, ti: usize, cx: &mut Context<Self>) -> AnyElement {
+        let tab = &self.tabs[ti];
+        let focused = self.active == Some(ti);
+        let len = match self.wrap_of(ti) {
+            Some(w) => w.segs.len(),
+            None => tab.buf().map_or(0, |b| b.screen_len()),
         };
-        let bounds = self.code_bounds.clone();
+        let bounds = if focused { &self.code_bounds } else { &self.split_bounds }.clone();
         let (focus, view) = (self.focus.clone(), cx.entity());
-        let typing = !self.term_active();
+        let typing = !self.term_active() && focused;
         div()
             .relative()
             .flex_1()
@@ -4916,16 +5037,17 @@ impl Ki {
                 uniform_list(
                     "lines",
                     len,
-                    cx.processor(|this, screen: Range<usize>, window, cx| {
-                        let t = this.active_tab().unwrap();
-                        let b = t.buf().unwrap();
+                    cx.processor(move |this, screen: Range<usize>, window, cx| {
+                        let Some(t) = this.tabs.get(ti) else { return vec![] };
+                        let Some(b) = t.buf() else { return vec![] };
+                        let focused = this.active == Some(ti);
                         // Screen rows to file rows (folds hide some); `range` spans them.
                         // With word wrap a long line takes several screen rows: each draws
                         // the whole line shifted left by x0 and cut off at x1.
                         // (screen row, file row, display bytes s..e, x0, x1)
-                        let wrap = this.wrap_fresh();
+                        let wrap = this.wrap_of(ti);
                         let items: Vec<(usize, usize, usize, usize, f32, f32)> = screen
-                            .map(|i| match this.wrap.segs.get(i).filter(|_| wrap) {
+                            .map(|i| match wrap.and_then(|w| w.segs.get(i)) {
                                 Some(&(r, s, e, x0, x1)) => (i, r, s, e, x0, x1),
                                 None => (i, b.screen_to_row(i), 0, usize::MAX, 0., f32::INFINITY),
                             })
@@ -4933,10 +5055,10 @@ impl Ki {
                         let rows: Vec<usize> = items.iter().map(|it| it.1).collect();
                         let range = rows.first().map_or(0..0, |&f| f..rows[rows.len() - 1] + 1);
                         let (cw, gw) = (this.cw, this.gutter_w());
-                        let h = if wrap { px(0.) } else { t.hscroll };
+                        let h = if wrap.is_some() { px(0.) } else { t.hscroll };
                         let sel = b.sel();
                         // ponytail: finds every match on each paint; cache per edit if big files lag.
-                        let diags = this.row_diags(&range);
+                        let diags = this.row_diags(ti, &range);
                         let current_line = this.settings.on(settings::Key::CurrentLine);
                         let numbers = this.settings.on(settings::Key::LineNumbers);
                         let gutter_marks = this.settings.on(settings::Key::GitGutter);
@@ -4950,8 +5072,7 @@ impl Ki {
                                     .copied()
                                     .collect()
                             });
-                        let matches: Vec<(Pos, Pos)> = this
-                            .find_matches()
+                        let matches: Vec<(Pos, Pos)> = (if focused { this.find_matches() } else { vec![] })
                             .into_iter()
                             .filter(|(a, _)| range.contains(&a.row))
                             .collect();
@@ -5064,6 +5185,7 @@ impl Ki {
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
+                                                        this.focus_pane(ti);
                                                         if let Some(b) = this.buf_mut() {
                                                             b.unfold(ix);
                                                         }
@@ -5098,7 +5220,7 @@ impl Ki {
                                             .collect::<Vec<_>>(),
                                     )
                                     .when_some(
-                                        (on && here(l.dbyte(b.cur.col)))
+                                        (on && focused && here(l.dbyte(b.cur.col)))
                                             .then(|| this.completion_card(cx))
                                             .flatten(),
                                         |d, card| {
@@ -5114,7 +5236,7 @@ impl Ki {
                                         },
                                     )
                                     .when_some(
-                                        (on && here(l.dbyte(b.cur.col)))
+                                        (on && focused && here(l.dbyte(b.cur.col)))
                                             .then(|| this.signature_card(ix))
                                             .flatten(),
                                         |d, card| {
@@ -5134,7 +5256,7 @@ impl Ki {
                                     )
                                     .when_some(
                                         this.hover_card(ix, cx)
-                                            .filter(|(p, _)| here(l.dbyte(p.col))),
+                                            .filter(|(p, _)| focused && here(l.dbyte(p.col))),
                                         |d, (p, card)| {
                                         let x = caret(window, l).x(l.dbyte(p.col));
                                         d.child(
@@ -5155,7 +5277,7 @@ impl Ki {
                                                     .bg(rgba(TEXT_STRONG))
                                             }),
                                     )
-                                    .when(on && !b.readonly, |d| {
+                                    .when(on && focused && !b.readonly, |d| {
                                         d.child(
                                             div()
                                                 .absolute()
@@ -5233,6 +5355,7 @@ impl Ki {
                                                             MouseButton::Left,
                                                             cx.listener(move |this, _, _, cx| {
                                                                 cx.stop_propagation();
+                                                                this.focus_pane(ti);
                                                                 if let Some(b) = this.buf_mut() {
                                                                     b.toggle_fold(ix);
                                                                 }
@@ -5291,6 +5414,7 @@ impl Ki {
                                         MouseButton::Left,
                                         cx.listener(
                                             move |this, ev: &MouseDownEvent, window, cx| {
+                                                this.focus_pane(ti);
                                                 this.code_mouse_down(ix, ev, dx, window);
                                                 cx.notify();
                                             },
@@ -5298,7 +5422,8 @@ impl Ki {
                                     )
                                     .on_mouse_move(cx.listener(
                                         move |this, ev: &MouseMoveEvent, window, cx| {
-                                            if this.dragging {
+                                            if this.active != Some(ti) {
+                                            } else if this.dragging {
                                                 this.code_mouse_drag(ix, ev, dx, window);
                                                 cx.notify();
                                             } else if this.hover_move(ix, ev.position.x + dx, window)
@@ -5337,15 +5462,15 @@ impl Ki {
                     .id("code-hwheel")
                     .absolute()
                     .inset_0()
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                        if this.code_wheel(ev, window) {
+                    .on_scroll(cx.listener(move |this, ev: &ScrollEvent, window, cx| {
+                        if this.active == Some(ti) && this.code_wheel(ev, window) {
                             cx.stop_propagation();
                             cx.notify();
                         }
                     })),
             )
-            .when(self.find, |d| d.child(self.find_bar(cx)))
-            .when(self.field == Some(Field::Rename), |d| {
+            .when(self.find && focused, |d| d.child(self.find_bar(cx)))
+            .when(focused && self.field == Some(Field::Rename), |d| {
                 d.child(self.rename_bar(cx))
             })
             .into_any_element()
@@ -5791,10 +5916,20 @@ impl Ki {
     }
 
     fn main_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match self.active_tab().map(|t| &t.doc) {
-            Some(Doc::File { .. }) => self.code_view(cx),
-            Some(Doc::Settings) => self.settings_view(cx),
-            None => self.empty_state(),
+        let body = match (self.active, self.split) {
+            (Some(a), Some(s)) => {
+                let (l, r) = if self.active_left { (a, s) } else { (s, a) };
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(self.pane(l, cx))
+                    .child(div().w(px(1.)).flex_none().bg(rgba(LINE)))
+                    .child(self.pane(r, cx))
+                    .into_any_element()
+            }
+            (Some(a), None) => self.pane(a, cx),
+            _ => self.empty_state(),
         };
         div()
             .flex_1()

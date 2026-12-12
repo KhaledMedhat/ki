@@ -1212,8 +1212,8 @@ impl Ki {
 
     /// Problems of the open file on screen rows `range`: (from, to, severity, unused) in
     /// char columns.
-    pub(crate) fn row_diags(&self, range: &Range<usize>) -> Vec<(Pos, Pos, u8, bool)> {
-        let Some((path, b)) = self.active_tab().and_then(|t| Some((t.path()?, t.buf()?))) else {
+    pub(crate) fn row_diags(&self, ti: usize, range: &Range<usize>) -> Vec<(Pos, Pos, u8, bool)> {
+        let Some((path, b)) = self.tabs.get(ti).and_then(|t| Some((t.path()?, t.buf()?))) else {
             return vec![];
         };
         let col = |(l, c): (usize, usize)| {

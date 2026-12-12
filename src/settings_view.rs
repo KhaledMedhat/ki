@@ -19,7 +19,7 @@ impl Ki {
             .iter()
             .position(|t| matches!(t.doc, Doc::Settings))
         {
-            Some(i) => self.active = Some(i),
+            Some(i) => self.show_tab(i),
             None => self.push_tab("Settings".into(), Doc::Settings),
         }
         if let Some(c) = cat {
