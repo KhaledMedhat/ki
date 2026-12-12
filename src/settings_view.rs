@@ -289,6 +289,7 @@ impl Ki {
                 list = list.child(self.settings_row(i, *r, sel == Some(i), cx));
             }
             list.when(!searching && self.set_cat == Cat::Agents, |l| l.child(self.agent_cards(cx)))
+                .when(!searching && self.set_cat == Cat::Files, |l| l.child(self.workspace_card(cx)))
             .child(
                 div()
                     .px(u(12.))

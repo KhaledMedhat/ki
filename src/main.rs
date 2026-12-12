@@ -526,6 +526,7 @@ enum TreeAct {
     CopyRelPath,
     Reveal,
     Terminal,
+    RemoveFolder,
 }
 
 /// What a row of the Extensions panel is.
@@ -773,6 +774,8 @@ struct Ki {
     agent: AgentUi,
     /// Changes on disk under the project folder.
     watcher: Option<(notify::RecommendedWatcher, mpsc::Receiver<PathBuf>)>,
+    /// More folders in the tree beside `root` (a multi-folder workspace), kept in the session.
+    folders: Vec<PathBuf>,
     /// The find bar over the code, and what it holds.
     find: bool,
     find_query: String,
@@ -1012,7 +1015,7 @@ fn read_dir_sorted(dir: &Path, depth: usize) -> Vec<Entry> {
 }
 
 /// The tree read again from disk, with the same folders open.
-fn reread_tree(root: &Path, old: &[Entry]) -> Vec<Entry> {
+fn reread_tree(root: &Path, old: &[Entry], depth: usize) -> Vec<Entry> {
     let open: std::collections::HashSet<&Path> = old
         .iter()
         .filter(|e| e.expanded)
@@ -1035,7 +1038,7 @@ fn reread_tree(root: &Path, old: &[Entry]) -> Vec<Entry> {
         }
     }
     let mut out = vec![];
-    build(root, 0, &open, &mut out);
+    build(root, depth, &open, &mut out);
     out
 }
 
@@ -1364,6 +1367,7 @@ impl Ki {
             term_drag: None,
             sidebar_w: SIDEBAR_W,
             watcher,
+            folders: vec![],
             find: false,
             find_query: String::new(),
             find_with: String::new(),
@@ -1405,6 +1409,69 @@ impl Ki {
         self.settings.load_project(&root);
         remember_folder(&root);
         self.root = root;
+        self.folders.clear();
+        self.restore_session();
+    }
+
+    /// The project folder, then any added ones.
+    fn roots(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.root).chain(&self.folders)
+    }
+
+    fn is_root(&self, p: &Path) -> bool {
+        self.roots().any(|r| r == p)
+    }
+
+    /// The tree read again, folders kept open. With added folders each folder is a top row.
+    fn tree_build(&self) -> Vec<Entry> {
+        if self.folders.is_empty() {
+            return reread_tree(&self.root, &self.entries, 0);
+        }
+        let mut out = vec![];
+        for r in self.roots() {
+            let open = self.entries.iter().find(|e| e.depth == 0 && e.path == *r).is_none_or(|e| e.expanded);
+            let name = r.file_name().unwrap_or(r.as_os_str()).to_string_lossy().into_owned();
+            out.push(Entry { path: r.clone(), name: name.into(), depth: 0, is_dir: true, expanded: open });
+            if open {
+                out.extend(reread_tree(r, &self.entries, 1));
+            }
+        }
+        out
+    }
+
+    /// Files for Go to file and Search: the project's relative, added folders' absolute.
+    fn walk_all(&self) -> Vec<String> {
+        let mut v = walk(&self.root);
+        for f in &self.folders {
+            v.extend(walk(f).into_iter().map(|r| f.join(r).to_string_lossy().replace('\\', "/")));
+        }
+        v
+    }
+
+    fn add_folder(&mut self, p: PathBuf) {
+        if !p.is_dir() || self.is_root(&p) {
+            return;
+        }
+        if let Some((w, _)) = &mut self.watcher {
+            use notify::Watcher;
+            let _ = w.watch(&p, notify::RecursiveMode::Recursive);
+        }
+        self.folders.push(p);
+        self.tree_refresh();
+        self.files.clear();
+    }
+
+    fn remove_folder(&mut self, p: &Path) {
+        let Some(i) = self.folders.iter().position(|f| f == p) else {
+            return;
+        };
+        self.folders.remove(i);
+        if let Some((w, _)) = &mut self.watcher {
+            use notify::Watcher;
+            let _ = w.unwatch(p);
+        }
+        self.tree_refresh();
+        self.files.clear();
     }
 
     /// Git colour of a tree row: a file's own status letter, or a dot for a folder
@@ -1470,7 +1537,8 @@ impl Ki {
 
     /// Files changed on disk: refresh the tree, git and open tabs. True if anything did.
     fn on_disk_change(&mut self, paths: &[PathBuf]) -> bool {
-        let rel = |p: &PathBuf| p.strip_prefix(&self.root).map(Path::to_path_buf).ok();
+        let roots: Vec<PathBuf> = self.roots().cloned().collect();
+        let rel = |p: &PathBuf| roots.iter().find_map(|r| p.strip_prefix(r).ok()).map(Path::to_path_buf);
         let in_git = |r: &Path| {
             r.components()
                 .next()
@@ -1490,9 +1558,9 @@ impl Ki {
         if !files {
             return git;
         }
-        self.entries = reread_tree(&self.root, &self.entries);
+        self.entries = self.tree_build();
         if !self.files.is_empty() {
-            self.files = walk(&self.root); // Go to file reads this list while open
+            self.files = self.walk_all(); // Go to file reads this list while open
         }
         for t in &mut self.tabs {
             let Doc::File { path, buf } = &mut t.doc else {
@@ -1541,10 +1609,10 @@ impl Ki {
     }
 
     fn tree_refresh(&mut self) {
-        self.entries = reread_tree(&self.root, &self.entries);
+        self.entries = self.tree_build();
         self.git = git::status(&self.root);
         if !self.files.is_empty() {
-            self.files = walk(&self.root);
+            self.files = self.walk_all();
         }
     }
 
@@ -1572,6 +1640,12 @@ impl Ki {
     fn tree_act(&mut self, act: TreeAct, target: Option<PathBuf>, cx: &mut Context<Self>) {
         self.tree_menu = None;
         let t = target.as_deref();
+        // A workspace folder itself is never cut, renamed or deleted from the tree.
+        if t.is_some_and(|p| self.is_root(p))
+            && matches!(act, TreeAct::Cut | TreeAct::Copy | TreeAct::Duplicate | TreeAct::Rename | TreeAct::Delete)
+        {
+            return;
+        }
         let done = |r: Result<PathBuf, String>, this: &mut Self| -> Option<PathBuf> {
             match r {
                 Ok(p) => Some(p),
@@ -1665,6 +1739,11 @@ impl Ki {
                     spawn_free(Command::new(file_manager()).arg(self.tree_dir(Some(&p))));
                 }
             }
+            TreeAct::RemoveFolder => {
+                if let Some(p) = t {
+                    self.remove_folder(p);
+                }
+            }
             TreeAct::Terminal => {
                 let dir = self.tree_dir(t);
                 self.term_new(cx);
@@ -1717,6 +1796,7 @@ impl Ki {
     /// Moves a dragged row (or copies files dropped from outside) into the folder at `target`.
     fn tree_drop(&mut self, from: &[PathBuf], target: Option<&Path>, copy: bool) {
         let dir = self.tree_dir(target);
+        let from: Vec<&PathBuf> = from.iter().filter(|f| !self.is_root(f)).collect();
         for f in from {
             let r = if copy { files::copy_into(f, &dir) } else { files::move_into(f, &dir) };
             match r {
@@ -1885,6 +1965,9 @@ impl Ki {
             self.active = active;
         }
         self.show_sidebar = s.sidebar;
+        for f in s.folders {
+            self.add_folder(f);
+        }
         self.reveal_cursor();
     }
 
@@ -1907,6 +1990,7 @@ impl Ki {
                     .then(|| self.tabs[..a].iter().filter(|t| t.path().is_some()).count())
             }),
             sidebar: self.show_sidebar,
+            folders: self.folders.clone(),
         };
         let json = s.to_json();
         if json != self.session_saved {
@@ -2683,6 +2767,26 @@ impl Ki {
             Cmd::CargoRun => self.term_run("cargo run", cx),
             Cmd::Reveal => {
                 spawn_free(Command::new(file_manager()).arg(&self.root));
+            }
+            Cmd::AddFolder => {
+                let rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: true,
+                    prompt: Some("Add to workspace".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            for p in paths {
+                                this.add_folder(p);
+                            }
+                            this.show_sidebar = true;
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Cmd::OpenFolder => self.guard_unsaved(None, window, cx, |_, _, cx| {
                 let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -3986,7 +4090,7 @@ impl Ki {
                     return;
                 }
                 if self.files.is_empty() {
-                    self.files = walk(&self.root);
+                    self.files = self.walk_all();
                 }
                 // ponytail: searches on the UI thread; fine up to MAX_FILES, move to a task if it lags.
                 self.hits = Some(search_files(&self.root, &self.files, &self.query));
@@ -4152,7 +4256,7 @@ impl Ki {
     /// Go to file, or the command palette when `prefix` is ">".
     fn open_quick_open(&mut self, prefix: &str) {
         if self.files.is_empty() {
-            self.files = walk(&self.root);
+            self.files = self.walk_all();
         }
         self.popover = Popover::QuickOpen {
             query: prefix.into(),
@@ -5118,6 +5222,9 @@ impl Ki {
                                             cx.notify();
                                         })
                                     })
+                                    .when(e.depth == 0 && !this.folders.is_empty(), |d| {
+                                        d.font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG))
+                                    })
                                     .child(lead)
                                     .child(clip(e.name.clone()))
                                     .child(div().flex_1())
@@ -5209,9 +5316,11 @@ impl Ki {
         } else {
             "Open containing folder"
         };
-        let on_item = target.is_some();
+        let root = target.as_ref().is_some_and(|p| self.is_root(p));
+        let added = target.as_ref().is_some_and(|p| self.folders.contains(p));
+        let on_item = target.is_some() && !root;
         let paste = self.tree_clip.is_some();
-        let items: Vec<Option<(TreeAct, &str, &str, bool)>> = vec![
+        let mut items: Vec<Option<(TreeAct, &str, &str, bool)>> = vec![
             Some((TreeAct::NewFile, "New file…", "", true)),
             Some((TreeAct::NewFolder, "New folder…", "", true)),
             None,
@@ -5228,6 +5337,9 @@ impl Ki {
             Some((TreeAct::Reveal, reveal, "", true)),
             Some((TreeAct::Terminal, "Open in terminal", "", true)),
         ];
+        if added {
+            items.extend([None, Some((TreeAct::RemoveFolder, "Remove folder from workspace", "", true))]);
+        }
         deferred(
             anchored().position(at).snap_to_window().child(
                 Self::popover_card()
@@ -8469,6 +8581,59 @@ impl Ki {
     }
 
     /// Settings, Agents: each agent's state, its default model and how to get it.
+    /// Settings, Files and git: the folders in this workspace, with Add and Remove.
+    pub(crate) fn workspace_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let roots: Vec<PathBuf> = self.roots().cloned().collect();
+        div()
+            .mx(u(12.))
+            .mt(u(14.))
+            .p(u(14.))
+            .flex()
+            .flex_col()
+            .gap(u(8.))
+            .rounded(u(R_ROW))
+            .border_1()
+            .border_color(rgba(LINE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child("Workspace folders"))
+                    .child(pill_button("ws-add", "Add folder…", false).h(u(26.)).on_click(cx.listener(|this, _, window, cx| {
+                        this.run(Cmd::AddFolder, window, cx);
+                        cx.notify();
+                    }))),
+            )
+            .child(
+                div()
+                    .text_size(u(SMALL_SIZE))
+                    .text_color(rgba(TEXT_3))
+                    .child("Shown together in the file tree, Go to file and Search. Kept for this project."),
+            )
+            .children(roots.into_iter().enumerate().map(|(i, r)| {
+                div()
+                    .id(("ws-folder", i))
+                    .h(u(30.))
+                    .flex()
+                    .items_center()
+                    .gap(u(8.))
+                    .text_size(u(SMALL_SIZE))
+                    .child(icon("folder", TEXT_2))
+                    .child(div().flex_1().min_w_0().text_color(rgba(TEXT)).child(clip_path(r.display().to_string())))
+                    .child(if i == 0 {
+                        div().text_color(rgba(TEXT_3)).child("Project").into_any_element()
+                    } else {
+                        pill_button(("ws-remove", i), "Remove", false)
+                            .h(u(24.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_folder(&r);
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    })
+            }))
+    }
+
     pub(crate) fn agent_cards(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div().flex().flex_col().gap(u(8.)).pt(u(14.)).children(agent::PROVIDERS.into_iter().map(|p| {
             let found = p.find();
@@ -9550,7 +9715,7 @@ mod tests {
         let mut e = read_dir_sorted(&root, 0);
         let src = e.iter().position(|x| &*x.name == "src").unwrap();
         toggle_dir(&mut e, src);
-        let again = reread_tree(&root, &e);
+        let again = reread_tree(&root, &e, 0);
         assert_eq!(
             again
                 .iter()

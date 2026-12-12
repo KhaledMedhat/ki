@@ -12,6 +12,8 @@ pub struct Session {
     pub tabs: Vec<(PathBuf, usize, usize)>,
     pub active: Option<usize>,
     pub sidebar: bool,
+    /// More folders shown in the tree beside the project (a multi-folder workspace).
+    pub folders: Vec<PathBuf>,
 }
 
 fn file(root: &Path) -> PathBuf {
@@ -29,7 +31,7 @@ impl Session {
             .iter()
             .map(|(p, r, c)| json!({ "path": p, "row": r, "col": c }))
             .collect();
-        json!({ "tabs": tabs, "active": self.active, "sidebar": self.sidebar }).to_string()
+        json!({ "tabs": tabs, "active": self.active, "sidebar": self.sidebar, "folders": self.folders }).to_string()
     }
 
     pub fn parse(text: &str) -> Option<Self> {
@@ -49,6 +51,10 @@ impl Session {
                 .collect(),
             active: v["active"].as_u64().map(|a| a as usize),
             sidebar: v["sidebar"].as_bool().unwrap_or(true),
+            folders: v["folders"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|f| Some(PathBuf::from(f.as_str()?))).collect())
+                .unwrap_or_default(),
         })
     }
 
@@ -76,6 +82,7 @@ mod tests {
             tabs: vec![(PathBuf::from(r"C:\p\a.rs"), 3, 7)],
             active: Some(0),
             sidebar: false,
+            folders: vec![PathBuf::from(r"D:\other")],
         };
         assert_eq!(Session::parse(&s.to_json()), Some(s));
         assert_eq!(Session::parse("nope"), None);
