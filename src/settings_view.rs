@@ -288,7 +288,8 @@ impl Ki {
                 }
                 list = list.child(self.settings_row(i, *r, sel == Some(i), cx));
             }
-            list.when(!searching && self.set_cat == Cat::Agents, |l| l.child(self.agent_cards(cx)))
+            let h = self.sh("settings-list");
+            let list = list.track_scroll(&h).when(!searching && self.set_cat == Cat::Agents, |l| l.child(self.agent_cards(cx)))
                 .when(!searching && self.set_cat == Cat::Files, |l| l.child(self.workspace_card(cx)))
             .child(
                 div()
@@ -309,8 +310,8 @@ impl Ki {
                         this.run(Cmd::ProjectSettings, window, cx);
                         cx.notify();
                     }))),
-            )
-            .into_any_element()
+            );
+            self.smooth("settings-list", h, list, cx).into_any_element()
         };
         div()
             .flex_1()

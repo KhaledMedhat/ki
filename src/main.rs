@@ -20,6 +20,7 @@ mod syntax;
 mod terminal;
 mod theme;
 
+use std::cell::RefCell;
 use std::time::Instant;
 use serde_json::json;
 use std::{
@@ -912,6 +913,10 @@ struct Ki {
     /// its own fields here are unused until the focus moves away.
     panes: Vec<Pane>,
     focus_at: usize,
+    /// Eased wheel scrolls under way: (list, its handle, where it is going).
+    smooth: Vec<(SharedString, ScrollHandle, Pixels)>,
+    scrolls: RefCell<HashMap<&'static str, ScrollHandle>>,
+    tree_scroll: UniformListScrollHandle,
     /// Started without a folder: the start page shows, `root` is only home.
     no_folder: bool,
     /// The Open editors list is unfolded.
@@ -1438,6 +1443,9 @@ impl Ki {
             reveal_wrap: false,
             panes: vec![],
             focus_at: 0,
+            smooth: vec![],
+            scrolls: RefCell::default(),
+            tree_scroll: UniformListScrollHandle::new(),
             open_eds: false,
             logo: None,
             ctx_menu: None,
@@ -5076,6 +5084,60 @@ impl Ki {
         true
     }
 
+    // ---------- smooth scrolling ----------
+
+    /// A scroll handle kept by name, for a list that needs one only to scroll smoothly.
+    fn sh(&self, key: &'static str) -> ScrollHandle {
+        self.scrolls.borrow_mut().entry(key).or_insert_with(ScrollHandle::new).clone()
+    }
+
+    /// `list` (scrolled through `handle`) with mouse-wheel steps eased instead of jumping.
+    fn smooth(&self, key: &'static str, handle: ScrollHandle, list: impl IntoElement, cx: &mut Context<Self>) -> Div {
+        div().relative().flex_1().min_h_0().min_w_0().flex().flex_col().child(list).child(
+            div()
+                .id(SharedString::from(format!("smooth-{key}")))
+                .absolute()
+                .inset_0()
+                .on_scroll(cx.listener(move |this, ev: &ScrollEvent, window, cx| {
+                    if this.smooth_wheel(key.into(), &handle, ev, window) {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                })),
+        )
+    }
+
+    /// Starts (or extends) an eased scroll for a mouse wheel step. Trackpads and Shift
+    /// (sideways) are left to GPUI: they already move smoothly.
+    fn smooth_wheel(&mut self, key: SharedString, handle: &ScrollHandle, ev: &ScrollEvent, window: &mut Window) -> bool {
+        let gpui::ScrollDelta::Lines(l) = ev.delta else { return false };
+        let max = handle.max_offset().y;
+        if ev.modifiers.shift || l.y == 0. || max <= px(0.) {
+            return false;
+        }
+        let from = self.smooth.iter().find(|s| s.0 == key).map_or(handle.offset().y, |s| s.2);
+        let to = (from + window.line_height() * l.y).max(-max).min(px(0.));
+        match self.smooth.iter_mut().find(|s| s.0 == key) {
+            Some(s) => s.2 = to,
+            None => self.smooth.push((key, handle.clone(), to)),
+        }
+        window.request_animation_frame();
+        true
+    }
+
+    /// One frame of every eased scroll. True while any is still moving.
+    fn smooth_step(&mut self) -> bool {
+        self.smooth.retain(|(_, h, to)| {
+            let cur = h.offset();
+            let to = (*to).max(-h.max_offset().y).min(px(0.));
+            let next = cur.y + (to - cur.y) * 0.3;
+            let done = (to - next).abs() < px(0.5);
+            h.set_offset(point(cur.x, if done { to } else { next }));
+            !done
+        });
+        !self.smooth.is_empty()
+    }
+
     // ---------- sidebar ----------
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5456,6 +5518,7 @@ impl Ki {
             .child(
                 div()
                     .id("tree-area")
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -5599,7 +5662,17 @@ impl Ki {
                             .collect()
                     }),
                 )
-                .flex_1()),
+                .track_scroll(&self.tree_scroll)
+                .flex_1())
+                .child({
+                    let h = self.tree_scroll.0.borrow().base_handle.clone();
+                    div().id("tree-smooth").absolute().inset_0().on_scroll(cx.listener(move |this, ev: &ScrollEvent, window, cx| {
+                        if this.smooth_wheel("tree".into(), &h, ev, window) {
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                }),
             )
             .children(self.tree_menu.clone().map(|(target, at)| self.tree_menu_card(target, at, cx)))
     }
@@ -6252,14 +6325,17 @@ impl Ki {
                 .child(summary),
         )
         .child(
-            div()
+            {
+            let h = self.sh("search-results");
+            self.smooth("search-results", h.clone(), div()
                 .id("search-results")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .children(rows),
+                .children(rows).track_scroll(&h), cx)
+        },
         )
     }
 
@@ -6485,7 +6561,9 @@ impl Ki {
             ),
         )
         .child(
-            div()
+            {
+            let h = self.sh("git-list");
+            self.smooth("git-list", h.clone(), div()
                 .id("git-list")
                 .flex_1()
                 .min_h_0()
@@ -6536,7 +6614,8 @@ impl Ki {
                             .text_color(rgba(TEXT_3))
                             .child("No changes. Everything is committed."),
                     )
-                }),
+                }).track_scroll(&h), cx)
+        },
         )
     }
 
@@ -6806,6 +6885,8 @@ impl Ki {
         if !any {
             list = list.child(div().px(u(10.)).py(u(12.)).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)).child("No extensions match"));
         }
+        let h = self.sh("ext-list");
+        let list = self.smooth("ext-list", h.clone(), list.track_scroll(&h), cx);
         d.child(div().px(u(2.)).pt(u(4.)).pb(u(4.)).child(self.text_field("ext-search", Field::ExtQuery, "Search extensions", cx)))
             .child(list)
     }
@@ -6902,7 +6983,9 @@ impl Ki {
             Ext::Debugpy => ".py".into(),
             _ => String::new(),
         };
-        div()
+        {
+            let h = self.sh("ext-page");
+            self.smooth("ext-page", h.clone(), div()
             .id("ext-page")
             .flex_1()
             .min_h_0()
@@ -6964,7 +7047,8 @@ impl Ki {
                             .child(fact("Runs", "On this computer only. KI hosts nothing.".into())),
                     ),
             )
-            .into_any_element()
+            .track_scroll(&h), cx).into_any_element()
+        }
     }
 
     fn profile_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
@@ -8006,6 +8090,12 @@ impl Ki {
                         if this.active == Some(ti) && this.code_wheel(ev, window) {
                             cx.stop_propagation();
                             cx.notify();
+                            return;
+                        }
+                        let Some(h) = this.tabs.get(ti).map(|t| t.scroll.0.borrow().base_handle.clone()) else { return };
+                        if this.smooth_wheel(format!("code{ti}").into(), &h, ev, window) {
+                            cx.stop_propagation();
+                            cx.notify();
                         }
                     })),
             )
@@ -8665,7 +8755,9 @@ impl Ki {
             .collect();
         let out_start = s.output.len().saturating_sub(300);
         d.child(
-            div()
+            {
+            let h = self.sh("debug-body");
+            self.smooth("debug-body", h.clone(), div()
                 .id("debug-body")
                 .flex_1()
                 .min_h_0()
@@ -8685,7 +8777,8 @@ impl Ki {
                             .text_color(rgba(TEXT_2))
                             .children(s.output[out_start..].iter().map(|l| div().child(l.clone()))),
                     )
-                }),
+                }).track_scroll(&h), cx)
+        },
         )
     }
 
@@ -9285,7 +9378,7 @@ impl Ki {
             }
             Some(c) => {
                 let p = c.provider;
-                div()
+                self.smooth("agent-log", c.scroll.clone(), div()
                     .id("agent-log")
                     .flex_1()
                     .min_h_0()
@@ -9309,7 +9402,7 @@ impl Ki {
                                 .child("Working…"),
                         )
                     })
-                    .into_any_element()
+                    , cx).into_any_element()
             }
         };
         // Files the agent changed: one quiet line above the composer, opened on demand.
@@ -10287,6 +10380,9 @@ impl EntityInputHandler for Ki {
 
 impl Render for Ki {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.smooth_step() {
+            window.request_animation_frame();
+        }
         let ts = window.text_system();
         let code_font = ts.resolve_font(&font(CODE_FONT));
         self.cw = ts
