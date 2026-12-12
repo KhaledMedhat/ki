@@ -39,7 +39,7 @@ use gpui::{
     Pixels, Point, PromptLevel, ScrollEvent, ScrollHandle, ScrollStrategy, ShapedLine,
     SharedString, Stateful, StyledText, Svg, TextRun, TitlebarOptions, UTF16Selection,
     UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, anchored,
-    canvas, deferred, div, font, img, point, prelude::*, px, rgba, size, svg, uniform_list,
+    canvas, deferred, div, font, img, point, prelude::*, px, size, svg, uniform_list,
 };
 use gpui_platform::application;
 use keymap::{COMMANDS, Cmd, Keymap};
@@ -333,7 +333,7 @@ fn pill_button(id: impl Into<ElementId>, label: impl Into<SharedString>, on: boo
         .text_size(u(SMALL_SIZE))
         .font_weight(FontWeight::SEMIBOLD)
         .bg(rgba(if on { 0x2a6fc0ff } else { RAISED }))
-        .text_color(rgba(if on { TEXT_STRONG } else { TEXT_3 }))
+        .text_color(rgba(if on { ON_ACCENT } else { TEXT_3 }))
         .when(on, |d| d.cursor_pointer().hover(|s| s.bg(rgba(0x3580d6ff))))
         .child(label.into())
 }

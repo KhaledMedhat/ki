@@ -1,9 +1,69 @@
 //! Design tokens. Colours are 0xRRGGBBAA (use `rgba()`), sizes go through `u()` so Ctrl +/- zooms everything.
 //! Spec: design/ki-ui-v2.src.html (same names). Colours from Cursor Dark, layout and popovers after T3 Code.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use gpui::{Pixels, px};
+
+static LIGHT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_light(on: bool) {
+    LIGHT.store(on, Ordering::Relaxed);
+}
+
+pub fn is_light() -> bool {
+    LIGHT.load(Ordering::Relaxed)
+}
+
+/// A colour for drawing. The tokens below are the dark theme; in the light theme each is
+/// swapped for its partner here, and white overlays become black ones, so the rest of KI
+/// never needs to know which theme is on.
+pub fn rgba(c: u32) -> gpui::Rgba {
+    gpui::rgba(if is_light() { light(c) } else { c })
+}
+
+fn light(c: u32) -> u32 {
+    match c {
+        CANVAS => 0xf3f3f4ff,
+        CARD => 0xfbfbfbff,
+        RAISED => 0xe8e8ebff,
+        OVERLAY => 0xffffffff,
+        SCRIM => 0x00000033,
+        TEXT => 0x2b2b30ff,
+        TEXT_STRONG => 0x111114ff,
+        TEXT_2 => 0x5c5c66ff,
+        TEXT_3 => 0x70707aff,
+        GUTTER => 0x9a9aa2ff,
+        CODE => 0x2e2e34ff, // also the terminal's default text
+        CODE_SELECT => 0x5b729938,
+        FOCUS => 0x5b7299ff,
+        FIND_MATCH => 0xe2b04a55,
+        FIND_CURRENT => 0xd99a2a80,
+        GIT_ADDED => 0x3f8f4fff,
+        GIT_MODIFIED => 0xa8761aff,
+        GIT_DELETED => 0xc94a40ff,
+        DIFF_DEL => 0xc94a401f,
+        DIFF_ADD => 0x3f8f4f1f,
+        DEBUG_LINE => 0xd99a2a33,
+        DIAG_ERROR => 0xd23b3bff,
+        DIAG_WARN => 0x9a7d1aff,
+        DIAG_FADE => 0xfbfbfb8c,
+        SYN_KEYWORD => 0x1d7f72ff,
+        SYN_STRING => 0xa23c99ff,
+        SYN_FUNCTION => 0xa8571cff,
+        SYN_NUMBER => 0x8a6414ff,
+        SYN_SELF => 0x5b48c2ff,
+        SYN_COMMENT => 0x8a8a90ff,
+        0x0b0b0bff => 0xffffffff, // the git badge's number, on the accent
+        // terminal colours that vanish on white
+        0xccccccff => 0x555555ff,
+        0xe5e510ff => 0x8f7f00ff,
+        0xf5f543ff => 0x7f7000ff,
+        // white overlays (lines, hover, selection) become black ones
+        c if c >> 8 == 0xffffff => c & 0xff,
+        c => c,
+    }
+}
 
 // Surfaces
 pub const CANVAS: u32 = 0x141414ff; // window, sidebar
@@ -30,6 +90,8 @@ pub const CODE_SELECT: u32 = 0x8fa3c440;
 pub const CODE: u32 = 0xd6d6ddff;
 
 // Accent and states
+/// Text on a coloured button: white in both themes.
+pub const ON_ACCENT: u32 = 0xfffffeff;
 pub const FOCUS: u32 = 0x8fa3c4ff; // Steel: KI's accent // focus ring, fuzzy-match letters
 pub const CLOSE_HOVER: u32 = 0xe81123ff;
 // Source control letters (VS Code's)
@@ -126,4 +188,17 @@ pub fn layout_key() -> u32 {
 /// A design size in pixels at the current zoom.
 pub fn u(v: f32) -> Pixels {
     px(v * zoom() as f32 / 100.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_theme_swaps_tokens_and_overlays() {
+        assert_eq!(light(CANVAS), 0xf3f3f4ff);
+        assert_eq!(light(HOVER), 0x0000000d); // white overlay -> black overlay
+        assert_eq!(light(ON_ACCENT), ON_ACCENT); // stays white on buttons
+        assert_eq!(light(CLOSE_HOVER), CLOSE_HOVER);
+    }
 }

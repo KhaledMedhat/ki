@@ -87,6 +87,15 @@ impl Ki {
                 }
             }
             Key::Zoom => set_zoom(s.get(Key::Zoom) as u32),
+            Key::Theme => {
+                set_light(s.get(Key::Theme) == 1.);
+                // Syntax colours are baked into each line: redo them.
+                for t in &mut self.tabs {
+                    if let Doc::File { buf, .. } = &mut t.doc {
+                        buf.relayout();
+                    }
+                }
+            }
             Key::AutoClose => editor::set_auto_close(s.on(Key::AutoClose)),
             Key::SidebarWidth => self.sidebar_w = s.get(Key::SidebarWidth),
             _ => {}

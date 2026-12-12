@@ -3,7 +3,8 @@
 
 use std::{ops::Range, path::Path};
 
-use gpui::{FontStyle, HighlightStyle, SharedString, rgba};
+use gpui::{FontStyle, HighlightStyle, SharedString};
+use crate::theme::rgba;
 
 use crate::{
     syntax::{self, Kind},
