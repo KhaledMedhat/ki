@@ -1,3 +1,5 @@
+// Release builds are a window app: no console window opens with KI.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![allow(linker_messages)] // tree-sitter grammars make the MSVC linker chatty
 mod caret;
 mod editor;

@@ -337,7 +337,7 @@ fn node() -> Result<PathBuf, String> {
 /// java.exe 21 or newer: on PATH, else KI's own Temurin runtime.
 fn java() -> Result<PathBuf, String> {
     if let Some(p) = which(&exe("java")) {
-        let out = Command::new(&p).arg("-version").output();
+        let out = quiet(Command::new(&p).arg("-version")).output();
         let text = out.map(|o| String::from_utf8_lossy(&o.stderr).into_owned());
         if text.is_ok_and(|t| java_major(&t) >= 21) {
             return Ok(p);
@@ -409,13 +409,18 @@ fn system(name: &str) -> PathBuf {
     }
 }
 
-fn run(cmd: &mut Command) -> Result<(), String> {
+/// No console window for `cmd` (KI has none of its own to share).
+fn quiet(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // no console window
+        cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.output().map_err(|e| e.to_string())?;
+    cmd
+}
+
+fn run(cmd: &mut Command) -> Result<(), String> {
+    let out = quiet(cmd).output().map_err(|e| e.to_string())?;
     if out.status.success() {
         return Ok(());
     }
@@ -437,8 +442,7 @@ pub(crate) fn fetch(url: &str, to: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn fetch_text(url: &str) -> Result<String, String> {
-    let out = Command::new(system("curl"))
-        .args(["-fsSL", url])
+    let out = quiet(Command::new(system("curl")).args(["-fsSL", url]))
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
