@@ -7,12 +7,14 @@ mod intel;
 mod keymap;
 mod lsp;
 mod servers;
+mod session;
 mod settings;
 mod settings_view;
 mod syntax;
 mod terminal;
 mod theme;
 
+use std::time::Instant;
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -653,6 +655,10 @@ struct Ki {
     shells: Vec<terminal::Kind>,
     term_menu: bool,
     next_shell: Option<terminal::Kind>,
+    /// Per unsaved file, its edit count and since when, for auto save.
+    edited_at: HashMap<PathBuf, (u64, Instant)>,
+    /// The session as last written, to write only on change.
+    session_saved: String,
 }
 
 /// A terminal tab that is not showing.
@@ -1007,6 +1013,9 @@ impl Ki {
                     .timer(Duration::from_millis(250))
                     .await;
                 let Ok(()) = this.update(cx, |this, cx| {
+                    if this.auto_save_tick() {
+                        cx.notify();
+                    }
                     let Some((_, rx)) = &this.watcher else { return };
                     let paths: Vec<PathBuf> = rx.try_iter().collect();
                     if !paths.is_empty()
@@ -1086,8 +1095,11 @@ impl Ki {
             shells: terminal::available(),
             term_menu: false,
             next_shell: None,
+            session_saved: String::new(),
+            edited_at: HashMap::new(),
         };
         ki.apply_all_settings();
+        ki.restore_session();
         ki
     }
 
@@ -1235,6 +1247,92 @@ impl Ki {
             .into();
         let buf = Buffer::load(&path);
         self.push_tab(title, Doc::File { path, buf });
+    }
+
+    /// Auto save: writes files left unchanged for a second. True if any was saved.
+    fn auto_save_tick(&mut self) -> bool {
+        if !self.settings.on(settings::Key::AutoSave) {
+            self.edited_at.clear();
+            return false;
+        }
+        let mut due = vec![];
+        let mut seen = HashMap::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            let (Some(p), Some(b)) = (t.path(), t.buf()) else {
+                continue;
+            };
+            if !b.dirty() || b.readonly {
+                continue;
+            }
+            let since = match self.edited_at.get(p) {
+                Some(&(e, at)) if e == b.edits => at,
+                _ => Instant::now(),
+            };
+            if since.elapsed() >= Duration::from_secs(1) {
+                due.push(i);
+            } else {
+                seen.insert(p.to_path_buf(), (b.edits, since));
+            }
+        }
+        self.edited_at = seen;
+        for &i in &due {
+            self.write_tab(i);
+        }
+        !due.is_empty()
+    }
+
+    /// Reopens what was open in this project last time (files that still exist).
+    fn restore_session(&mut self) {
+        let Some(s) = session::Session::load(&self.root) else {
+            return;
+        };
+        let mut active = None;
+        for (i, (path, row, col)) in s.tabs.into_iter().enumerate() {
+            if !path.is_file() {
+                continue;
+            }
+            self.open(path);
+            if let Some(b) = self.buf_mut() {
+                let row = row.min(b.lines.len() - 1);
+                let col = col.min(b.lines[row].len());
+                b.move_to(Pos::new(row, col), false);
+            }
+            if s.active == Some(i) {
+                active = self.active;
+            }
+        }
+        if active.is_some() {
+            self.active = active;
+        }
+        self.show_sidebar = s.sidebar;
+        self.reveal_cursor();
+    }
+
+    /// Writes the session when it changed.
+    // ponytail: checked every frame and written on each change (cursor moves too); a few
+    // hundred bytes, so cheap; debounce if it ever shows up in a profile.
+    fn save_session(&mut self) {
+        let s = session::Session {
+            tabs: self
+                .tabs
+                .iter()
+                .filter_map(|t| {
+                    let (p, b) = (t.path()?, t.buf()?);
+                    Some((p.to_path_buf(), b.cur.row, b.cur.col))
+                })
+                .collect(),
+            active: self.active.and_then(|a| {
+                // index among file tabs only (Settings isn't saved)
+                (self.tabs.get(a)?.path().is_some())
+                    .then(|| self.tabs[..a].iter().filter(|t| t.path().is_some()).count())
+            }),
+            sidebar: self.show_sidebar,
+        };
+        let json = s.to_json();
+        if json != self.session_saved {
+            session::Session::save(&self.root, &json);
+            self.session_saved = json;
+        }
     }
 
     /// Width of the gutter: line numbers, or just room for git marks.
@@ -6054,6 +6152,7 @@ impl Render for Ki {
         }
         self.ensure_lsp(cx);
         self.refresh_marks();
+        self.save_session();
         div()
             .track_focus(&self.focus)
             .key_context("Ki")
