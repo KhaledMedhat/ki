@@ -201,6 +201,9 @@ pub struct Buffer {
     pub edits: u64,
     /// Folded regions: (header row, last hidden row), sorted, never nested.
     pub folds: Vec<(usize, usize)>,
+    /// Line moves since the owner last looked: (first row, last row, delta) per edit.
+    /// Rows after `last` moved by `delta`; rows strictly inside the range were removed.
+    pub shifts: Vec<(usize, usize, isize)>,
     /// More carets besides `cur`: (caret, anchor) each.
     pub extra: Vec<(Pos, Pos)>,
     /// Inside `each`: edits are logged so other carets can follow, and only the first
@@ -294,6 +297,7 @@ impl Buffer {
             saved_id: 0,
             edits: 0,
             folds: vec![],
+            shifts: vec![],
             extra: vec![],
             in_each: false,
             no_snapshot: false,
@@ -970,6 +974,7 @@ impl Buffer {
         // Folds before the edit stay, ones after it move, ones it touches open.
         let delta = parts.len() as isize - (b.row - a.row + 1) as isize;
         if delta != 0 || a.row != b.row {
+            self.shifts.push((a.row, b.row, delta));
             self.folds.retain_mut(|f| {
                 if f.1 < a.row {
                     true

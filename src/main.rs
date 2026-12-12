@@ -486,6 +486,25 @@ enum Doc {
     },
 }
 
+/// Moves `rows` for an edit that replaced rows `a..=b` and changed the line count by `d`:
+/// rows up to `a` stay, rows after `b` move, rows in between were removed.
+fn shift_rows(rows: &mut Vec<usize>, a: usize, b: usize, d: isize) {
+    rows.retain(|&r| r <= a || r > b);
+    for r in rows.iter_mut().filter(|r| **r > b) {
+        *r = (*r as isize + d) as usize;
+    }
+    rows.dedup();
+}
+
+#[test]
+fn breakpoints_follow_edits() {
+    let mut rows = vec![1, 5, 9];
+    shift_rows(&mut rows, 2, 2, 3); // three lines typed on row 2
+    assert_eq!(rows, [1, 8, 12]);
+    shift_rows(&mut rows, 7, 9, -2); // rows 8 and 9 joined into 7
+    assert_eq!(rows, [1, 10]);
+}
+
 /// Rows on screen when word wrap is on, for the file and width they were laid out for:
 /// (file row, display bytes start..end, x of start, x of end) per screen row; the end x
 /// is infinite on a line's last row.
@@ -690,6 +709,8 @@ struct Ki {
     branch_list: Vec<String>,
     /// Breakpoints: file, 0-based rows (sorted).
     breakpoints: HashMap<PathBuf, Vec<usize>>,
+    /// The terminal tab debugged programs run in.
+    debug_term: Option<usize>,
     debug: Option<dap::Session>,
     /// What the debugger is doing before a session exists, or why it could not start.
     debug_note: Option<String>,
@@ -1115,7 +1136,7 @@ impl Ki {
                     .timer(Duration::from_millis(250))
                     .await;
                 let Ok(()) = this.update(cx, |this, cx| {
-                    if this.auto_save_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() {
+                    if this.auto_save_tick() | this.shift_breakpoints() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() {
                         cx.notify();
                     }
                     let Some((_, rx)) = &this.watcher else { return };
@@ -1167,6 +1188,7 @@ impl Ki {
             hunk_card: None,
             branch_list: vec![],
             breakpoints: HashMap::new(),
+            debug_term: None,
             debug: None,
             debug_note: None,
             debug_start: None,
@@ -2751,6 +2773,11 @@ impl Ki {
         if i >= self.term_tabs.len() {
             return;
         }
+        self.debug_term = match self.debug_term {
+            Some(d) if d == i => None,
+            Some(d) if d > i => Some(d - 1),
+            d => d,
+        };
         if self.term_tabs.len() == 1 {
             drop(self.term_park());
             self.show_term = false;
@@ -4097,7 +4124,12 @@ impl Ki {
                 })
                 .collect()
         });
-        let screen = self.wrap_of(ti).map_or_else(|| t.buf().map_or(1, |b| b.screen_len()), |w| w.segs.len());
+        // Each screen row's file row, so the view box is exact through folds and wrap.
+        let to_row: Vec<usize> = match (self.wrap_of(ti), t.buf()) {
+            (Some(w), _) => w.segs.iter().map(|s| s.0).collect(),
+            (None, Some(b)) => (0..b.screen_len()).map(|i| b.screen_to_row(i)).collect(),
+            _ => vec![0],
+        };
         let scroll = t.scroll.clone();
         let (view_h, line_px) = (self.code_bounds.get().size.height, u(code_line()));
         let mini = self.mini_bounds.clone();
@@ -4130,16 +4162,17 @@ impl Ki {
                                 rgba(MINIMAP_LINE),
                             ));
                         }
-                        // The part on screen, in the same scale (screen rows ~ lines).
+                        // The file rows on screen, in the same scale as the lines.
                         let offset = -f32::from(scroll.0.borrow().base_handle.offset().y);
-                        let first = offset / f32::from(line_px);
-                        let shown = f32::from(view_h) / f32::from(line_px);
-                        let k = n as f32 / screen.max(1) as f32;
+                        let first = (offset / f32::from(line_px)).max(0.) as usize;
+                        let last = first + (f32::from(view_h) / f32::from(line_px)) as usize;
+                        let row = |i: usize| to_row.get(i.min(to_row.len().max(1) - 1)).copied().unwrap_or(0);
+                        let (top, end) = (row(first), row(last) + 1);
                         let lh_all = if lh >= 1. { lh } else { h / n as f32 };
                         window.paint_quad(gpui::fill(
                             Bounds::new(
-                                point(b.origin.x, b.origin.y + px(first * k * lh_all)),
-                                size(b.size.width, px((shown * k * lh_all).max(8.))),
+                                point(b.origin.x, b.origin.y + px(top as f32 * lh_all)),
+                                size(b.size.width, px(((end - top) as f32 * lh_all).max(8.))),
                             ),
                             rgba(MINIMAP_VIEW),
                         ));
@@ -6408,6 +6441,31 @@ impl Ki {
 
     // ---------- debugging ----------
 
+    /// Moves breakpoints with the lines they sit on. True if any moved.
+    fn shift_breakpoints(&mut self) -> bool {
+        let mut moved = vec![];
+        for t in &mut self.tabs {
+            let Doc::File { path, buf } = &mut t.doc else { continue };
+            if buf.shifts.is_empty() {
+                continue;
+            }
+            let shifts = std::mem::take(&mut buf.shifts);
+            let Some(rows) = self.breakpoints.get_mut(path.as_path()) else { continue };
+            for (a, b, d) in shifts {
+                // ponytail: undo restores text wholesale and does not move breakpoints back.
+                shift_rows(rows, a, b, d);
+            }
+            moved.push((path.clone(), rows.clone()));
+        }
+        let any = !moved.is_empty();
+        for (p, rows) in moved {
+            if let Some(s) = &mut self.debug {
+                s.update_breakpoints(&p, &rows);
+            }
+        }
+        any
+    }
+
     /// Adds or removes a breakpoint on `row` of the focused file.
     fn toggle_breakpoint(&mut self, row: usize) {
         let Some(path) = self.active_tab().and_then(|t| t.path()).map(Path::to_path_buf) else {
@@ -6525,7 +6583,17 @@ impl Ki {
         let at = s.frames.get(s.frame).and_then(|f| Some((f.path.clone()?, f.line)));
         for r in runs {
             // The program runs in a terminal of its own, so it has a console for its output.
-            self.term_new(cx);
+            // Every session reuses the same one.
+            match self.debug_term {
+                Some(i) if i < self.term_tabs.len() => {
+                    self.term_switch(i);
+                    self.show_term = true;
+                }
+                _ => {
+                    self.term_new(cx);
+                    self.debug_term = Some(self.term_ix);
+                }
+            }
             let ps = self
                 .shell
                 .as_ref()
