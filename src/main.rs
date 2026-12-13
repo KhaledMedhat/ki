@@ -9474,6 +9474,7 @@ impl Ki {
             Ext::Vsx(i) => self.ext_readme_view(&self.vsx[i].id),
             _ => None,
         };
+        let variants_n = variants.len();
         let about = page_readme.is_none() && (!long.is_empty() || !readme.is_empty());
         let h = self.sh("ext-page");
         let info = self.smooth("ext-page", h.clone(), div()
@@ -9527,7 +9528,7 @@ impl Ki {
                             .flex()
                             .flex_col()
                             .text_size(u(SMALL_SIZE))
-                            .child(fact("Kind", kind.into()))
+                            .child(fact("Kind", if matches!(ext, Ext::Vsx(_)) && variants_n == 0 { "Extension".into() } else { kind.into() }))
                             .when(!types.is_empty(), |d| d.child(fact("File types", types)))
                             .child(fact("Status", r.state.clone()))
                             .child(market)
