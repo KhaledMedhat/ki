@@ -999,6 +999,8 @@ enum MenuItem {
     Cmd(Cmd),
     Tab(TabAct, usize),
     Term(TermAct),
+    /// A row an extension adds (`ExtHostUi::menu`).
+    Ext(u16),
     Sep,
 }
 
@@ -5245,6 +5247,7 @@ impl Ki {
         if what.free() && !q.is_empty() && !items.iter().any(|i| i.0.to_lowercase() == q) {
             let detail = match what {
                 remote::Pick::Clone => "Clone this repository",
+                remote::Pick::ExtInput => "Press Enter to confirm",
                 _ => "Connect to this host",
             };
             rows.push((query.trim().to_string(), detail.to_string()));
@@ -5314,6 +5317,7 @@ impl Ki {
                     self.status = Some("To edit this host's files in KI too, install SSHFS-Win: winget install SSHFS-Win.SSHFS-Win".into());
                 }
             }
+            remote::Pick::ExtPick | remote::Pick::ExtInput => self.ext_pick_done(Some(choice)),
             remote::Pick::Codespace => {
                 self.term_new(cx);
                 self.term_run(&format!("gh codespace ssh -c {choice}"), cx);
@@ -5384,7 +5388,7 @@ impl Ki {
                             .border_b_1()
                             .border_color(rgba(LINE))
                             .text_size(u(15.))
-                            .child(icon("remote", FOCUS))
+                            .child(icon(if matches!(what, remote::Pick::ExtPick | remote::Pick::ExtInput) { "command" } else { "remote" }, FOCUS))
                             .child(
                                 div()
                                     .flex()
@@ -5393,7 +5397,7 @@ impl Ki {
                                     .text_color(rgba(if query.is_empty() { TEXT_3 } else { TEXT_STRONG }))
                                     .when(!query.is_empty(), |d| d.child(clip(query.to_string())))
                                     .child(div().w(u(2.)).h(u(20.)).flex_none().bg(rgba(TEXT_STRONG)))
-                                    .when(query.is_empty(), |d| d.child(clip(what.title()))),
+                                    .when(query.is_empty(), |d| d.child(clip(self.pick_title(what)))),
                             ),
                     )
                     .child(
@@ -7733,9 +7737,15 @@ impl Ki {
 
     // ---------- context menus (editor, tabs, open editors) ----------
 
-    fn editor_menu_items() -> Vec<MenuItem> {
+    /// The editor's right-click menu: extensions' navigation rows, KI's own, then the
+    /// extensions' other rows.
+    fn editor_menu_items(&self) -> Vec<MenuItem> {
         use MenuItem::{Cmd as C, Sep};
-        vec![
+        let mut v = self.ext_menu("editor/context", Some(true));
+        if !v.is_empty() {
+            v.push(Sep);
+        }
+        v.extend([
             C(Cmd::GoToDefinition),
             C(Cmd::FindReferences),
             C(Cmd::Rename),
@@ -7751,7 +7761,13 @@ impl Ki {
             Sep,
             C(Cmd::SplitEditor),
             C(Cmd::Palette),
-        ]
+        ]);
+        let rest = self.ext_menu("editor/context", Some(false));
+        if !rest.is_empty() {
+            v.push(Sep);
+            v.extend(rest);
+        }
+        v
     }
 
     fn tab_menu_items(i: usize) -> Vec<MenuItem> {
@@ -7878,6 +7894,10 @@ impl Ki {
                                 self.keys(c).unwrap_or_default(),
                                 self.enabled(c),
                             ),
+                            MenuItem::Ext(i) => {
+                                let (l, k) = self.ext_menu_row(i);
+                                (l, k, true)
+                            }
                             MenuItem::Term(a) => (
                                 match a {
                                     TermAct::Copy => "Copy",
@@ -7932,6 +7952,7 @@ impl Ki {
                                         MenuItem::Cmd(c) => this.run(c, window, cx),
                                         MenuItem::Tab(a, i) => this.tab_act(a, i, window, cx),
                                         MenuItem::Term(a) => this.term_act(a, cx),
+                                        MenuItem::Ext(i) => this.ext_menu_pick(i, at),
                                         MenuItem::Sep => {}
                                     }
                                     cx.notify();
@@ -11095,7 +11116,7 @@ impl Ki {
                     if this.active != Some(ti) {
                         this.focus_pane(ti);
                     }
-                    this.ctx_menu = Some((Self::editor_menu_items(), ev.position));
+                    this.ctx_menu = Some((this.editor_menu_items(), ev.position));
                     cx.notify();
                 }),
             )

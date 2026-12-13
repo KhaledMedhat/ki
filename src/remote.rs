@@ -12,6 +12,9 @@ pub enum Pick {
     Clone,
     Ssh,
     Codespace,
+    /// An extension's quick pick and input box (`ExtHostUi::asking` has the rest).
+    ExtPick,
+    ExtInput,
 }
 
 impl Pick {
@@ -21,12 +24,14 @@ impl Pick {
             Pick::Clone => "Paste a repository URL (https or git@), then pick where to put it",
             Pick::Ssh => "Pick a host from ~/.ssh/config, or type user@host",
             Pick::Codespace => "Pick a codespace",
+            Pick::ExtPick => "Pick one",
+            Pick::ExtInput => "Type a value, then press Enter",
         }
     }
 
     /// Typed text is a choice too (a URL, a host).
     pub fn free(self) -> bool {
-        matches!(self, Pick::Clone | Pick::Ssh)
+        matches!(self, Pick::Clone | Pick::Ssh | Pick::ExtInput)
     }
 }
 

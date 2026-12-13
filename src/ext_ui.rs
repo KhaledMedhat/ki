@@ -31,6 +31,9 @@ pub(crate) struct ExtHostUi {
     pub(crate) containers: Vec<Container>,
     /// Their tree views, in the containers above.
     views: Vec<View>,
+    /// What they add to menus (the editor's right-click menu, their own submenus);
+    /// `MenuItem::Ext` indexes this.
+    pub(crate) menu: Vec<MenuEntry>,
     pub(crate) items: Vec<StatusItem>,
     pub(crate) notes: Vec<ExtNote>,
     /// Files the host has, as last sent.
@@ -48,6 +51,31 @@ pub(crate) struct ExtHostUi {
     providers: Vec<Provider>,
     /// KI's questions to providers, by request id, until answered.
     pending: HashMap<u32, Pending>,
+    /// An extension's quick pick or input box, open in KI's picker until answered.
+    asking: Option<Asking>,
+}
+
+/// What `showQuickPick` / `showInputBox` asked: the request to answer and the items' handles.
+struct Asking {
+    req: u32,
+    title: String,
+    /// (handle, label) of each item.
+    items: Vec<(u64, String)>,
+    many: bool,
+    input: bool,
+}
+
+/// A row an extension adds to one of VS Code's menus, or to a submenu of its own.
+pub(crate) struct MenuEntry {
+    /// "editor/context", or a submenu's id.
+    menu: String,
+    /// The command it runs, or else the submenu it opens.
+    cmd: Option<String>,
+    sub: Option<String>,
+    title: String,
+    when: Option<String>,
+    /// "name@order"; "navigation" goes first.
+    group: String,
 }
 
 /// An extension's sidebar panel.
@@ -173,6 +201,7 @@ impl Ki {
             x.commands = exts.iter().flat_map(declared_commands).collect();
             x.exts = exts.clone();
             x.keys = exts.iter().flat_map(declared_keys).collect();
+            x.menu = exts.iter().flat_map(declared_menus).collect();
             x.registered.clear();
             x.context.clear();
             (x.containers, x.views) = (vec![], vec![]);
@@ -229,6 +258,12 @@ impl Ki {
             );
             return true;
         }
+        // A quick pick or input box closed without an answer.
+        if self.exthost.asking.is_some()
+            && !matches!(self.popover, Popover::Pick { what: remote::Pick::ExtPick | remote::Pick::ExtInput, .. })
+        {
+            self.ext_pick_done(None);
+        }
         self.exthost_sync();
         let Some(h) = &mut self.exthost.host else {
             return false;
@@ -258,6 +293,54 @@ impl Ki {
     /// Answers one call from the host. True if anything shows differently.
     fn exthost_call(&mut self, req: u32, service: &str, method: &str, args: &[Value]) -> bool {
         trace(&format!("<- {service}.{method} {}", Value::Array(args.to_vec())));
+        // Quick picks (`$show`, then `$setItems`) and input boxes (`$input`): KI's picker,
+        // answered when it closes.
+        // ponytail: only window.showQuickPick / showInputBox; createQuickPick ($createOrUpdate)
+        // gets the empty answer, a pick-many takes one item, and input isn't hidden for passwords.
+        if service == "MainThreadQuickOpen" {
+            match method {
+                "$show" | "$input" => {
+                    let input = method == "$input";
+                    let o = args.get(if input { 0 } else { 1 }).cloned().unwrap_or(Value::Null);
+                    self.ext_pick_done(None);
+                    let what = if input { remote::Pick::ExtInput } else { remote::Pick::ExtPick };
+                    let title = ["title", "placeHolder", "prompt"]
+                        .iter()
+                        .find_map(|k| o[*k].as_str())
+                        .map_or_else(|| what.title().to_string(), no_icons);
+                    self.exthost.asking = Some(Asking { req, title, items: vec![], many: o["canPickMany"] == true, input });
+                    let query = if input { o["value"].as_str().unwrap_or("").to_string() } else { String::new() };
+                    self.popover = Popover::Pick { what, query, sel: 0, items: vec![] };
+                    return true;
+                }
+                "$setItems" => {
+                    // Separators are kind -1.
+                    let items: Vec<(u64, String, String)> = args
+                        .get(1)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter(|i| i["kind"] != -1)
+                        .map(|i| {
+                            let text = |k: &str| no_icons(i[k].as_str().unwrap_or(""));
+                            let more = [text("description"), text("detail")].into_iter().find(|t| !t.is_empty()).unwrap_or_default();
+                            (i["handle"].as_u64().unwrap_or(0), text("label"), more)
+                        })
+                        .collect();
+                    if let Some(a) = &mut self.exthost.asking {
+                        a.items = items.iter().map(|i| (i.0, i.1.clone())).collect();
+                    }
+                    if let Popover::Pick { what: remote::Pick::ExtPick, items: rows, .. } = &mut self.popover {
+                        *rows = items.into_iter().map(|i| (i.1, i.2)).collect();
+                    }
+                    if let Some(h) = &mut self.exthost.host {
+                        h.reply(req, None);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
         // The host forwards here the commands it doesn't have, the window's own ones among them.
         if (service, method) == ("MainThreadCommands", "$executeCommand") {
             let id = args.first().and_then(Value::as_str).unwrap_or("");
@@ -747,6 +830,88 @@ impl Ki {
         }
     }
 
+    /// What extensions add to `menu` ("editor/context", or a submenu of theirs) that shows now:
+    /// by group, a line between groups. `nav`: only the navigation group (Some(true), which
+    /// goes above KI's own rows) or only the rest (Some(false)).
+    // ponytail: `enablement` is not read; a row shows when its `when` holds and always runs.
+    pub(crate) fn ext_menu(&self, menu: &str, nav: Option<bool>) -> Vec<MenuItem> {
+        let key = |g: &str| {
+            let (name, order) = g.split_once('@').unwrap_or((g, ""));
+            (name != "navigation", name.to_string(), order.parse::<u32>().unwrap_or(0))
+        };
+        let x = &self.exthost;
+        let mut rows: Vec<(usize, (bool, String, u32))> = (0..x.menu.len())
+            .filter(|&i| x.menu[i].menu == menu)
+            .map(|i| (i, key(&x.menu[i].group)))
+            .filter(|(_, k)| nav.is_none_or(|n| n != k.0))
+            .filter(|&(i, _)| {
+                let m = &x.menu[i];
+                m.when.as_deref().is_none_or(|w| self.when_holds(w))
+                    && m.sub.as_deref().is_none_or(|s| !self.ext_menu(s, None).is_empty())
+            })
+            .collect();
+        rows.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut out = vec![];
+        for (n, (i, k)) in rows.iter().enumerate() {
+            if n > 0 && rows[n - 1].1.1 != k.1 {
+                out.push(MenuItem::Sep);
+            }
+            out.push(MenuItem::Ext(*i as u16));
+        }
+        out
+    }
+
+    /// A menu row's label and what shows on its right (the shortcut, or › for a submenu).
+    pub(crate) fn ext_menu_row(&self, i: u16) -> (String, String) {
+        let Some(m) = self.exthost.menu.get(i as usize) else {
+            return (String::new(), String::new());
+        };
+        let right = match &m.cmd {
+            Some(id) => self.exthost.keys.iter().rev().find(|k| &k.1 == id).map(|k| keymap::pretty(&k.0)),
+            None => Some("›".into()),
+        };
+        (m.title.clone(), right.unwrap_or_default())
+    }
+
+    /// A menu row picked: runs its command, or opens its submenu where the menu was.
+    pub(crate) fn ext_menu_pick(&mut self, i: u16, at: Point<Pixels>) {
+        let Some(m) = self.exthost.menu.get(i as usize) else {
+            return;
+        };
+        match (m.cmd.clone(), m.sub.clone()) {
+            (Some(id), _) => self.ext_command(&id),
+            (_, Some(sub)) => self.ctx_menu = Some((self.ext_menu(&sub, None), at)),
+            _ => {}
+        }
+    }
+
+    /// The picker's prompt: an extension's own for its quick pick or input box.
+    pub(crate) fn pick_title(&self, what: remote::Pick) -> String {
+        match (&self.exthost.asking, what) {
+            (Some(a), remote::Pick::ExtPick | remote::Pick::ExtInput) => a.title.clone(),
+            _ => what.title().to_string(),
+        }
+    }
+
+    /// Answers the open quick pick or input box: the picked row or typed text, None if closed.
+    pub(crate) fn ext_pick_done(&mut self, choice: Option<String>) {
+        let Some(a) = self.exthost.asking.take() else {
+            return;
+        };
+        let answer = match choice {
+            Some(c) if a.input => json!(c),
+            Some(c) => match a.items.iter().find(|i| i.1 == c) {
+                Some(i) if a.many => json!([i.0]),
+                Some(i) => json!(i.0),
+                None => Value::Null,
+            },
+            None => Value::Null,
+        };
+        if let Some(h) = &mut self.exthost.host {
+            h.reply(a.req, Some(answer));
+        }
+    }
+
     /// Runs an extension command picked in the palette or the status bar.
     pub(crate) fn ext_command(&mut self, id: &str) {
         match &mut self.exthost.host {
@@ -975,12 +1140,25 @@ impl Ki {
             k if k.starts_with("config.") => {
                 let key = &k["config.".len()..];
                 let (user, project) = self.settings.others();
-                project
-                    .get(key)
-                    .or(user.get(key))
-                    .cloned()
-                    .or_else(|| exthost::declared(&self.exthost.exts).into_iter().find(|d| d.0 == key).map(|d| d.1))
-                    .unwrap_or(Value::Null)
+                let setting = |key: &str| {
+                    project
+                        .get(key)
+                        .or(user.get(key))
+                        .cloned()
+                        .or_else(|| exthost::declared(&self.exthost.exts).into_iter().find(|d| d.0 == key).map(|d| d.1))
+                };
+                // "a.b.c" may be setting "a.b"'s field "c".
+                let mut cut = key.len();
+                loop {
+                    if let Some(v) = setting(&key[..cut]) {
+                        let rest = key[cut..].replace('.', "/");
+                        break v.pointer(&rest).cloned().unwrap_or(Value::Null);
+                    }
+                    match key[..cut].rfind('.') {
+                        Some(i) => cut = i,
+                        None => break Value::Null,
+                    }
+                }
             }
             k => self.exthost.context.get(k).cloned().unwrap_or(Value::Null),
         }
@@ -1624,7 +1802,21 @@ fn marker(m: &Value) -> lsp::Diag {
     }
 }
 
-/// The commands an extension lists for the palette.
+/// Text without its `$(icon)` marks.
+fn no_icons(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("$(") {
+        let Some(j) = rest[i..].find(')') else {
+            break;
+        };
+        out.push_str(&rest[..i]);
+        rest = &rest[i + j + 1..];
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A codicon as a picture.
 fn codicon_svg(name: &str, color: u32) -> Svg {
     svg().path(format!("codicon/{name}.svg")).size(u(14.)).flex_none().text_color(rgba(color))
@@ -1728,6 +1920,42 @@ fn vs_keys(s: &str) -> String {
         .join(" ")
 }
 
+/// What an extension adds to menus: rows that run a command, or open a submenu of its own.
+fn declared_menus(e: &exthost::Ext) -> Vec<MenuEntry> {
+    let c = &e.manifest["contributes"];
+    let named = |list: &str, key: &str, id: &str, field: &str| {
+        c[list].as_array().into_iter().flatten().find(|x| x[key] == id).and_then(|x| x[field].as_str()).map(String::from)
+    };
+    let mut out = vec![];
+    for (menu, list) in c["menus"].as_object().into_iter().flatten() {
+        if menu == "commandPalette" {
+            continue;
+        }
+        for m in list.as_array().into_iter().flatten() {
+            let cmd = m["command"].as_str().map(String::from);
+            let sub = m["submenu"].as_str().map(String::from);
+            let title = match (&cmd, &sub) {
+                (Some(id), _) => named("commands", "command", id, "title"),
+                (_, Some(id)) => named("submenus", "id", id, "label"),
+                _ => None,
+            };
+            let Some(title) = title else {
+                continue;
+            };
+            out.push(MenuEntry {
+                menu: menu.clone(),
+                cmd,
+                sub,
+                title,
+                when: m["when"].as_str().map(String::from),
+                group: m["group"].as_str().unwrap_or("").into(),
+            });
+        }
+    }
+    out
+}
+
+/// The commands an extension lists for the palette.
 fn declared_commands(e: &exthost::Ext) -> Vec<(String, String)> {
     let hidden: Vec<&str> = e
         .manifest
