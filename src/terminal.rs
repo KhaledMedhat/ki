@@ -207,6 +207,34 @@ impl Screen {
         self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
+    /// The program asked for mouse events (vim, htop, less with --mouse).
+    pub fn mouse_mode(&self) -> bool {
+        self.term.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    /// Mouse drags are wanted too.
+    pub fn mouse_drag(&self) -> bool {
+        self.term.mode().intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+    }
+
+    /// The wheel should become arrow keys (full-screen programs without mouse mode).
+    pub fn alternate_scroll(&self) -> bool {
+        self.term.mode().contains(TermMode::ALTERNATE_SCROLL)
+    }
+
+    /// The bytes that report a mouse event: `button` 0 left, 1 middle, 2 right,
+    /// 32 + button for a drag, 64 / 65 wheel up / down; `col` and `row` count from 0
+    /// on the visible screen.
+    pub fn mouse_report(&self, button: u8, col: usize, row: usize, press: bool) -> Vec<u8> {
+        if self.term.mode().contains(TermMode::SGR_MOUSE) {
+            return format!("\x1b[<{button};{};{}{}", col + 1, row + 1, if press { 'M' } else { 'm' })
+                .into_bytes();
+        }
+        let b = if press { button } else { 3 };
+        let enc = |n: usize| (32 + n + 1).min(255) as u8;
+        vec![0x1b, b'[', b'M', 32 + b, enc(col), enc(row)]
+    }
+
     pub fn app_cursor(&self) -> bool {
         self.term.mode().contains(TermMode::APP_CURSOR)
     }
@@ -647,6 +675,18 @@ pub fn key_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_reports_follow_the_mode() {
+        let mut s = Screen::new(80, 24);
+        assert!(!s.mouse_mode());
+        s.feed(b"\x1b[?1000h\x1b[?1006h");
+        assert!(s.mouse_mode());
+        assert_eq!(s.mouse_report(0, 4, 2, true), b"\x1b[<0;5;3M");
+        assert_eq!(s.mouse_report(0, 4, 2, false), b"\x1b[<0;5;3m");
+        s.feed(b"\x1b[?1006l");
+        assert_eq!(s.mouse_report(65, 0, 0, true), [0x1b, b'[', b'M', 32 + 65, 33, 33]);
+    }
 
     #[test]
     fn prompt_marks_make_blocks() {

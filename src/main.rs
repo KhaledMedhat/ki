@@ -1360,6 +1360,10 @@ struct Ki {
     hist_ix: Option<usize>,
     term_scroll: UniformListScrollHandle,
     term_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Terminal text picked with the mouse: (anchor, head) as (row from the top of the
+    /// scrollback, column).
+    term_sel: Option<((usize, usize), (usize, usize))>,
+    term_selecting: bool,
     term_cw: Pixels,
     /// The block clicked last.
     term_pick: Option<usize>,
@@ -1914,6 +1918,8 @@ impl Ki {
             hist_ix: None,
             term_scroll: UniformListScrollHandle::new(),
             term_bounds: Rc::default(),
+            term_sel: None,
+            term_selecting: false,
             term_cw: px(8.),
             term_pick: None,
             term_tabs: vec![TermTab::default()],
@@ -4489,6 +4495,12 @@ impl Ki {
         {
             return None;
         }
+        if m.control && key == "c" && self.term_copy(cx) {
+            return Some(true);
+        }
+        if !matches!(key, "shift" | "control" | "alt" | "platform") {
+            self.term_sel = None;
+        }
         let paste = || cx.read_from_clipboard().and_then(|c| c.text());
         let Some(s) = &mut self.shell else {
             if key == "enter" {
@@ -4577,6 +4589,168 @@ impl Ki {
         Some(true)
     }
 
+    // ---------- terminal mouse ----------
+
+    /// The terminal column under window x.
+    fn term_col(&self, x: Pixels) -> usize {
+        let left = self.term_bounds.get().origin.x + u(12.);
+        (f32::from((x - left) / self.term_cw)).round().max(0.) as usize
+    }
+
+    /// The picked stretch in reading order, if it holds anything.
+    fn term_sel_range(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (a, b) = self.term_sel?;
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        (a != b).then_some((a, b))
+    }
+
+    fn term_sel_text(&self) -> Option<String> {
+        let ((r0, c0), (r1, c1)) = self.term_sel_range()?;
+        let sh = self.shell.as_ref()?;
+        let lines: Vec<String> = (r0..=r1)
+            .map(|r| {
+                let t: Vec<char> = sh.screen.row(r).0.chars().collect();
+                let a = if r == r0 { c0.min(t.len()) } else { 0 };
+                let b = if r == r1 { c1.min(t.len()) } else { t.len() };
+                t[a..b.max(a)].iter().collect::<String>().trim_end().to_string()
+            })
+            .collect();
+        Some(lines.join("\n"))
+    }
+
+    /// Copies the picked text and lets go of it. False when nothing is picked.
+    fn term_copy(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(t) = self.term_sel_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(t));
+        self.term_sel = None;
+        self.status = Some("Copied from the terminal".into());
+        true
+    }
+
+    /// Sends a mouse event to a program that asked for them. False: none asked.
+    fn term_report(&mut self, button: u8, abs: usize, x: Pixels, press: bool) -> bool {
+        let col = self.term_col(x);
+        let Some(s) = &mut self.shell else { return false };
+        if !s.screen.alt_screen() || !s.screen.mouse_mode() {
+            return false;
+        }
+        let row = abs.saturating_sub(s.screen.screen_range().start);
+        let b = s.screen.mouse_report(button, col, row, press);
+        s.write(&b);
+        true
+    }
+
+    fn term_mouse_down(&mut self, abs: usize, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.term_focus = true;
+        if !ev.modifiers.shift && self.term_report(0, abs, ev.position.x, true) {
+            self.term_selecting = true;
+            return;
+        }
+        let col = self.term_col(ev.position.x);
+        let text: Vec<char> = self.shell.as_ref().map_or(vec![], |s| s.screen.row(abs).0.chars().collect());
+        match ev.click_count {
+            2 => {
+                let word = |c: &char| c.is_alphanumeric() || "_-./\\:~".contains(*c);
+                let at = col.min(text.len().saturating_sub(1));
+                if text.get(at).is_some_and(word) {
+                    let a = (0..=at).rev().take_while(|&i| word(&text[i])).last().unwrap_or(at);
+                    let b = (at..text.len()).take_while(|&i| word(&text[i])).last().map_or(at, |i| i + 1);
+                    self.term_sel = Some(((abs, a), (abs, b)));
+                }
+                self.term_selecting = false;
+            }
+            3 => {
+                self.term_sel = Some(((abs, 0), (abs, text.len())));
+                self.term_selecting = false;
+            }
+            _ => {
+                let head = (abs, col);
+                self.term_sel = match self.term_sel {
+                    Some((a, _)) if ev.modifiers.shift => Some((a, head)),
+                    _ => Some((head, head)),
+                };
+                self.term_selecting = true;
+            }
+        }
+        cx.notify();
+    }
+
+    fn term_mouse_move(&mut self, abs: usize, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.term_selecting || ev.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let drag = self.shell.as_ref().is_some_and(|s| s.screen.alt_screen() && s.screen.mouse_mode());
+        if drag {
+            if self.shell.as_ref().is_some_and(|s| s.screen.mouse_drag()) {
+                self.term_report(32, abs, ev.position.x, true);
+            }
+            return;
+        }
+        if let Some((a, _)) = self.term_sel {
+            self.term_sel = Some((a, (abs, self.term_col(ev.position.x))));
+            cx.notify();
+        }
+    }
+
+    /// Right-click: copy what is picked, or paste when nothing is (as in Windows Terminal).
+    fn term_right_click(&mut self, cx: &mut Context<Self>) {
+        self.term_focus = true;
+        if self.term_copy(cx) {
+            return;
+        }
+        let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            return;
+        };
+        match &mut self.shell {
+            Some(s) if s.screen.running() || s.screen.alt_screen() => s.write(t.as_bytes()),
+            Some(_) => self.term_insert(&t),
+            None => {}
+        }
+    }
+
+    /// The wheel over a full-screen program: mouse reports, or arrow keys.
+    fn term_wheel(&mut self, ev: &ScrollEvent, window: &Window) -> bool {
+        let Some(s) = &self.shell else { return false };
+        if !s.screen.alt_screen() {
+            return false;
+        }
+        let dy = f32::from(ev.delta.pixel_delta(window.line_height()).y);
+        if dy == 0. {
+            return true;
+        }
+        let up = dy > 0.;
+        let steps = ((dy.abs() / f32::from(u(term_line()))).round() as usize).clamp(1, 5);
+        let b = self.term_bounds.get();
+        let row = (f32::from((ev.position.y - b.origin.y) / u(term_line()))).max(0.) as usize;
+        let col = self.term_col(ev.position.x);
+        let Some(s) = &mut self.shell else { return false };
+        if s.screen.mouse_mode() {
+            for _ in 0..steps {
+                let r = s.screen.mouse_report(if up { 64 } else { 65 }, col, row, true);
+                s.write(&r);
+            }
+        } else if s.screen.alternate_scroll() {
+            let key = match (up, s.screen.app_cursor()) {
+                (true, true) => "\x1bOA",
+                (true, false) => "\x1b[A",
+                (false, true) => "\x1bOB",
+                (false, false) => "\x1b[B",
+            };
+            s.write(key.repeat(steps).as_bytes());
+        }
+        true
+    }
+
+    /// A click in the input line puts the caret under the mouse.
+    fn term_input_click(&mut self, x: Pixels) {
+        let left = self.term_bounds.get().origin.x + u(14.) + self.term_cw + u(8.);
+        let col = (f32::from((x - left) / self.term_cw)).round().max(0.) as usize;
+        self.term_cur = self.term_input.char_indices().nth(col).map_or(self.term_input.len(), |(i, _)| i);
+        self.term_focus = true;
+    }
+
     fn terminal_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.term_focus;
         let bounds = self.term_bounds.clone();
@@ -4663,9 +4837,18 @@ impl Ki {
                             div()
                                 .flex()
                                 .items_center()
+                                .id("term-input")
                                 .font_family(CODE_FONT)
                                 .text_size(u(term_size()))
                                 .min_h(u(24.))
+                                .cursor(CursorStyle::IBeam)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                        this.term_input_click(ev.position.x);
+                                        cx.notify();
+                                    }),
+                                )
                                 .child(div().pr(u(8.)).text_color(rgba(FOCUS)).child("❯"))
                                 .child(
                                     div()
@@ -4715,6 +4898,18 @@ impl Ki {
                     cx.notify();
                 }),
             )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &gpui::MouseUpEvent, _, cx| {
+                    if std::mem::take(&mut this.term_selecting) {
+                        let b = this.term_bounds.get();
+                        let base = this.shell.as_ref().map_or(0, |s| s.screen.screen_range().start);
+                        let row = (f32::from((ev.position.y - b.origin.y) / u(term_line()))).max(0.) as usize;
+                        this.term_report(0, base + row, ev.position.x, false);
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .h(u(34.))
@@ -4760,10 +4955,25 @@ impl Ki {
             )
             .child(
                 div()
+                    .id("term-body")
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .pt(u(4.))
+                    .cursor(CursorStyle::IBeam)
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                        if this.term_wheel(ev, window) {
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.term_right_click(cx);
+                            cx.notify();
+                        }),
+                    )
                     .child(body)
                     .child(
                         canvas(
@@ -4836,9 +5046,21 @@ impl Ki {
             .then(|| sh.screen.cursor())
             .filter(|c| c.0 == abs && !sh.exited);
         let cw = self.term_cw;
+        let band = self.term_sel_range().and_then(|((r0, c0), (r1, c1))| {
+            (r0..=r1).contains(&abs).then(|| {
+                let a = if abs == r0 { c0 } else { 0 };
+                let b = if abs == r1 { c1 } else { text.chars().count().max(a) + 1 };
+                (a, b.max(a))
+            })
+        });
         div()
             .id(ElementId::NamedInteger("term-row".into(), abs as u64))
             .group("term-row")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.term_mouse_down(abs, ev, cx)),
+            )
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| this.term_mouse_move(abs, ev, cx)))
             .relative()
             .w_full()
             .h(u(term_line()))
@@ -4857,6 +5079,17 @@ impl Ki {
             .child(
                 div()
                     .relative()
+                    .when_some(band, |d, (a, b)| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(cw * a as f32)
+                                .w(cw * (b - a) as f32)
+                                .h(u(term_line()))
+                                .bg(rgba(CODE_SELECT)),
+                        )
+                    })
                     .child(StyledText::new(text).with_runs(runs))
                     .when_some(cursor, |d, (_, col)| {
                         d.child(
