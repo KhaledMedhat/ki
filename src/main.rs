@@ -1080,6 +1080,8 @@ struct AgentUi {
     cur: usize,
     input: String,
     pick: Option<AgentPick>,
+    /// When a click outside last shut the menu, so the chip's own click doesn't reopen it.
+    pick_shut: Option<Instant>,
     /// Pictures waiting to go with the next message.
     attach: Vec<PathBuf>,
 }
@@ -8765,11 +8767,12 @@ impl Ki {
             .id(("ext", k))
             .group("ext")
             .flex_none()
-            .h(u(66.))
-            .px(u(10.))
+            .h(u(64.))
+            .pl(u(10.))
+            .pr(u(12.))
             .flex()
             .items_center()
-            .gap(u(10.))
+            .gap(u(12.))
             .rounded(u(R_ROW))
             .cursor_pointer()
             .hover(|s| s.bg(rgba(ACCENT_HOVER)))
@@ -8796,35 +8799,34 @@ impl Ki {
                     )
                     .child(clip(r.about.clone()).text_size(u(TINY_SIZE)).text_color(rgba(TEXT_2)))
                     .child(
-                        div()
-                            .h(u(20.))
-                            .flex()
-                            .items_center()
-                            .gap(u(6.))
-                            .child(
-                                clip(if busy { "Installing…".to_string() } else { r.state.clone() })
-                                    .flex_1()
-                                    .text_size(u(TINY_SIZE))
-                                    .text_color(rgba(if busy { FOCUS } else { TEXT_3 })),
-                            )
-                            .when_some(actions.first().copied(), |d, (label, primary)| {
-                                d.child(
-                                    pill_button(("ext-do", k), label, primary)
-                                        .h(u(20.))
-                                        .px(u(8.))
-                                        .text_size(u(TINY_SIZE))
-                                        .when(!primary, |d| d.cursor_pointer().text_color(rgba(TEXT_2)).hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT))))
-                                        // Quiet actions wait for the pointer, so the list reads as names, not buttons.
-                                        .when(!primary && !open, |d| d.invisible().group_hover("ext", |s| s.visible()))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.ext_do(ext, label);
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                        clip(if busy { "Installing…".to_string() } else { r.state.clone() })
+                            .text_size(u(TINY_SIZE))
+                            .text_color(rgba(if busy { FOCUS } else { TEXT_3 })),
                     ),
             )
+            // The action sits in its own column, centred, clear of the row's edges.
+            .when_some(actions.first().copied(), |d, (label, primary)| {
+                d.child(
+                    pill_button(("ext-do", k), label, primary)
+                        .h(u(24.))
+                        .px(u(10.))
+                        .text_size(u(TINY_SIZE))
+                        .when(!primary, |d| {
+                            d.cursor_pointer()
+                                .border_1()
+                                .border_color(rgba(LINE))
+                                .text_color(rgba(TEXT_2))
+                                .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT)))
+                        })
+                        // Quiet actions wait for the pointer, so the list reads as names, not buttons.
+                        .when(!primary && !open, |d| d.invisible().group_hover("ext", |s| s.visible()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.ext_do(ext, label);
+                            cx.notify();
+                        })),
+                )
+            })
     }
 
     /// An extension's own page, in a tab.
@@ -11240,6 +11242,8 @@ impl Ki {
                         .child(
                             chip("agent-model", self.agent.pick == Some(AgentPick::Model))
                                 .min_w_0()
+                                .relative()
+                                .when(self.agent.pick == Some(AgentPick::Model), |d| d.child(self.agent_menu(AgentPick::Model, cx)))
                                 .tooltip(tip("Agent and model", None))
                                 .child(icon_sized("sparkles", FOCUS, 13.))
                                 .child(clip(p.map_or("No agent".to_string(), |p| p.name().to_string())).text_color(rgba(TEXT)))
@@ -11247,20 +11251,22 @@ impl Ki {
                                 .child(icon_sized("chevron-down", TEXT_3, 12.))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.agent.pick = (this.agent.pick != Some(AgentPick::Model)).then_some(AgentPick::Model);
+                                    this.agent_toggle(AgentPick::Model);
                                     cx.notify();
                                 })),
                         )
                         .when(p.is_some(), |d| {
                             d.child(
                                 chip("agent-access", self.agent.pick == Some(AgentPick::Access))
+                                    .relative()
+                                    .when(self.agent.pick == Some(AgentPick::Access), |d| d.child(self.agent_menu(AgentPick::Access, cx)))
                                     .tooltip(tip("What it may do without asking", None))
                                     .child(icon_sized(if mode == 2 { "terminal" } else if mode == 1 { "file-code" } else { "search" }, TEXT_3, 12.))
                                     .child(agent::MODES[mode])
                                     .child(icon_sized("chevron-down", TEXT_3, 12.))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.agent.pick = (this.agent.pick != Some(AgentPick::Access)).then_some(AgentPick::Access);
+                                        this.agent_toggle(AgentPick::Access);
                                         cx.notify();
                                     })),
                             )
@@ -11525,18 +11531,22 @@ impl Ki {
         }
         let items: Vec<(String, String, bool, std::rc::Rc<Do>)> =
             items.into_iter().map(|(a, b, c, d)| (a, b, c, std::rc::Rc::new(d))).collect();
-        let place = div().absolute().occlude();
-        let place = place.bottom(u(56.)).left(u(16.));
-        place.child(
-            Self::popover_card()
+        // Opens upward from the chip that asked, its left edge on the chip's, 6 px above.
+        let card = Self::popover_card()
                 .id("agent-menu")
-                .w(u(260.))
-                .max_h(u(360.))
+                .occlude()
+                .w(u(280.))
+                .max_h(u(380.))
                 .overflow_y_scroll()
-                .p(u(4.))
+                .p(u(6.))
+                .flex()
+                .flex_col()
+                .gap(u(1.))
                 .text_size(u(SMALL_SIZE))
+                .whitespace_normal()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.agent.pick = None;
+                    this.agent.pick_shut = Some(Instant::now());
                     cx.notify();
                 }))
                 .children(items.into_iter().enumerate().map(|(i, (label, detail, chosen, act))| {
@@ -11544,8 +11554,9 @@ impl Ki {
                         return div()
                             .id(("agent-menu-item", i))
                             .px(u(8.))
-                            .pt(u(if i == 0 { 4. } else { 10. }))
-                            .pb(u(2.))
+                            .pt(u(if i == 0 { 4. } else { 12. }))
+                            .pb(u(4.))
+                            .when(i > 0, |d| d.mt(u(4.)).border_t_1().border_color(rgba(LINE)))
                             .flex()
                             .items_baseline()
                             .gap(u(6.))
@@ -11554,9 +11565,9 @@ impl Ki {
                     }
                     div()
                         .id(("agent-menu-item", i))
-                        .min_h(u(30.))
-                        .px(u(8.))
-                        .py(u(4.))
+                        .min_h(u(32.))
+                        .px(u(10.))
+                        .py(u(6.))
                         .flex()
                         .items_center()
                         .gap(u(8.))
@@ -11575,12 +11586,26 @@ impl Ki {
                         )
                         .when(chosen, |d| d.child(icon_sized("check", FOCUS, 14.)))
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
                             act(this);
                             this.agent.pick = None;
                             cx.notify();
                         }))
-                })),
-        )
+                }));
+        div().absolute().top_0().left_0().child(deferred(
+            anchored()
+                .anchor(gpui::Anchor::BottomLeft)
+                .offset(point(px(0.), -u(6.)))
+                .snap_to_window_with_margin(u(8.))
+                .child(card),
+        ))
+    }
+
+    /// Opens or shuts an agent chip's menu.
+    fn agent_toggle(&mut self, pick: AgentPick) {
+        let just_shut = self.agent.pick_shut.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+        self.agent.pick = (self.agent.pick != Some(pick) && !just_shut).then_some(pick);
+        self.agent.pick_shut = None;
     }
 
     fn agent_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -11720,7 +11745,6 @@ impl Ki {
             .child(body)
             .children(touched)
             .child(self.composer(cx))
-            .children(self.agent.pick.map(|p| self.agent_menu(p, cx)))
     }
 
     /// Settings, Agents: each agent's state, its default model and how to get it.
