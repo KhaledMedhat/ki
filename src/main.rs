@@ -3,6 +3,7 @@
 #![allow(linker_messages)] // tree-sitter grammars make the MSVC linker chatty
 mod caret;
 mod editor;
+mod exthost;
 mod files;
 mod fuzzy;
 mod git;

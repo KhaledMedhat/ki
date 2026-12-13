@@ -313,6 +313,28 @@ pub fn codelldb() -> Result<PathBuf, String> {
     find(&dir, &exe("codelldb")).ok_or_else(|| "the CodeLLDB download has no codelldb.exe".into())
 }
 
+/// The VS Code release whose extension host KI runs. Pinned: the host's protocol numbers its
+/// services by their order in this release, and `exthost_ids.txt` lists them.
+pub const EXTHOST_VERSION: &str = "1.143.17232";
+
+/// VS Code's extension host with its own Node (VSCodium's MIT server build), downloaded once.
+pub fn exthost() -> Result<PathBuf, String> {
+    let dir = home().join(format!("exthost-{EXTHOST_VERSION}"));
+    windows_only("the extension host")?;
+    install(&dir, |d| {
+        let url = format!(
+            "https://github.com/VSCodium/vscodium/releases/download/{v}/vscodium-reh-win32-x64-{v}.tar.gz",
+            v = EXTHOST_VERSION
+        );
+        let f = d.join("host.tar.gz");
+        fetch(&url, &f)?;
+        unpack(&f, d)?;
+        let _ = std::fs::remove_file(f);
+        Ok(())
+    })?;
+    Ok(dir)
+}
+
 /// Deletes the CodeLLDB download.
 pub fn remove_codelldb() -> Result<(), String> {
     std::fs::remove_dir_all(home().join("codelldb")).map_err(|e| e.to_string())
