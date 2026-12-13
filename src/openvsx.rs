@@ -31,6 +31,8 @@ pub struct Item {
     pub download: String,
     /// Its icon on disk, once fetched.
     pub icon: Option<PathBuf>,
+    /// A colour or icon theme (what KI can use); anything else runs only in VS Code.
+    pub theme: bool,
 }
 
 /// What its page shows besides the search result.
@@ -75,24 +77,44 @@ fn item(e: &Value) -> Option<Item> {
         verified: e["verified"].as_bool().unwrap_or(false),
         download: e.pointer("/files/download").and_then(Value::as_str)?.into(),
         icon: icon_path(&id).is_file().then(|| icon_path(&id)),
+        theme: false,
         id,
     })
 }
 
-/// Theme extensions matching `q` (the most downloaded first; all of them for an empty `q`).
-/// Fetches their icons too, so the list shows complete.
+/// Extensions matching `q`, best match first, themes marked (an empty `q`: the most
+/// downloaded themes). Fetches their icons too, so the list shows complete.
 pub fn search(q: &str) -> Result<Vec<Item>, String> {
-    let url = format!("{API}/-/search?query={}&category=Themes&size=30&sortBy=downloadCount&sortOrder=desc", enc(q.trim()));
-    let v: Value = serde_json::from_str(&fetch_text(&url)?).map_err(|e| e.to_string())?;
-    let found: Vec<(Item, Option<String>)> = v["extensions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|e| !e["deprecated"].as_bool().unwrap_or(false))
-        // Product-icon themes (VS Code's own UI icons) mean nothing in KI.
-        .filter(|e| !format!("{} {}", e["name"], e["displayName"]).to_lowercase().contains("product icon"))
-        .filter_map(|e| Some((item(e)?, e.pointer("/files/icon").and_then(Value::as_str).map(String::from))))
-        .collect();
+    let get = |url: String, theme: bool| -> Result<Vec<(Item, Option<String>)>, String> {
+        let v: Value = serde_json::from_str(&fetch_text(&url)?).map_err(|e| e.to_string())?;
+        Ok(v["extensions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|e| !e["deprecated"].as_bool().unwrap_or(false))
+            // Product-icon themes (VS Code's own UI icons) mean nothing in KI.
+            .filter(|e| !format!("{} {}", e["name"], e["displayName"]).to_lowercase().contains("product icon"))
+            .filter_map(|e| {
+                let mut it = item(e)?;
+                it.theme = theme;
+                Some((it, e.pointer("/files/icon").and_then(Value::as_str).map(String::from)))
+            })
+            .collect())
+    };
+    let q = enc(q.trim());
+    let themes = get(format!("{API}/-/search?query={q}&category=Themes&size=30&sortBy=downloadCount&sortOrder=desc"), true)?;
+    let found = if q.is_empty() {
+        themes
+    } else {
+        // Everything on Open VSX, by relevance; the theme search says which are themes.
+        let mut all = get(format!("{API}/-/search?query={q}&size=40"), false)?;
+        for (it, _) in &mut all {
+            it.theme = themes.iter().any(|(t, _)| t.id == it.id);
+        }
+        let extra: Vec<_> = themes.into_iter().filter(|(t, _)| !all.iter().any(|(a, _)| a.id == t.id)).collect();
+        all.extend(extra);
+        all
+    };
     std::fs::create_dir_all(dir().join("icons")).ok();
     let handles: Vec<_> = found
         .iter()
@@ -242,6 +264,7 @@ fn read_installed(path: &Path) -> Option<Installed> {
         rating: v["rating"].as_f64(),
         verified: v["verified"].as_bool().unwrap_or(false),
         download: s("download"),
+        theme: true,
         id,
     };
     let themes = v["themes"]

@@ -8662,6 +8662,7 @@ impl Ki {
                 let it = &self.vsx[i];
                 let ins = self.vsx_installed.iter().find(|x| x.item.id == it.id);
                 let on = ins.is_some() && self.vsx_in_use(&it.id);
+                let usable = ins.is_some() || it.theme;
                 let mut about = format!("{} · {} downloads", it.publisher, openvsx::count(it.downloads));
                 if let Some(r) = it.rating.filter(|r| *r > 0.) {
                     about.push_str(&format!(" · rated {r:.1}"));
@@ -8674,7 +8675,8 @@ impl Ki {
                         (true, _) => "In use".into(),
                         (_, Some(x)) if x.themes.len() + x.icons.len() > 1 => format!("Installed · {} variants", x.themes.len() + x.icons.len()),
                         (_, Some(_)) => "Installed".into(),
-                        _ => format!("v{}", it.version),
+                        _ if !usable => "Runs in VS Code only".into(),
+                        _ => format!("Theme · v{}", it.version),
                     },
                     ready: on,
                     removable: ins.is_some(),
@@ -8867,6 +8869,7 @@ impl Ki {
         match r.ext {
             Ext::Vsx(_) if r.ready => vec![("Uninstall", false)],
             Ext::Vsx(_) if r.removable => vec![("Use", true), ("Uninstall", false)],
+            Ext::Vsx(i) if !self.vsx[i].theme => vec![("View", false)],
             Ext::Vsx(_) => vec![("Install", true)],
             Ext::Server(i) if self.ext_off(servers::SERVERS[i].name) => vec![("Enable", true)],
             Ext::Server(_) if r.removable => vec![("Disable", false), ("Uninstall", false)],
@@ -8876,6 +8879,17 @@ impl Ki {
             Ext::Debugpy if r.state == "Needs Python" => vec![],
             _ if !r.ready => vec![("Install", true)],
             _ => vec![],
+        }
+    }
+
+    /// An extension button: View opens its Open VSX page, the rest act in KI.
+    fn ext_do_ui(&mut self, ext: Ext, label: &str, cx: &mut Context<Self>) {
+        match (ext, label) {
+            (Ext::Vsx(i), "View") => {
+                let id = self.vsx[i].id.replacen('.', "/", 1);
+                cx.open_url(&format!("https://open-vsx.org/extension/{id}"));
+            }
+            _ => self.ext_do(ext, label),
         }
     }
 
@@ -8948,7 +8962,9 @@ impl Ki {
                 } else if let Some(e) = &self.vsx_error {
                     Some(format!("The marketplace did not answer: {e}"))
                 } else if rows.is_empty() {
-                    Some("No colour or icon themes match. Language support is listed above.".to_string())
+                    Some("Nothing on Open VSX matches. Language support is listed above.".to_string())
+                } else if searching_q {
+                    Some("KI uses the themes found here. Other extensions run only inside VS Code; View opens their page.".to_string())
                 } else {
                     None
                 };
@@ -9052,7 +9068,7 @@ impl Ki {
                         .when(!primary && !open, |d| d.invisible().group_hover("ext", |s| s.visible()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.ext_do(ext, label);
+                            this.ext_do_ui(ext, label, cx);
                             cx.notify();
                         })),
                 )
@@ -9184,7 +9200,7 @@ impl Ki {
                                                 .h(u(30.))
                                                 .when(!primary, |d| d.cursor_pointer().text_color(rgba(TEXT)).hover(|s| s.bg(rgba(ACCENT_HOVER))))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.ext_do(ext, label);
+                                                    this.ext_do_ui(ext, label, cx);
                                                     cx.notify();
                                                 }))
                                         },
