@@ -61,6 +61,9 @@ struct Running {
     wait: HashMap<u64, Wait>,
     /// Running server tasks ("Indexing") by token.
     progress: HashMap<String, String>,
+    /// Ask again for every open file's problems (pull servers): what was asked while the
+    /// project loaded may have come back empty.
+    repull: bool,
 }
 
 #[derive(Default)]
@@ -168,6 +171,7 @@ impl Ki {
                                 sent: HashMap::new(),
                                 wait: HashMap::new(),
                                 progress: HashMap::new(),
+                                repull: false,
                             }),
                             Err(e) => State::Off(format!("{name}: {e}")),
                         },
@@ -226,6 +230,7 @@ impl Ki {
                 continue;
             };
             let mut open = vec![];
+            let again = std::mem::take(&mut r.repull);
             for t in &self.tabs {
                 let Doc::File { path, buf } = &t.doc else {
                     continue;
@@ -236,7 +241,8 @@ impl Ki {
                 open.push(path.clone());
                 let uri = lsp::uri(path);
                 match r.sent.get(path) {
-                    Some(&e) if e == buf.edits => continue,
+                    Some(&e) if e == buf.edits && !(again && r.client.pull) => continue,
+                    Some(&e) if e == buf.edits => {}
                     Some(_) => r.client.notify(
                         "textDocument/didChange",
                         json!({ "textDocument": { "uri": uri, "version": buf.edits },
@@ -310,6 +316,7 @@ impl Ki {
                     }
                 }
                 "workspace/applyEdit" => self.apply_workspace_edit(&params["edit"], None),
+                "workspace/diagnostic/refresh" | "initialized" => r.repull = true,
                 "$/progress" => {
                     let token = params["token"].to_string();
                     let v = &params["value"];
@@ -320,6 +327,7 @@ impl Ki {
                         }
                         Some("end") => {
                             r.progress.remove(&token);
+                            r.repull = true;
                         }
                         _ => {}
                     }

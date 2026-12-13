@@ -99,7 +99,8 @@ impl Client {
                         "publishDiagnostics": {},
                         "diagnostic": {}
                     },
-                    "workspace": { "workspaceEdit": { "documentChanges": true }, "applyEdit": true }
+                    "workspace": { "workspaceEdit": { "documentChanges": true }, "applyEdit": true,
+                                   "diagnostics": { "refreshSupport": true } }
                 }
             }
         }));
@@ -159,6 +160,10 @@ impl Client {
                         Value::Null
                     };
                     self.send(&json!({ "jsonrpc": "2.0", "id": v["id"], "result": result }));
+                    // "Ask me for problems again" (the project finished loading, a file changed).
+                    if method == "workspace/diagnostic/refresh" {
+                        out.push(Msg::Note { method: method.to_string(), params: Value::Null });
+                    }
                 }
                 (_, Some(method)) => out.push(Msg::Note {
                     method: method.to_string(),
@@ -172,6 +177,8 @@ impl Client {
                     for q in std::mem::take(&mut self.queued) {
                         self.send(&q);
                     }
+                    // Files opened before this reply were never asked for their problems.
+                    out.push(Msg::Note { method: "initialized".into(), params: Value::Null });
                 }
                 (Some(id), None) => out.push(Msg::Reply {
                     id,
