@@ -27,6 +27,10 @@ pub(crate) struct ExtHostUi {
     registered: HashSet<String>,
     /// Context keys extensions set (`setContext`), read by `when` clauses.
     context: HashMap<String, Value>,
+    /// Their sidebar panels (view containers), each a dock entry; `Panel::Ext` indexes this.
+    pub(crate) containers: Vec<Container>,
+    /// Their tree views, in the containers above.
+    views: Vec<View>,
     pub(crate) items: Vec<StatusItem>,
     pub(crate) notes: Vec<ExtNote>,
     /// Files the host has, as last sent.
@@ -44,6 +48,36 @@ pub(crate) struct ExtHostUi {
     providers: Vec<Provider>,
     /// KI's questions to providers, by request id, until answered.
     pending: HashMap<u32, Pending>,
+}
+
+/// An extension's sidebar panel.
+pub(crate) struct Container {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    /// One of the extension's SVG files, or a codicon as "$(name)".
+    icon: Option<String>,
+}
+
+/// A tree an extension fills (`window.createTreeView`).
+struct View {
+    id: String,
+    name: String,
+    container: String,
+    when: Option<String>,
+    /// The extension gave its data provider (else it is started with `onView:`).
+    registered: bool,
+    started: bool,
+    message: Option<String>,
+    /// Children by parent handle ("" for the top), as the extension gave them.
+    items: HashMap<String, Vec<Value>>,
+    /// Expanded items.
+    open: HashSet<String>,
+    /// Asked for, not answered yet.
+    asked: HashSet<String>,
+    /// The section is folded shut.
+    folded: bool,
+    /// Counts refreshes: answers asked for before the last one are dropped.
+    generation: u32,
 }
 
 /// What a provider gives.
@@ -73,6 +107,8 @@ enum Pending {
     Resolve(u64),
     /// Formatting of a file at this edit count; save after if true.
     Format(PathBuf, u64, bool),
+    /// Children of these items (handles; "" for the top) of a tree view.
+    Tree(String, Vec<String>, u32),
 }
 
 impl ExtHostUi {
@@ -139,6 +175,12 @@ impl Ki {
             x.keys = exts.iter().flat_map(declared_keys).collect();
             x.registered.clear();
             x.context.clear();
+            (x.containers, x.views) = (vec![], vec![]);
+            for e in &exts {
+                let (c, v) = declared_views(e);
+                x.containers.extend(c);
+                x.views.extend(v);
+            }
             if exts.is_empty() {
                 x.getting = None;
                 return true;
@@ -216,6 +258,17 @@ impl Ki {
     /// Answers one call from the host. True if anything shows differently.
     fn exthost_call(&mut self, req: u32, service: &str, method: &str, args: &[Value]) -> bool {
         trace(&format!("<- {service}.{method} {}", Value::Array(args.to_vec())));
+        // The host forwards here the commands it doesn't have, the window's own ones among them.
+        if (service, method) == ("MainThreadCommands", "$executeCommand") {
+            let id = args.first().and_then(Value::as_str).unwrap_or("");
+            let rest = args.get(1).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            if self.window_command(id, rest) {
+                if let Some(h) = &mut self.exthost.host {
+                    h.reply(req, None);
+                }
+                return true;
+            }
+        }
         let x = &mut self.exthost;
         let s = |i: usize| {
             args.get(i)
@@ -464,6 +517,53 @@ impl Ki {
                     self.status = Some(format!("Could not save {key}: {e}").into());
                 }
                 self.ext_settings_changed(vec![key]);
+            }
+            ("MainThreadTreeViews", "$registerTreeViewDataProvider") => {
+                let id = s(0);
+                if let Some(v) = x.views.iter_mut().find(|v| v.id == id) {
+                    v.registered = true;
+                }
+                self.ext_tree_fetch(&id, vec![String::new()]);
+                changed = true;
+            }
+            ("MainThreadTreeViews", "$refresh") => {
+                let id = s(0);
+                if let Some(v) = x.views.iter_mut().find(|v| v.id == id) {
+                    v.items.clear();
+                    v.asked.clear();
+                    v.generation += 1;
+                }
+                self.ext_tree_fetch(&id, vec![String::new()]);
+                changed = true;
+            }
+            ("MainThreadTreeViews", "$setMessage") => {
+                let id = s(0);
+                let m = match args.get(1) {
+                    Some(Value::String(t)) => t.clone(),
+                    Some(o) => o["value"].as_str().unwrap_or("").to_string(),
+                    None => String::new(),
+                };
+                if let Some(v) = x.views.iter_mut().find(|v| v.id == id) {
+                    v.message = (!m.is_empty()).then_some(m);
+                }
+                changed = true;
+            }
+            ("MainThreadTreeViews", "$setTitle") => {
+                let id = s(0);
+                if let Some(v) = x.views.iter_mut().find(|v| v.id == id)
+                    && let Some(t) = args.get(1).and_then(Value::as_str)
+                {
+                    v.name = t.to_string();
+                }
+                changed = true;
+            }
+            ("MainThreadTreeViews", "$disposeTree") => {
+                let id = s(0);
+                if let Some(v) = x.views.iter_mut().find(|v| v.id == id) {
+                    v.registered = false;
+                    v.items.clear();
+                }
+                changed = true;
             }
             ("MainThreadCommands", "$registerCommand") => {
                 x.registered.insert(s(0));
@@ -872,6 +972,16 @@ impl Ki {
             "resourceExtname" => json!(path.and_then(|p| p.extension()).map(|e| format!(".{}", e.to_string_lossy()))),
             "resourceFilename" => json!(path.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string())),
             "resourceScheme" => json!(path.map(|_| "file")),
+            k if k.starts_with("config.") => {
+                let key = &k["config.".len()..];
+                let (user, project) = self.settings.others();
+                project
+                    .get(key)
+                    .or(user.get(key))
+                    .cloned()
+                    .or_else(|| exthost::declared(&self.exthost.exts).into_iter().find(|d| d.0 == key).map(|d| d.1))
+                    .unwrap_or(Value::Null)
+            }
             k => self.exthost.context.get(k).cloned().unwrap_or(Value::Null),
         }
     }
@@ -892,6 +1002,243 @@ impl Ki {
         );
     }
 
+    /// Runs a command an extension gave (a tree item's, a quick fix's) with its arguments:
+    /// the window's own ones here, the rest in the host.
+    pub(crate) fn ext_run(&mut self, id: &str, args: Vec<Value>) {
+        if self.window_command(id, &args) {
+            return;
+        }
+        self.exthost_sync();
+        let mut all = vec![json!(id)];
+        all.extend(args);
+        if let Some(h) = &mut self.exthost.host {
+            h.call("ExtHostCommands", "$executeContributedCommand", Value::Array(all));
+        }
+    }
+
+    /// The VS Code window's commands KI carries out itself; false for any other.
+    // ponytail: only opening files so far; add others as extensions are found using them.
+    fn window_command(&mut self, id: &str, args: &[Value]) -> bool {
+        match id {
+            // (uri, [column, { selection }] or { selection }, label)
+            "_workbench.open" | "vscode.open" => {
+                let Some(p) = args.first().and_then(path_of) else {
+                    return false;
+                };
+                let opts = args.get(1).map(|o| match o {
+                    Value::Array(a) => a.get(1).cloned().unwrap_or(Value::Null),
+                    o => o.clone(),
+                });
+                let sel = opts.as_ref().map(|o| &o["selection"]).filter(|s| !s.is_null()).cloned();
+                match sel {
+                    Some(s) => {
+                        let n = |k: &str| s[k].as_u64().unwrap_or(1).saturating_sub(1) as usize;
+                        self.goto16(p, n("startLineNumber"), n("startColumn"));
+                    }
+                    None => self.open(p),
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Opens an extension's sidebar panel (by its container id) and asks for its trees.
+    pub(crate) fn show_ext_container(&mut self, id: &str) {
+        match self.exthost.containers.iter().position(|c| c.id == id) {
+            Some(i) => {
+                self.show_panel(Panel::Ext(i as u16));
+                self.ext_views_load(i);
+            }
+            None => self.status = Some("That extension is not running".into()),
+        }
+    }
+
+    /// The views of container `i` that show now (their `when` holds).
+    fn ext_views_of(&self, i: usize) -> Vec<usize> {
+        let Some(c) = self.exthost.containers.get(i) else {
+            return vec![];
+        };
+        (0..self.exthost.views.len())
+            .filter(|&j| {
+                let v = &self.exthost.views[j];
+                v.container == c.id && v.when.as_deref().is_none_or(|w| self.when_holds(w))
+            })
+            .collect()
+    }
+
+    /// Starts the extensions behind container `i`'s views, or asks for their top items.
+    fn ext_views_load(&mut self, i: usize) {
+        for j in self.ext_views_of(i) {
+            let v = &mut self.exthost.views[j];
+            let id = v.id.clone();
+            if v.registered {
+                if !v.items.contains_key("") {
+                    self.ext_tree_fetch(&id, vec![String::new()]);
+                }
+            } else if !std::mem::replace(&mut v.started, true)
+                && let Some(h) = &mut self.exthost.host
+            {
+                h.call("ExtHostExtensionService", "$activateByEvent", json!([format!("onView:{id}"), 0]));
+            }
+        }
+    }
+
+    /// Asks view `id` for the children of `handles` ("" for its top), unless asked already.
+    fn ext_tree_fetch(&mut self, id: &str, handles: Vec<String>) {
+        let x = &mut self.exthost;
+        let Some(v) = x.views.iter_mut().find(|v| v.id == id && v.registered) else {
+            return;
+        };
+        let handles: Vec<String> = handles.into_iter().filter(|h| v.asked.insert(h.clone())).collect();
+        let Some(h) = &mut x.host else { return };
+        if handles.is_empty() {
+            return;
+        }
+        let req = h.call("ExtHostTreeViews", "$getChildren", json!([id, handles]));
+        let generation = v.generation;
+        x.pending.insert(req, Pending::Tree(id.to_string(), handles, generation));
+    }
+
+    /// A click on a tree item: it opens or closes, and runs its command.
+    fn ext_tree_click(&mut self, view: &str, item: &Value) {
+        let handle = item["handle"].as_str().unwrap_or("").to_string();
+        if item["collapsibleState"].as_u64().unwrap_or(0) > 0
+            && let Some(v) = self.exthost.views.iter_mut().find(|v| v.id == view)
+        {
+            let open = !v.open.remove(&handle);
+            if open {
+                v.open.insert(handle.clone());
+            }
+            let load = open && !v.items.contains_key(&handle);
+            if let Some(h) = &mut self.exthost.host {
+                h.call("ExtHostTreeViews", "$setExpanded", json!([view, handle, open]));
+            }
+            if load {
+                self.ext_tree_fetch(view, vec![handle.clone()]);
+            }
+        }
+        if let Some(id) = item["command"]["id"].as_str() {
+            let args = item["command"]["arguments"].as_array().cloned().unwrap_or_default();
+            self.ext_run(id, args);
+        }
+    }
+
+    /// The dock picture of an extension's panel.
+    pub(crate) fn ext_container_icon(&self, id: &str, color: u32, size: f32) -> AnyElement {
+        let icon = self.exthost.containers.iter().find(|c| c.id == id).and_then(|c| c.icon.clone());
+        let path = match icon.as_deref() {
+            Some(i) if i.starts_with("$(") => format!("codicon/{}.svg", i.trim_start_matches("$(").trim_end_matches(')')),
+            Some(i) if i.ends_with(".svg") => format!("extfile/{i}"),
+            _ => "icons/blocks.svg".into(),
+        };
+        svg().path(path).size(u(size)).flex_none().text_color(rgba(color)).into_any_element()
+    }
+
+    /// The dock entries the running extensions offer ("ext|id|title").
+    pub(crate) fn ext_dock_keys(&self) -> Vec<String> {
+        // Panels whose views are all off (their `when`) are not offered.
+        (0..self.exthost.containers.len())
+            .filter(|&i| !self.ext_views_of(i).is_empty())
+            .map(|i| format!("ext|{}|{}", self.exthost.containers[i].id, self.exthost.containers[i].title))
+            .collect()
+    }
+
+    /// Container `i`'s panel: each view a section of its tree.
+    pub(crate) fn ext_panel(&self, d: Div, i: usize, cx: &mut Context<Self>) -> Div {
+        let Some(c) = self.exthost.containers.get(i) else {
+            return d.child(note("blocks", "Not running", "The extension behind this panel is not running."));
+        };
+        let mut body = vec![];
+        let mut n = 0u64;
+        for j in self.ext_views_of(i) {
+            let v = &self.exthost.views[j];
+            let (id, folded) = (v.id.clone(), v.folded);
+            body.push(
+                div()
+                    .id(ElementId::NamedInteger("ext-view".into(), j as u64))
+                    .h(u(ROW_H))
+                    .px(u(6.))
+                    .flex()
+                    .items_center()
+                    .gap(u(4.))
+                    .rounded(u(R_ROW))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+                    .child(codicon_svg(if folded { "chevron-right" } else { "chevron-down" }, TEXT_3))
+                    .child(clip(v.name.to_uppercase()).text_size(u(TINY_SIZE)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_2)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(v) = this.exthost.views.iter_mut().find(|v| v.id == id) {
+                            v.folded = !v.folded;
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+            if folded {
+                continue;
+            }
+            if let Some(m) = &v.message {
+                body.push(div().px(u(10.)).py(u(4.)).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)).whitespace_normal().child(m.clone()).into_any_element());
+            }
+            if !v.items.contains_key("") {
+                body.push(div().px(u(10.)).py(u(4.)).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)).child("Loading…").into_any_element());
+                continue;
+            }
+            // Depth-first, open items' children under them.
+            let mut stack: Vec<(usize, &Value)> = v.items[""].iter().rev().map(|it| (0, it)).collect();
+            while let Some((depth, it)) = stack.pop() {
+                let h = it["handle"].as_str().unwrap_or("");
+                let kids = it["collapsibleState"].as_u64().unwrap_or(0) > 0;
+                let open = kids && v.open.contains(h);
+                if open && let Some(ch) = v.items.get(h) {
+                    stack.extend(ch.iter().rev().map(|c| (depth + 1, c)));
+                }
+                let label = it["label"]["label"]
+                    .as_str()
+                    .or(it["label"].as_str())
+                    .map(String::from)
+                    .or_else(|| it["resourceUri"]["path"].as_str().and_then(|p| p.rsplit('/').next()).map(String::from))
+                    .unwrap_or_default();
+                let desc = it["description"].as_str().unwrap_or("").to_string();
+                let tooltip = match &it["tooltip"] {
+                    Value::String(t) => t.clone(),
+                    o => o["value"].as_str().unwrap_or("").to_string(),
+                };
+                let (view, item) = (v.id.clone(), it.clone());
+                n += 1;
+                body.push(
+                    div()
+                        .id(ElementId::NamedInteger("ext-item".into(), (j as u64) << 32 | n))
+                        .h(u(ROW_H))
+                        .pl(u(6. + 14. * depth as f32))
+                        .pr(u(10.))
+                        .flex()
+                        .items_center()
+                        .gap(u(6.))
+                        .rounded(u(R_ROW))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+                        .child(div().w(u(14.)).flex_none().when(kids, |d| d.child(codicon_svg(if open { "chevron-down" } else { "chevron-right" }, TEXT_3))))
+                        .when_some(it["themeIcon"]["id"].as_str(), |d, i| d.child(codicon_svg(i, TEXT_2)))
+                        .child(clip(label).flex_shrink_0().max_w(u(220.)))
+                        .when(!desc.is_empty(), |d| d.child(clip(desc).text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3))))
+                        .when(!tooltip.is_empty(), |d| d.tooltip(super::tip(tooltip, None)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.ext_tree_click(&view, &item);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        if body.is_empty() {
+            body.push(note("blocks", "Nothing to show", "This extension's views are hidden right now.").into_any_element());
+        }
+        d.child(section_head(c.title.clone()))
+            .child(div().id("ext-panel").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(u(1.)).children(body))
+    }
+
     /// Whether a provider of `f` has yet to answer.
     pub(crate) fn ext_waiting(&self, f: Feature) -> bool {
         self.exthost.pending.values().any(|p| match p {
@@ -899,6 +1246,7 @@ impl Ki {
             Pending::Hover(_) => f == Feature::Hover,
             Pending::Actions(_) | Pending::Resolve(_) => f == Feature::Actions,
             Pending::Format(..) => f == Feature::Format,
+            Pending::Tree(..) => false,
         })
     }
 
@@ -1037,12 +1385,8 @@ impl Ki {
             self.apply_workspace_edit(&a["edit"], None);
         }
         if let Some(id) = x["command"]["id"].as_str() {
-            self.exthost_sync();
-            let mut args = vec![json!(id)];
-            args.extend(x["command"]["arguments"].as_array().cloned().unwrap_or_default());
-            if let Some(h) = &mut self.exthost.host {
-                h.call("ExtHostCommands", "$executeContributedCommand", Value::Array(args));
-            }
+            let args = x["command"]["arguments"].as_array().cloned().unwrap_or_default();
+            self.ext_run(id, args);
         }
         if let Some(t) = a["title"].as_str() {
             self.status = Some(t.to_string().into());
@@ -1088,6 +1432,35 @@ impl Ki {
                 });
                 if !(a["edit"].is_null() && v["command"].is_null()) {
                     self.ext_run_action(&a);
+                }
+            }
+            Pending::Tree(id, handles, generation) => {
+                let Some(view) = self.exthost.views.iter_mut().find(|v| v.id == id && v.generation == generation) else {
+                    return;
+                };
+                for h in &handles {
+                    view.asked.remove(h);
+                    view.items.entry(h.clone()).or_default();
+                }
+                let mut more = vec![];
+                for part in v.as_array().into_iter().flatten().filter_map(Value::as_array) {
+                    let Some(h) = part.first().and_then(Value::as_u64).and_then(|i| handles.get(i as usize)) else {
+                        continue;
+                    };
+                    let kids: Vec<Value> = part[1..].to_vec();
+                    for k in &kids {
+                        // Open (by the user, or the extension's Expanded state) and not loaded: ask.
+                        if let Some(kh) = k["handle"].as_str()
+                            && (k["collapsibleState"] == 2 && view.open.insert(kh.to_string()) || view.open.contains(kh))
+                            && !view.items.contains_key(kh)
+                        {
+                            more.push(kh.to_string());
+                        }
+                    }
+                    view.items.insert(h.clone(), kids);
+                }
+                if !more.is_empty() {
+                    self.ext_tree_fetch(&id, more);
                 }
             }
             Pending::Format(path, at, save) => {
@@ -1252,6 +1625,63 @@ fn marker(m: &Value) -> lsp::Diag {
 }
 
 /// The commands an extension lists for the palette.
+/// A codicon as a picture.
+fn codicon_svg(name: &str, color: u32) -> Svg {
+    svg().path(format!("codicon/{name}.svg")).size(u(14.)).flex_none().text_color(rgba(color))
+}
+
+/// An extension's sidebar panels and the tree views in them. Views it puts in VS Code's
+/// own panels (Explorer, Source Control…) go into one panel named after the extension.
+// ponytail: webview views are left out until KI shows webviews.
+fn declared_views(e: &exthost::Ext) -> (Vec<Container>, Vec<View>) {
+    let c = &e.manifest["contributes"];
+    let mut cs = vec![];
+    for kind in ["activitybar", "panel"] {
+        for k in c["viewsContainers"][kind].as_array().into_iter().flatten() {
+            let (Some(id), Some(title)) = (k["id"].as_str(), k["title"].as_str()) else {
+                continue;
+            };
+            let icon = k["icon"].as_str().map(|i| {
+                if i.starts_with("$(") { i.to_string() } else { e.dir.join(i).to_string_lossy().to_string() }
+            });
+            cs.push(Container { id: id.into(), title: title.into(), icon });
+        }
+    }
+    let own = format!("{}.views", e.id());
+    let mut vs = vec![];
+    for (cid, list) in c["views"].as_object().into_iter().flatten() {
+        for v in list.as_array().into_iter().flatten() {
+            let (Some(id), Some(name)) = (v["id"].as_str(), v["name"].as_str()) else {
+                continue;
+            };
+            if v["type"] == "webview" {
+                continue;
+            }
+            let container = if cs.iter().any(|x| &x.id == cid) { cid.clone() } else { own.clone() };
+            vs.push(View {
+                id: id.into(),
+                name: name.into(),
+                container,
+                when: v["when"].as_str().map(String::from),
+                registered: false,
+                started: false,
+                message: None,
+                items: HashMap::new(),
+                open: HashSet::new(),
+                asked: HashSet::new(),
+                folded: false,
+                generation: 0,
+            });
+        }
+    }
+    if vs.iter().any(|v| v.container == own) {
+        let title = e.manifest["displayName"].as_str().or(e.manifest["name"].as_str()).unwrap_or("Extension");
+        cs.push(Container { id: own, title: title.into(), icon: None });
+    }
+    cs.retain(|c| vs.iter().any(|v| v.container == c.id));
+    (cs, vs)
+}
+
 /// An extension's keyboard shortcuts (the Windows one where it gives one) in KI's terms.
 fn declared_keys(e: &exthost::Ext) -> Vec<(String, String, Option<String>)> {
     let os = if cfg!(windows) { "win" } else if cfg!(target_os = "macos") { "mac" } else { "linux" };

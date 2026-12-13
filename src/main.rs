@@ -339,6 +339,10 @@ impl AssetSource for Assets {
         if let Some(name) = path.strip_prefix("codicon/").and_then(|p| p.strip_suffix(".svg")) {
             return Ok(exthost::codicon(name).map(|s| Cow::Borrowed(s.as_bytes())));
         }
+        // An extension's own picture (its panel icon), by its path on disk.
+        if let Some(p) = path.strip_prefix("extfile/") {
+            return Ok(std::fs::read(p).ok().map(Cow::Owned));
+        }
         Ok(ASSETS
             .iter()
             .find(|(p, _)| *p == path)
@@ -415,6 +419,7 @@ fn panel_name(p: Panel) -> &'static str {
         Panel::Problems => "Problems",
         Panel::Debug => "Run and debug",
         Panel::History => "History",
+        Panel::Ext(_) => "Extension",
     }
 }
 
@@ -1211,6 +1216,8 @@ enum DockItem {
     Panel(Panel),
     Browser,
     Web(String, String),
+    /// An extension's panel: its container id and title.
+    Ext(String, String),
 }
 
 const DOCK_DEFAULT: &str = "files\nsearch\ngit\nextensions\ndebug";
@@ -1230,6 +1237,10 @@ fn dock_item(s: &str) -> Option<DockItem> {
         "problems" => DockItem::Panel(Panel::Problems),
         "github" => DockItem::Panel(Panel::Profile),
         "browser" => DockItem::Browser,
+        _ if s.starts_with("ext|") => {
+            let mut p = s[4..].splitn(2, '|');
+            DockItem::Ext(p.next()?.to_string(), p.next()?.to_string())
+        }
         _ => {
             let mut p = s.strip_prefix("web|")?.splitn(2, '|');
             DockItem::Web(p.next()?.to_string(), p.next()?.to_string())
@@ -1255,11 +1266,13 @@ fn dock_look(item: &DockItem) -> (&'static str, String, Option<Cmd>) {
                 Panel::Debug => ("play", Some(Cmd::ShowDebug)),
                 Panel::Problems => ("warning", Some(Cmd::Problems)),
                 Panel::Profile => ("github", None),
+                Panel::Ext(_) => ("blocks", None),
             };
             (ic, if *p == Panel::Profile { "GitHub and account".into() } else { panel_name(*p).into() }, cmd)
         }
         DockItem::Browser => ("globe", "Browser".into(), Some(Cmd::Browser)),
         DockItem::Web(name, _) => ("globe", name.clone(), None),
+        DockItem::Ext(_, title) => ("blocks", title.clone(), None),
     }
 }
 
@@ -1307,6 +1320,8 @@ enum Panel {
     Problems,
     Debug,
     History,
+    /// An extension's panel: an index into `exthost.containers`.
+    Ext(u16),
 }
 
 /// A sidebar text box that has the keyboard.
@@ -7099,6 +7114,7 @@ impl Ki {
                                 Panel::Problems => self.problems_panel(d, cx),
                                 Panel::Debug => self.debug_panel(d, cx),
                                 Panel::History => self.history_panel(d, cx),
+                                Panel::Ext(i) => self.ext_panel(d, i as usize, cx),
                             }),
                     )
                     .child(self.sidebar_dock(cx)),
@@ -10073,6 +10089,7 @@ impl Ki {
                 DockItem::Panel(p) => self.panel == *p,
                 DockItem::Browser => active_web.as_deref() == Some(""),
                 DockItem::Web(_, url) => active_web.as_deref() == Some(url.as_str()),
+                DockItem::Ext(id, _) => matches!(self.panel, Panel::Ext(i) if self.exthost.containers.get(i as usize).is_some_and(|c| &c.id == id)),
             };
             let el = div()
                 .id(("dock", i))
@@ -10088,6 +10105,7 @@ impl Ki {
                 .when(on, |d| d.bg(rgba(SELECT)))
                 .child(match &item {
                     DockItem::Web(name, _) => avatar(name, 18.).into_any_element(),
+                    DockItem::Ext(id, _) => self.ext_container_icon(id, if on { TEXT_STRONG } else { TEXT_2 }, 16.),
                     _ => icon(ic, if on { TEXT_STRONG } else { TEXT_2 }).into_any_element(),
                 })
                 .tooltip(tip(label, cmd.and_then(|c| self.keys(c))))
@@ -10096,6 +10114,7 @@ impl Ki {
                         DockItem::Panel(p) => this.show_panel(*p),
                         DockItem::Browser => this.open_browser(),
                         DockItem::Web(_, url) => this.open_web(url.clone()),
+                        DockItem::Ext(id, _) => this.show_ext_container(id),
                     }
                     cx.notify();
                 }));
@@ -10476,6 +10495,7 @@ impl Ki {
                     row(("dock-rest", i).into())
                         .child(match &item {
                             DockItem::Web(name, _) => avatar(name, 16.).into_any_element(),
+                            DockItem::Ext(id, _) => self.ext_container_icon(id, TEXT_2, 16.),
                             _ => icon(ic, TEXT_2).into_any_element(),
                         })
                         .child(clip(label))
@@ -10485,6 +10505,7 @@ impl Ki {
                                 DockItem::Panel(p) => this.show_panel(*p),
                                 DockItem::Browser => this.open_browser(),
                                 DockItem::Web(_, url) => this.open_web(url.clone()),
+                                DockItem::Ext(id, _) => this.show_ext_container(id),
                             }
                             cx.notify();
                         })),
@@ -10507,7 +10528,9 @@ impl Ki {
     fn dock_menu_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let list = self.dock_list();
         let mut keys: Vec<String> = DOCK_CHOICES.iter().map(|s| s.to_string()).collect();
-        keys.extend(list.iter().filter(|k| !DOCK_CHOICES.contains(&k.as_str())).cloned());
+        keys.extend(self.ext_dock_keys());
+        let more: Vec<String> = list.iter().filter(|k| !keys.contains(k)).cloned().collect();
+        keys.extend(more);
         Self::popover_card()
             .w(u(240.))
             .p(u(6.))
@@ -10535,6 +10558,7 @@ impl Ki {
                         .child(div().size(u(16.)).flex_none().when(on, |d| d.child(icon("check", TEXT_STRONG))))
                         .child(match &item {
                             DockItem::Web(name, _) => avatar(name, 16.).into_any_element(),
+                            DockItem::Ext(id, _) => self.ext_container_icon(id, TEXT_2, 16.),
                             _ => icon(ic, TEXT_2).into_any_element(),
                         })
                         .child(clip(label))
