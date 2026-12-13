@@ -152,7 +152,9 @@ impl Page {
         let state = Rc::new(RefCell::new(State { loading: true, ..State::default() }));
         let inbox: Rc<RefCell<Vec<String>>> = Rc::default();
         let (s1, ib, w) = (state.clone(), inbox.clone(), web.clone());
-        let init = EXT_INIT.replace("__LOOK__", &web.look.lock().map(|l| l.clone()).unwrap_or_default());
+        let init = EXT_INIT
+            .replace("__LOOK__", &web.look.lock().map(|l| l.clone()).unwrap_or_default())
+            .replace("__STATE__", &web.state.lock().map(|s| s.clone()).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "null".into()));
         let mut ctx = wry::WebContext::new(Some(crate::settings::config_dir().join("webviews")));
         let view = wry::WebViewBuilder::new_with_web_context(&mut ctx)
             .with_custom_protocol("kiwv".into(), move |_, req| serve(&w, req.uri().path()))
@@ -249,6 +251,8 @@ pub struct ExtWeb {
     pub roots: Mutex<Vec<PathBuf>>,
     /// `[[css variable, value]…, body class, background]` as JSON, from KI's theme.
     pub look: Mutex<String>,
+    /// What the page saved last time (`setState`), as JSON, for `getState` until it saves again.
+    pub state: Mutex<String>,
 }
 
 /// The extension's links to its files (`asWebviewUri`) as links to `EXT_BASE`.
@@ -357,10 +361,20 @@ fn serves_extension_files() {
 const EXT_INIT: &str = r#"(() => {
   const ipc = (o) => window.ipc.postMessage(JSON.stringify(o));
   const key = 'ki-webview-state';
+  const saved = __STATE__;
   const api = Object.freeze({
     postMessage: (m) => ipc({ t: 'msg', m }),
-    getState: () => { try { return JSON.parse(sessionStorage.getItem(key)) ?? undefined; } catch { return undefined; } },
-    setState: (s) => { try { sessionStorage.setItem(key, JSON.stringify(s)); } catch {} return s; },
+    getState: () => {
+      try {
+        const s = sessionStorage.getItem(key);
+        return s === null ? (saved ?? undefined) : JSON.parse(s) ?? undefined;
+      } catch { return undefined; }
+    },
+    setState: (s) => {
+      try { sessionStorage.setItem(key, JSON.stringify(s)); } catch {}
+      ipc({ t: 'state', s });
+      return s;
+    },
   });
   let taken = false;
   window.acquireVsCodeApi = () => {
@@ -369,8 +383,9 @@ const EXT_INIT: &str = r#"(() => {
     return api;
   };
   window.__kiPost = (data) => window.dispatchEvent(new MessageEvent('message', { data }));
-  const [vars, kind, bg] = __LOOK__;
-  const css = `html { background: ${bg}; scrollbar-color: var(--vscode-scrollbarSlider-background) transparent; }
+  let [vars, kind, bg] = __LOOK__;
+  const sheet = new CSSStyleSheet();
+  const css = () => `html { background: ${bg}; scrollbar-color: var(--vscode-scrollbarSlider-background) transparent; }
 body { background-color: transparent; color: var(--vscode-foreground); font-family: var(--vscode-font-family); font-weight: var(--vscode-font-weight); font-size: var(--vscode-font-size); margin: 0; padding: 0 20px; }
 img, video { max-width: 100%; max-height: 100%; }
 a, a code { color: var(--vscode-textLink-foreground); }
@@ -384,15 +399,31 @@ blockquote { background: var(--vscode-textBlockQuote-background); border-color: 
     if (!h) return;
     for (const [k, v] of vars) h.style.setProperty(k, v);
     try {
-      const sheet = new CSSStyleSheet();
-      sheet.replaceSync(css);
-      document.adoptedStyleSheets = [sheet, ...document.adoptedStyleSheets];
+      sheet.replaceSync(css());
+      if (!document.adoptedStyleSheets.includes(sheet)) document.adoptedStyleSheets = [sheet, ...document.adoptedStyleSheets];
     } catch {}
   };
   const body = () => {
+    document.body.classList.remove('vscode-dark', 'vscode-light');
     document.body.classList.add(kind);
     document.body.dataset.vscodeThemeKind = kind;
   };
-  if (document.documentElement) paint(); else document.addEventListener('readystatechange', paint, { once: true });
-  if (document.body) body(); else document.addEventListener('DOMContentLoaded', body, { once: true });
+  // KI's theme changed.
+  window.__kiLook = (l) => {
+    [vars, kind, bg] = l;
+    paint();
+    if (document.body) body();
+  };
+  // The page's own scripts read the colours at once, so they go on as soon as <html> and
+  // <body> exist (the parser runs microtasks before each inline script).
+  let painted = false, bodied = false;
+  const watch = () => {
+    if (!painted && document.documentElement) { painted = true; paint(); }
+    if (!bodied && document.body) { bodied = true; body(); }
+    return painted && bodied;
+  };
+  if (!watch()) {
+    const mo = new MutationObserver(() => { if (watch()) mo.disconnect(); });
+    mo.observe(document, { childList: true, subtree: true });
+  }
 })();"#;

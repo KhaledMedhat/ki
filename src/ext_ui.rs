@@ -67,6 +67,13 @@ pub(crate) struct ExtHostUi {
     /// extension (`{id, location}`).
     web_providers: HashMap<String, Value>,
     web_next: u32,
+    /// Pages from last time still to bring back (`ext_session`'s shape): panels wait for
+    /// their extension's serializer, views give their saved state when resolved.
+    restore: Value,
+    /// The extensions behind those panels were asked to start (`onWebviewPanel:`).
+    restore_started: bool,
+    /// The theme pages were last given, for the editor and for the sidebar.
+    looks: (String, String),
 }
 
 /// An extension's webview.
@@ -80,6 +87,16 @@ pub(crate) struct WebRec {
     queue: Vec<String>,
     /// Shown, as last told to the extension.
     visible: bool,
+    view_type: String,
+    /// What the page saved last (`setState`), kept to bring it back next time.
+    state: Value,
+    /// Its options, for the same.
+    opts: Value,
+    panel_opts: Value,
+    /// A panel's tab icon.
+    icon: Option<PathBuf>,
+    /// A view's count on the dock (`badge`).
+    badge: u64,
 }
 
 /// What an extension's quick pick or input box asks.
@@ -178,6 +195,8 @@ struct View {
     asked: HashSet<String>,
     /// The section is folded shut.
     folded: bool,
+    /// Its count on the dock (`TreeView.badge`).
+    badge: u64,
     /// Counts refreshes: answers asked for before the last one are dropped.
     generation: u32,
 }
@@ -281,6 +300,7 @@ impl Ki {
             (x.containers, x.views) = (vec![], vec![]);
             x.webs.clear();
             x.web_providers.clear();
+            x.restore_started = false;
             for e in &exts {
                 let (c, v) = declared_views(e);
                 x.containers.extend(c);
@@ -755,6 +775,13 @@ impl Ki {
                     && let Some(t) = args.get(1).and_then(Value::as_str)
                 {
                     v.name = t.to_string();
+                }
+                changed = true;
+            }
+            ("MainThreadTreeViews", "$setBadge") => {
+                let id = s(0);
+                if let Some(v) = x.views.iter_mut().find(|v| v.id == id) {
+                    v.badge = args.get(1).and_then(|b| b["value"].as_u64()).unwrap_or(0);
                 }
                 changed = true;
             }
@@ -1756,13 +1783,55 @@ impl Ki {
             ("MainThreadWebviewPanels", "$createWebviewPanel") => {
                 let (handle, o) = (s(1), args.get(3).cloned().unwrap_or(Value::Null));
                 self.ext_web_new(&handle, args.first().unwrap_or(&Value::Null), &o["webviewOptions"], None);
+                if let Some(w) = self.exthost.webs.get_mut(&handle) {
+                    w.view_type = s(2);
+                    w.panel_opts = o["panelOptions"].clone();
+                }
                 let title = o["title"].as_str().unwrap_or("Extension").to_string();
-                let prev = self.active;
-                self.web_next += 1;
-                let id = self.web_next;
-                self.push_tab(title.into(), Doc::Web { id, url: format!("kiwv:{handle}") });
-                if args.get(4).is_some_and(|o| o["preserveFocus"] == true) {
-                    self.active = prev;
+                let show = args.get(4).cloned().unwrap_or(Value::Null);
+                self.ext_panel_tab(&handle, title, show["viewColumn"].as_i64().unwrap_or(-1), show["preserveFocus"] == true);
+            }
+            ("MainThreadWebviewPanels", "$registerSerializer") => {
+                // Panels of this type from last time come back.
+                let vt = s(0);
+                let all = self.exthost.restore["panels"].as_array().cloned().unwrap_or_default();
+                let (mine, rest): (Vec<Value>, Vec<Value>) = all.into_iter().partition(|p| p["viewType"] == vt.as_str());
+                self.exthost.restore["panels"] = json!(rest);
+                for p in mine {
+                    self.exthost.web_next += 1;
+                    let handle = format!("kiwv-panel-{}", self.exthost.web_next);
+                    self.ext_web_new(&handle, &Value::Null, &p["webviewOptions"], None);
+                    if let Some(w) = self.exthost.webs.get_mut(&handle) {
+                        w.view_type = vt.clone();
+                        w.state = p["state"].clone();
+                        w.panel_opts = p["panelOptions"].clone();
+                        if let Ok(mut st) = w.web.state.lock() {
+                            *st = p["state"].to_string();
+                        }
+                    }
+                    let title = p["title"].as_str().unwrap_or("Extension").to_string();
+                    self.ext_panel_tab(&handle, title.clone(), -1, true);
+                    let state = json!({
+                        "title": title,
+                        "state": p["state"],
+                        "panelOptions": p["panelOptions"],
+                        "webviewOptions": p["webviewOptions"],
+                        "active": false,
+                    });
+                    if let Some(h) = &mut self.exthost.host {
+                        h.call("ExtHostWebviewPanels", "$deserializeWebviewPanel", json!([handle, vt, state, 0]));
+                    }
+                }
+            }
+            ("MainThreadWebviewPanels", "$setIconPath") => {
+                let icon = args.get(1).and_then(|i| path_of(&i["dark"]).or_else(|| path_of(&i["light"])));
+                if let Some(w) = self.exthost.webs.get_mut(&s(0)) {
+                    w.icon = icon;
+                }
+            }
+            ("MainThreadWebviewViews", "$setWebviewViewBadge") => {
+                if let Some(w) = self.exthost.webs.get_mut(&s(0)) {
+                    w.badge = args.get(1).and_then(|b| b["value"].as_u64()).unwrap_or(0);
                 }
             }
             ("MainThreadWebviewPanels", "$setTitle") => {
@@ -1792,10 +1861,12 @@ impl Ki {
                 }
             }
             ("MainThreadWebviews", "$setOptions") => {
-                if let (Some(w), Some(roots)) = (self.exthost.webs.get(&s(0)), args.get(1).and_then(|o| o["localResourceRoots"].as_array())) {
-                    if let Ok(mut r) = w.web.roots.lock() {
+                if let Some(w) = self.exthost.webs.get_mut(&s(0)) {
+                    let o = args.get(1).cloned().unwrap_or(Value::Null);
+                    if let (Some(roots), Ok(mut r)) = (o["localResourceRoots"].as_array(), w.web.roots.lock()) {
                         *r = roots.iter().filter_map(path_of).collect();
                     }
+                    w.opts = o;
                 }
             }
             ("MainThreadWebviews", "$postMessage") => {
@@ -1846,7 +1917,117 @@ impl Ki {
         if let Ok(mut l) = web.look.lock() {
             *l = ext_look(view.is_some());
         }
-        self.exthost.webs.insert(handle.to_string(), WebRec { web, page: None, making: false, view, queue: vec![], visible: true });
+        self.exthost.webs.insert(
+            handle.to_string(),
+            WebRec {
+                web,
+                page: None,
+                making: false,
+                view,
+                queue: vec![],
+                visible: true,
+                view_type: String::new(),
+                state: Value::Null,
+                opts: opts.clone(),
+                panel_opts: Value::Null,
+                icon: None,
+                badge: 0,
+            },
+        );
+    }
+
+    /// Opens panel `handle`'s tab: in the focused pane, or beside it for `column` -2
+    /// (ViewColumn.Beside) or 1 and up (VS Code's second group on); `keep` leaves the
+    /// current tab in front.
+    fn ext_panel_tab(&mut self, handle: &str, title: String, column: i64, keep: bool) {
+        let prev = self.active;
+        self.web_next += 1;
+        let id = self.web_next;
+        self.push_tab(title.into(), Doc::Web { id, url: format!("kiwv:{handle}") });
+        let new = self.tabs.len() - 1;
+        if column == -2 || column >= 1 {
+            match self.panes.get(column.max(1) as usize).map(|p| p.id) {
+                Some(g) if column >= 1 => {
+                    self.tabs[new].group = g;
+                    self.show_tab(new);
+                }
+                _ => {
+                    self.active = prev.or(Some(new));
+                    self.split_right(Some(new));
+                }
+            }
+        }
+        if keep && column != -2 && column < 1 {
+            self.active = prev.or(Some(new));
+        }
+    }
+
+    /// Takes what to bring back from the session (see `ext_session`).
+    pub(crate) fn ext_restore(&mut self, v: Value) {
+        self.exthost.restore = if v.is_object() { v } else { json!({ "panels": [], "views": {} }) };
+        self.exthost.restore_started = false;
+    }
+
+    /// The extensions' pages to bring back next time: open panels (type, title, saved state,
+    /// options) and views' saved states, with any from last time not brought back yet.
+    pub(crate) fn ext_session(&self) -> Value {
+        let mut panels: Vec<Value> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.doc {
+                Doc::Web { url, .. } => url.strip_prefix("kiwv:").and_then(|h| self.exthost.webs.get(h)).map(|w| (t, w)),
+                _ => None,
+            })
+            .filter(|(_, w)| !w.view_type.is_empty())
+            .map(|(t, w)| {
+                json!({
+                    "viewType": w.view_type,
+                    "title": t.title.to_string(),
+                    "state": w.state,
+                    "webviewOptions": w.opts,
+                    "panelOptions": w.panel_opts,
+                })
+            })
+            .collect();
+        panels.extend(self.exthost.restore["panels"].as_array().cloned().unwrap_or_default());
+        let mut views = self.exthost.restore["views"].as_object().cloned().unwrap_or_default();
+        for w in self.exthost.webs.values() {
+            if let Some(v) = &w.view
+                && !w.state.is_null()
+            {
+                views.insert(v.clone(), w.state.clone());
+            }
+        }
+        if panels.is_empty() && views.is_empty() {
+            return Value::Null;
+        }
+        json!({ "panels": panels, "views": views })
+    }
+
+    /// A panel tab's icon (`WebviewPanel.iconPath`).
+    pub(crate) fn ext_tab_icon(&self, doc: &Doc) -> Option<AnyElement> {
+        let Doc::Web { url, .. } = doc else { return None };
+        let p = self.exthost.webs.get(url.strip_prefix("kiwv:")?)?.icon.clone()?;
+        Some(if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
+            svg().path(format!("extfile/{}", p.display())).size(u(14.)).flex_none().text_color(rgba(TEXT_2)).into_any_element()
+        } else {
+            img(p).size(u(14.)).flex_none().into_any_element()
+        })
+    }
+
+    /// The count an extension's sidebar panel shows on the dock: its views' badges.
+    pub(crate) fn ext_badge(&self, container: &str) -> usize {
+        let Some(i) = self.exthost.containers.iter().position(|c| c.id == container) else {
+            return 0;
+        };
+        self.ext_views_of(i)
+            .into_iter()
+            .map(|j| {
+                let v = &self.exthost.views[j];
+                let web = self.exthost.webs.values().filter(|w| w.view.as_deref() == Some(v.id.as_str())).map(|w| w.badge).sum::<u64>();
+                (v.badge + web) as usize
+            })
+            .sum()
     }
 
     /// Every frame: resolves sidebar webviews coming into view, makes the pages of webviews
@@ -1874,9 +2055,33 @@ impl Ki {
             self.exthost.web_next += 1;
             let handle = format!("kiwv-view-{}", self.exthost.web_next);
             self.ext_web_new(&handle, &ext, &Value::Null, Some(id.clone()));
+            let state = self.exthost.restore["views"][id.as_str()].clone();
+            if let Some(w) = self.exthost.webs.get_mut(&handle) {
+                w.view_type = id.clone();
+                w.state = state.clone();
+                if let Ok(mut st) = w.web.state.lock() {
+                    *st = state.to_string();
+                }
+            }
             let title = self.exthost.views.iter().find(|v| &v.id == id).map(|v| v.name.clone()).unwrap_or_default();
             if let Some(h) = &mut self.exthost.host {
-                h.ask("ExtHostWebviewViews", "$resolveWebviewView", json!([handle, id, title, null]));
+                h.ask("ExtHostWebviewViews", "$resolveWebviewView", json!([handle, id, title, state]));
+            }
+        }
+        // Panels from last time: their extensions start, and bring them back by registering
+        // a serializer (`$registerSerializer`).
+        if !self.exthost.restore_started
+            && let Some(h) = &mut self.exthost.host
+        {
+            self.exthost.restore_started = true;
+            let types: HashSet<String> = self.exthost.restore["panels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["viewType"].as_str().map(String::from))
+                .collect();
+            for t in types {
+                h.call("ExtHostExtensionService", "$activateByEvent", json!([format!("onWebviewPanel:{t}"), 0]));
             }
         }
         let in_view = if self.panes.is_empty() { self.active.into_iter().collect() } else { self.pane_tabs() };
@@ -1942,8 +2147,23 @@ impl Ki {
 
     /// Hands loaded pages their messages, and the extensions what the pages posted.
     fn ext_web_tick(&mut self) {
-        let mut out = vec![];
+        // KI's theme changed: pages take the new look.
+        let looks = (ext_look(false), ext_look(true));
+        let relook = looks != self.exthost.looks;
+        if relook {
+            self.exthost.looks = looks.clone();
+        }
+        let (mut out, mut saved) = (vec![], false);
         for (h, w) in self.exthost.webs.iter_mut() {
+            if relook {
+                let look = if w.view.is_some() { &looks.1 } else { &looks.0 };
+                if let Ok(mut l) = w.web.look.lock() {
+                    *l = look.clone();
+                }
+                if let Some(p) = &w.page {
+                    p.run(&format!("window.__kiLook && window.__kiLook({look})"));
+                }
+            }
             let Some(p) = &w.page else { continue };
             if !p.state.borrow().loading {
                 for m in w.queue.drain(..) {
@@ -1951,10 +2171,17 @@ impl Ki {
                 }
             }
             for m in p.inbox.borrow_mut().drain(..) {
-                if let Ok(v) = serde_json::from_str::<Value>(&m)
-                    && v["t"] == "msg"
-                {
-                    out.push(json!([h, v["m"].to_string(), { "value": [] }]));
+                let Ok(v) = serde_json::from_str::<Value>(&m) else { continue };
+                match v["t"].as_str() {
+                    Some("msg") => out.push(json!([h, v["m"].to_string(), { "value": [] }])),
+                    Some("state") => {
+                        w.state = v["s"].clone();
+                        saved = true;
+                        if let Ok(mut st) = w.web.state.lock() {
+                            *st = v["s"].to_string();
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1962,6 +2189,10 @@ impl Ki {
             for a in out {
                 host.call("ExtHostWebviews", "$onMessage", a);
             }
+        }
+        // A click inside a page doesn't redraw KI, so its state is saved here.
+        if saved {
+            self.save_session();
         }
     }
 
@@ -2533,6 +2764,7 @@ fn declared_views(e: &exthost::Ext) -> (Vec<Container>, Vec<View>) {
                 open: HashSet::new(),
                 asked: HashSet::new(),
                 folded: false,
+                badge: 0,
                 generation: 0,
             });
         }

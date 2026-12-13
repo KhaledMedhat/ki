@@ -14,6 +14,8 @@ pub struct Session {
     pub sidebar: bool,
     /// More folders shown in the tree beside the project (a multi-folder workspace).
     pub folders: Vec<PathBuf>,
+    /// Extensions' pages to bring back (`ExtHostUi::ext_session`).
+    pub ext: Value,
 }
 
 fn file(root: &Path) -> PathBuf {
@@ -31,7 +33,7 @@ impl Session {
             .iter()
             .map(|(p, r, c)| json!({ "path": p, "row": r, "col": c }))
             .collect();
-        json!({ "tabs": tabs, "active": self.active, "sidebar": self.sidebar, "folders": self.folders }).to_string()
+        json!({ "tabs": tabs, "active": self.active, "sidebar": self.sidebar, "folders": self.folders, "ext": self.ext }).to_string()
     }
 
     pub fn parse(text: &str) -> Option<Self> {
@@ -55,6 +57,7 @@ impl Session {
                 .as_array()
                 .map(|a| a.iter().filter_map(|f| Some(PathBuf::from(f.as_str()?))).collect())
                 .unwrap_or_default(),
+            ext: v["ext"].clone(),
         })
     }
 
@@ -83,6 +86,7 @@ mod tests {
             active: Some(0),
             sidebar: false,
             folders: vec![PathBuf::from(r"D:\other")],
+            ext: json!({ "panels": [{ "viewType": "x", "state": { "n": 2 } }], "views": {} }),
         };
         assert_eq!(Session::parse(&s.to_json()), Some(s));
         assert_eq!(Session::parse("nope"), None);

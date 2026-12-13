@@ -2792,6 +2792,7 @@ impl Ki {
         let Some(s) = session::Session::load(&self.root) else {
             return;
         };
+        self.ext_restore(s.ext.clone());
         let mut active = None;
         for (i, (path, row, col)) in s.tabs.into_iter().enumerate() {
             if !path.is_file() {
@@ -2840,6 +2841,7 @@ impl Ki {
             }),
             sidebar: self.show_sidebar,
             folders: self.folders.clone(),
+            ext: self.ext_session(),
         };
         let json = s.to_json();
         if json != self.session_saved {
@@ -10104,13 +10106,13 @@ impl Ki {
     fn sidebar_dock(&self, cx: &mut Context<Self>) -> Div {
         let changes = self.git.changes.len();
         // A circle for one digit; a pill only when the number needs it.
-        let badge = || div()
+        let badge = |n: usize| div()
             .absolute()
             .top(u(-4.))
             .right(u(-6.))
             .h(u(16.))
-            .when(changes < 10, |d| d.w(u(16.)))
-            .when(changes >= 10, |d| d.px(u(4.)))
+            .when(n < 10, |d| d.w(u(16.)))
+            .when(n >= 10, |d| d.px(u(4.)))
             .flex()
             .items_center()
             .justify_center()
@@ -10122,10 +10124,10 @@ impl Ki {
             .line_height(u(9.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgba(ON_ACCENT))
-            .child(if changes > 99 {
+            .child(if n > 99 {
                 "99+".into()
             } else {
-                changes.to_string()
+                n.to_string()
             });
         let active_web = self.active_tab().and_then(|t| match &t.doc {
             Doc::Web { url, .. } => Some(url.clone()),
@@ -10174,7 +10176,10 @@ impl Ki {
                     cx.notify();
                 }));
             Some(match k.as_str() {
-                "git" if changes > 0 => el.child(badge()),
+                "git" if changes > 0 => el.child(badge(changes)),
+                k if k.starts_with("ext|") && self.ext_badge(k.split('|').nth(1).unwrap_or("")) > 0 => {
+                    el.child(badge(self.ext_badge(k.split('|').nth(1).unwrap_or(""))))
+                }
                 "debug" if self.debug.as_ref().is_some_and(|s| !matches!(s.state, dap::State::Ended(_))) => {
                     el.child(div().absolute().top(u(5.)).right(u(5.)).size(u(7.)).rounded_full().bg(rgba(GIT_ADDED)))
                 }
@@ -10920,6 +10925,7 @@ impl Ki {
                         cx.notify();
                     }))
                     .when(t.path().is_some(), |d| d.child(file_mark(&t.title, TEXT_3)))
+                    .when_some(self.ext_tab_icon(&t.doc), |d, ic| d.child(ic))
                     .child(clip(t.title.clone()).max_w(u(200.)))
                     .child(
                         div()
