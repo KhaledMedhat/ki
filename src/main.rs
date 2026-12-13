@@ -1463,6 +1463,8 @@ struct Ki {
     vsx_typed: Option<Instant>,
     vsx_error: Option<String>,
     vsx_busy: bool,
+    /// Also list marketplace results that can't work in KI.
+    vsx_all: bool,
     vsx_rx: Vec<mpsc::Receiver<VsxMsg>>,
     vsx_details: HashMap<String, openvsx::Details>,
     /// How many files of each extension the project has (worked out once per folder).
@@ -2081,6 +2083,7 @@ impl Ki {
             vsx_typed: None,
             vsx_error: None,
             vsx_busy: false,
+            vsx_all: false,
             vsx_rx: vec![],
             vsx_details: HashMap::new(),
             proj_exts: None,
@@ -8810,6 +8813,7 @@ impl Ki {
         let mut ids: Vec<usize> = self.vsx_installed.iter().filter_map(|x| self.vsx.iter().position(|v| v.id == x.item.id)).collect();
         ids.extend(self.vsx_hits.iter().filter(|i| !ids.contains(i)).copied().collect::<Vec<_>>());
         ids.into_iter()
+            .filter(|&i| self.vsx_all || !matches!(self.vsx[i].fit, openvsx::Fit::No(_)) || self.vsx_installed.iter().any(|x| x.item.id == self.vsx[i].id))
             .map(|i| {
                 let it = &self.vsx[i];
                 let ins = self.vsx_installed.iter().find(|x| x.item.id == it.id);
@@ -8827,7 +8831,8 @@ impl Ki {
                         (true, _) => "In use".into(),
                         (_, Some(x)) if x.themes.len() + x.icons.len() > 1 => format!("Installed · {} variants", x.themes.len() + x.icons.len()),
                         (_, Some(_)) => "Installed".into(),
-                        _ if !usable => format!("v{}", it.version),
+                        _ if !usable => format!("Can't run in KI · v{}", it.version),
+                        _ if matches!(it.fit, openvsx::Fit::Partly(_)) => format!("Themes only · v{}", it.version),
                         _ => format!("Theme · v{}", it.version),
                     },
                     ready: on,
@@ -9021,6 +9026,7 @@ impl Ki {
         match r.ext {
             Ext::Vsx(_) if r.ready => vec![("Uninstall", false)],
             Ext::Vsx(_) if r.removable => vec![("Use", true), ("Uninstall", false)],
+            Ext::Vsx(i) if matches!(self.vsx[i].fit, openvsx::Fit::No(_)) => vec![],
             Ext::Vsx(_) => vec![("Install", true)],
             Ext::Server(i) if self.ext_off(servers::SERVERS[i].name) => vec![("Enable", true)],
             Ext::Server(_) if r.removable => vec![("Disable", false), ("Uninstall", false)],
@@ -9114,16 +9120,41 @@ impl Ki {
                     Some(format!("The marketplace did not answer: {e}"))
                 } else if rows.is_empty() {
                     Some("Nothing on Open VSX matches. Language support is listed above.".to_string())
-                } else if searching_q {
-                    Some("Install keeps what KI can use from an extension: its colour and file-icon themes. KI has no VS Code extension host, so other parts don't run.".to_string())
                 } else {
                     None
                 };
+                // Results that can't work here are hidden; say how many, and let them show.
+                let hidden = self.vsx_hits.iter().filter(|&&i| matches!(self.vsx[i].fit, openvsx::Fit::No(_))).count();
                 list = list.child(section_head(title.into()).child(
                     div().text_size(u(TINY_SIZE)).font_weight(FontWeight::NORMAL).text_color(rgba(TEXT_3)).child(if rows.is_empty() { String::new() } else { rows.len().to_string() }),
                 ));
                 if let Some(n) = note {
                     list = list.child(div().px(u(10.)).py(u(8.)).text_size(u(SMALL_SIZE)).text_color(rgba(if searching { FOCUS } else { TEXT_3 })).child(n));
+                }
+                if hidden > 0 && !searching {
+                    let all = self.vsx_all;
+                    let text = if all {
+                        format!("{hidden} of these can't run in KI. Hide them")
+                    } else if hidden == 1 {
+                        "1 result is hidden: it can't run in KI. Show it".to_string()
+                    } else {
+                        format!("{hidden} results are hidden: they can't run in KI. Show them")
+                    };
+                    list = list.child(
+                        div()
+                            .id("vsx-hidden")
+                            .px(u(10.))
+                            .py(u(6.))
+                            .text_size(u(SMALL_SIZE))
+                            .text_color(rgba(TEXT_3))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgba(TEXT)))
+                            .child(text)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.vsx_all = !all;
+                                cx.notify();
+                            })),
+                    );
                 }
                 for (k, r) in rows {
                     list = list.child(self.ext_row(k, r, cx));
@@ -9284,6 +9315,10 @@ impl Ki {
             }
             let d = self.vsx_details.get(&it.id);
             market = market
+                .child(fact("In KI", match &it.fit {
+                    openvsx::Fit::Works => "Works".to_string(),
+                    openvsx::Fit::Partly(s) | openvsx::Fit::No(s) => s.clone(),
+                }))
                 .child(fact("Publisher", if it.verified { format!("{} (verified)", it.publisher) } else { it.publisher.clone() }))
                 .child(fact("Version", it.version.clone()))
                 .child(fact("Downloads", openvsx::count(it.downloads)))
