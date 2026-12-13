@@ -21,6 +21,7 @@ mod terminal;
 mod theme;
 mod openvsx;
 mod remote;
+mod github;
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -541,6 +542,25 @@ fn pill_button(id: impl Into<ElementId>, label: impl Into<SharedString>, on: boo
         .text_color(rgba(if on { ON_ACCENT } else { TEXT_3 }))
         .when(on, |d| d.cursor_pointer().hover(|s| s.opacity(0.88)))
         .child(label.into())
+}
+
+/// A round tile with the first letter of `name`, in the accent.
+fn avatar(name: &str, size: f32) -> Div {
+    let letter = name.chars().find(|c| c.is_alphanumeric()).map_or('?', |c| c.to_ascii_uppercase());
+    div()
+        .size(u(size))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(rgba(ACCENT_SOFT))
+        .border_1()
+        .border_color(rgba(ACCENT_LINE))
+        .text_size(u((size * 0.45).max(10.)))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgba(FOCUS))
+        .child(letter.to_string())
 }
 
 /// An icon, a title and a line of text, for panels with nothing to list yet.
@@ -1383,6 +1403,16 @@ struct Ki {
     git: git::Status,
     commit_msg: String,
     profile: git::Profile,
+    /// GitHub through the gh CLI: account, pull requests, issues (None: not loaded yet).
+    hub: Option<github::Hub>,
+    hub_busy: bool,
+    /// Load it again at the next frame (the account panel or menu was opened).
+    hub_want: bool,
+    /// A sign-in is waiting for the browser.
+    hub_signing: bool,
+    /// The avatar's menu, and when a click outside last shut it.
+    account_menu: bool,
+    account_shut: Option<Instant>,
     shell: Option<terminal::Shell>,
     shell_err: Option<String>,
     show_term: bool,
@@ -1962,6 +1992,12 @@ impl Ki {
             git,
             commit_msg: String::new(),
             profile,
+            hub: None,
+            hub_busy: false,
+            hub_want: false,
+            hub_signing: false,
+            account_menu: false,
+            account_shut: None,
             shell: None,
             shell_err: None,
             show_term: false,
@@ -5691,7 +5727,10 @@ impl Ki {
         self.show_sidebar = true;
         match p {
             Panel::Git => self.git = git::status(&self.root),
-            Panel::Profile => self.profile = git::profile(&self.root),
+            Panel::Profile => {
+                self.profile = git::profile(&self.root);
+                self.hub_want = true;
+            }
             Panel::Extensions => self.ext_refresh(),
             _ => {}
         }
@@ -7850,8 +7889,11 @@ impl Ki {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                     .when(me, |d| d.bg(rgba(SELECT)))
-                    .child(
-                        div()
+                    .relative()
+                    .when(self.account_menu, |d| d.bg(rgba(SELECT)))
+                    .child(match self.hub.as_ref().and_then(|h| h.account.as_ref()) {
+                        Some(a) => avatar(&a.login, 20.).into_any_element(),
+                        None => div()
                             .size(u(20.))
                             .flex()
                             .items_center()
@@ -7860,17 +7902,17 @@ impl Ki {
                             .bg(rgba(RAISED))
                             .border_1()
                             .border_color(rgba(LINE_STRONG))
-                            .child(icon_sized(
-                                "circle-user",
-                                if me { TEXT_STRONG } else { TEXT_2 },
-                                14.,
-                            )),
-                    )
-                    .tooltip(tip(who, None))
+                            .child(icon_sized("circle-user", if me { TEXT_STRONG } else { TEXT_2 }, 14.))
+                            .into_any_element(),
+                    })
+                    .when(!self.account_menu, |d| d.tooltip(tip(who, None)))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_panel(Panel::Profile);
+                        let just_shut = this.account_shut.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+                        this.account_menu = !this.account_menu && !just_shut;
+                        this.account_shut = None;
                         cx.notify();
                     }))
+                    .when(self.account_menu, |d| d.child(self.account_menu_card(cx)))
             })
             .child(
                 bar_button("top-settings", "settings")
@@ -9233,7 +9275,8 @@ impl Ki {
                 })
         };
         let unset = p.name.is_none() || p.email.is_none();
-        d.child(section_head("Git identity".to_string()))
+        d.child(self.github_section(cx))
+            .child(section_head("Git identity".to_string()))
             .child(line("circle-user", p.name.clone(), "No name set"))
             .child(line("at-sign", p.email.clone(), "No email set"))
             .when(unset, |d| {
@@ -9263,17 +9306,382 @@ impl Ki {
                     .into_any_element(),
                 None => line("git-branch", None, "No remote named origin").into_any_element(),
             })
-            .child(section_head("GitHub account".to_string()))
+    }
+
+    fn hub_refresh(&mut self, cx: &mut Context<Self>) {
+        self.hub_busy = true;
+        let root = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let hub = cx.background_executor().spawn(async move { github::load(&root) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.hub = Some(hub);
+                this.hub_busy = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Signs in through `gh auth login --web` in the terminal (a one-time code and the
+    /// browser), then watches for it to finish. Without gh, installs it first.
+    fn hub_sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.hub.as_ref().is_some_and(|h| !h.installed) {
+            self.term_run("winget install --id GitHub.cli -e --source winget", cx);
+            self.status = Some("Installing the GitHub CLI; sign in once it is done".into());
+            self.hub_want = true;
+            return;
+        }
+        self.term_run("gh auth login --web --hostname github.com --git-protocol https", cx);
+        self.hub_signing = true;
+        cx.spawn(async move |this, cx| {
+            for _ in 0..200 {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let ok = cx.background_executor().spawn(async { github::signed_in() }).await;
+                let stop = this
+                    .update(cx, |this, cx| {
+                        let stop = ok || !this.hub_signing;
+                        if ok {
+                            this.hub_want = true;
+                            this.status = Some("Signed in to GitHub".into());
+                            cx.notify();
+                        }
+                        stop
+                    })
+                    .unwrap_or(true);
+                if stop {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.hub_signing = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn hub_sign_out(&mut self, cx: &mut Context<Self>) {
+        let Some(login) = self.hub.as_ref().and_then(|h| h.account.as_ref()).map(|a| a.login.clone()) else {
+            return;
+        };
+        self.status = Some("Signing out of GitHub…".into());
+        cx.spawn(async move |this, cx| {
+            let r = cx.background_executor().spawn(async move { github::logout(&login) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.status = Some(match r {
+                    Ok(()) => "Signed out of GitHub".into(),
+                    Err(e) => format!("Could not sign out of GitHub: {e}").into(),
+                });
+                this.hub_want = true;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn hub_create(&mut self, what: &'static str, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let r = cx.background_executor().spawn(async move { github::create_web(&root, what) }).await;
+            if let Err(e) = r {
+                let _ = this.update(cx, |this, cx| {
+                    this.status = Some(format!("GitHub: {e}").into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The avatar's menu: who is signed in, GitHub sign in / out, and a few app places.
+    fn account_menu_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        type Act = std::rc::Rc<dyn Fn(&mut Ki, &mut Window, &mut Context<Ki>)>;
+        let acc = self.hub.as_ref().and_then(|h| h.account.as_ref());
+        let name = acc.map(|a| a.name.clone()).or_else(|| self.profile.name.clone()).unwrap_or_else(|| "Not signed in".into());
+        let sub = match acc {
+            Some(a) => format!("@{} on GitHub", a.login),
+            None if self.hub_busy && self.hub.is_none() => "Checking GitHub…".into(),
+            None => "Not signed in to GitHub".into(),
+        };
+        let mut rows: Vec<Option<(&'static str, &'static str, Act)>> = vec![Some((
+            "account",
+            "Account and GitHub",
+            std::rc::Rc::new(|this: &mut Ki, _: &mut Window, _: &mut Context<Ki>| this.show_panel(Panel::Profile)),
+        ))];
+        match acc {
+            Some(a) => {
+                let url = a.url.clone();
+                rows.push(Some(("github", "Open your GitHub profile", std::rc::Rc::new(move |_: &mut Ki, _: &mut Window, cx: &mut Context<Ki>| cx.open_url(&url)))));
+                rows.push(Some(("sign-out", "Sign out of GitHub", std::rc::Rc::new(|this: &mut Ki, _: &mut Window, cx: &mut Context<Ki>| this.hub_sign_out(cx)))));
+            }
+            None => rows.push(Some(("sign-in", "Sign in with GitHub…", std::rc::Rc::new(|this: &mut Ki, _: &mut Window, cx: &mut Context<Ki>| this.hub_sign_in(cx))))),
+        }
+        rows.push(None);
+        rows.push(Some(("settings", "Settings", std::rc::Rc::new(|this: &mut Ki, _: &mut Window, _: &mut Context<Ki>| this.open_settings(None)))));
+        rows.push(Some(("keyboard", "Keyboard shortcuts", std::rc::Rc::new(|this: &mut Ki, w: &mut Window, cx: &mut Context<Ki>| this.run(Cmd::Shortcuts, w, cx)))));
+        rows.push(Some(("refresh", "Check for updates", std::rc::Rc::new(|this: &mut Ki, w: &mut Window, cx: &mut Context<Ki>| this.run(Cmd::CheckUpdates, w, cx)))));
+        let initial_of = acc.map(|a| a.login.clone()).unwrap_or_else(|| name.clone());
+        let card = Self::popover_card()
+            .id("account-menu")
+            .occlude()
+            .w(u(272.))
+            .p(u(6.))
+            .flex()
+            .flex_col()
+            .gap(u(1.))
+            .text_size(u(SMALL_SIZE))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.account_menu = false;
+                this.account_shut = Some(Instant::now());
+                cx.notify();
+            }))
             .child(
                 div()
-                    .px(u(10.))
-                    .text_size(u(SMALL_SIZE))
-                    .text_color(rgba(TEXT_2))
+                    .px(u(8.))
+                    .pt(u(6.))
+                    .pb(u(10.))
+                    .mb(u(4.))
+                    .flex()
+                    .items_center()
+                    .gap(u(10.))
+                    .border_b_1()
+                    .border_color(rgba(LINE))
+                    .child(avatar(&initial_of, 32.))
                     .child(
-                        "Signing in with GitHub arrives in a later version. \
-                         Your pull requests, issues and activity will show here.",
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(clip(name).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)))
+                            .child(clip(sub).text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3))),
                     ),
             )
+            .children(rows.into_iter().enumerate().map(|(i, r)| match r {
+                None => div().h_px().mx(u(4.)).my(u(4.)).bg(rgba(LINE)).into_any_element(),
+                Some((ic, label, act)) => div()
+                    .id(("account-item", i))
+                    .h(u(32.))
+                    .px(u(10.))
+                    .flex()
+                    .items_center()
+                    .gap(u(10.))
+                    .rounded(u(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+                    .child(icon_sized(ic, TEXT_2, ICON_SM))
+                    .child(div().text_color(rgba(TEXT)).child(label))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.account_menu = false;
+                        act(this, window, cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            }));
+        div().absolute().top_full().right_0().child(deferred(
+            anchored()
+                .anchor(gpui::Anchor::TopRight)
+                .offset(point(px(0.), u(6.)))
+                .snap_to_window_with_margin(u(8.))
+                .child(card),
+        ))
+    }
+
+    /// The GitHub part of the account panel: sign in, or the account, the project's pull
+    /// requests and issues, and review requests.
+    fn github_section(&self, cx: &mut Context<Self>) -> Div {
+        let note = |t: &'static str| div().px(u(10.)).pb(u(8.)).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_2)).whitespace_normal().child(t);
+        let col = div().flex().flex_col();
+        let Some(h) = &self.hub else {
+            return col.child(section_head("GitHub".to_string())).child(note("Checking GitHub…"));
+        };
+        if !h.installed {
+            return col
+                .child(section_head("GitHub".to_string()))
+                .child(note("KI signs in to GitHub through the GitHub CLI, on your own account; it keeps no token itself."))
+                .child(div().px(u(10.)).child(pill_button("gh-install", "Install GitHub CLI", true).on_click(cx.listener(|this, _, _, cx| {
+                    this.hub_sign_in(cx);
+                    cx.notify();
+                }))));
+        }
+        let Some(a) = &h.account else {
+            let waiting = self.hub_signing;
+            return col
+                .child(section_head("GitHub".to_string()))
+                .child(note(if waiting {
+                    "Finish in the browser: paste the code the terminal shows. This panel fills in by itself."
+                } else {
+                    "Sign in to see this project's pull requests and issues, and reviews waiting for you."
+                }))
+                .child(
+                    div().px(u(10.)).child(
+                        pill_button("gh-sign-in", if waiting { "Waiting for the browser…" } else { "Sign in with GitHub" }, !waiting)
+                            .when(!waiting, |d| {
+                                d.child(icon_sized("github", ON_ACCENT, 14.)).on_click(cx.listener(|this, _, _, cx| {
+                                    this.hub_sign_in(cx);
+                                    cx.notify();
+                                }))
+                            }),
+                    ),
+                );
+        };
+        let url = a.url.clone();
+        let account = div()
+            .mx(u(6.))
+            .mt(u(8.))
+            .mb(u(4.))
+            .p(u(10.))
+            .flex()
+            .flex_col()
+            .gap(u(8.))
+            .rounded(u(R_ROW))
+            .bg(rgba(RAISED))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(10.))
+                    .child(avatar(&a.login, 36.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(clip(a.name.clone()).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)))
+                            .child(clip(format!("@{}", a.login)).text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3))),
+                    ),
+            )
+            // Its actions on their own row, so a narrow sidebar never squeezes the name.
+            .child(div().flex().items_center().gap(u(4.)).pl(u(46.)).child(
+                icon_button("gh-refresh", "refresh")
+                    .size(u(26.))
+                    .tooltip(tip(if self.hub_busy { "Refreshing…" } else { "Refresh" }, None))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hub_want = true;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                icon_button("gh-profile", "external-link")
+                    .size(u(26.))
+                    .tooltip(tip("Open your GitHub profile", None))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
+            )
+            .child(
+                icon_button("gh-sign-out", "sign-out")
+                    .size(u(26.))
+                    .tooltip(tip("Sign out of GitHub (the GitHub CLI on this computer)", None))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hub_sign_out(cx);
+                        cx.notify();
+                    })),
+            ));
+        let head = |title: &str, n: usize, new: Option<(&'static str, &'static str)>, cx: &mut Context<Self>| {
+            section_head(title.to_string())
+                .child(div().text_size(u(TINY_SIZE)).font_weight(FontWeight::NORMAL).text_color(rgba(TEXT_3)).child(n.to_string()))
+                .when_some(new, |d, (what, tipt)| {
+                    d.child(
+                        icon_button(SharedString::from(format!("gh-new-{what}")), "plus")
+                            .size(u(22.))
+                            .tooltip(tip(tipt, None))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.hub_create(what, cx);
+                                cx.notify();
+                            })),
+                    )
+                })
+        };
+        let mut col = col.child(account);
+        if let Some(e) = &h.error {
+            col = col.child(div().px(u(10.)).pb(u(6.)).text_size(u(TINY_SIZE)).text_color(rgba(DIAG_WARN)).whitespace_normal().child(e.clone()));
+        }
+        if h.repo {
+            col = col.child(head("Pull requests", h.prs.len(), Some(("pr", "New pull request (in the browser)")), cx));
+            if h.prs.is_empty() {
+                col = col.child(note("No open pull requests."));
+            }
+            for (i, it) in h.prs.iter().enumerate() {
+                col = col.child(self.gh_row("gh-pr", i, it, true, cx));
+            }
+            col = col.child(head("Issues", h.issues.len(), Some(("issue", "New issue (in the browser)")), cx));
+            if h.issues.is_empty() {
+                col = col.child(note("No open issues."));
+            }
+            for (i, it) in h.issues.iter().enumerate() {
+                col = col.child(self.gh_row("gh-issue", i, it, false, cx));
+            }
+        } else {
+            col = col.child(note("This project's origin isn't on GitHub, so it has no pull requests or issues here."));
+        }
+        if !h.reviews.is_empty() {
+            col = col.child(head("Review requests", h.reviews.len(), None, cx));
+            for (i, it) in h.reviews.iter().enumerate() {
+                col = col.child(self.gh_row("gh-review", i, it, false, cx));
+            }
+        }
+        if !h.mine.is_empty() {
+            col = col.child(head("Your pull requests", h.mine.len(), None, cx));
+            for (i, it) in h.mine.iter().enumerate() {
+                col = col.child(self.gh_row("gh-mine", i, it, false, cx));
+            }
+        }
+        col
+    }
+
+    /// One pull request or issue: number and title, its detail under; a click opens it on
+    /// GitHub; the project's pull requests can be checked out from the hover button.
+    fn gh_row(&self, kind: &'static str, i: usize, it: &github::Item, checkout: bool, cx: &mut Context<Self>) -> AnyElement {
+        let url = it.url.clone();
+        let n = it.number;
+        div()
+            .id(ElementId::NamedInteger(kind.into(), i as u64))
+            .group("gh-row")
+            .min_h(u(44.))
+            .px(u(10.))
+            .py(u(4.))
+            .flex()
+            .items_center()
+            .gap(u(8.))
+            .rounded(u(R_ROW))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(u(1.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(u(6.))
+                            .min_w_0()
+                            .child(div().flex_none().text_color(rgba(TEXT_3)).child(format!("#{n}")))
+                            .child(clip(it.title.clone()).text_color(rgba(if it.draft { TEXT_2 } else { TEXT_STRONG })))
+                            .when(it.draft, |d| d.child(div().flex_none().px(u(6.)).rounded_full().border_1().border_color(rgba(LINE)).text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3)).child("Draft"))),
+                    )
+                    .child(clip(it.detail.clone()).text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3))),
+            )
+            .when(checkout, |d| {
+                d.child(
+                    icon_button(ElementId::NamedInteger("gh-checkout".into(), n), "git-branch")
+                        .size(u(24.))
+                        .invisible()
+                        .group_hover("gh-row", |s| s.visible())
+                        .tooltip(tip("Check out this pull request (in the terminal)", None))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.term_run(&format!("gh pr checkout {n}"), cx);
+                            cx.notify();
+                        })),
+                )
+            })
+            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
+            .into_any_element()
     }
 
     /// Width left for the editor column, in unzoomed px (what `u` takes).
@@ -12978,6 +13386,11 @@ impl Render for Ki {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.smooth_step() {
             window.request_animation_frame();
+        }
+        let hub_shown = self.account_menu || (self.show_sidebar && self.panel == Panel::Profile);
+        if !self.hub_busy && (self.hub_want || (self.hub.is_none() && hub_shown)) {
+            self.hub_want = false;
+            self.hub_refresh(cx);
         }
         let w = f32::from(window.viewport_size().width);
         if w < self.win_w {
