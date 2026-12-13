@@ -48,8 +48,9 @@ pub enum Fit {
     No(String),
 }
 
-/// What KI takes from an extension today. Grows as KI learns more of VS Code's.
-const SUPPORTED: &[&str] = &["themes", "iconThemes"];
+/// What KI takes from an extension today (its code runs in the extension host besides).
+/// Grows as KI answers more of what the host asks of the window.
+const SUPPORTED: &[&str] = &["themes", "iconThemes", "commands", "configuration"];
 
 /// Licensed by Microsoft for VS Code alone, so never usable elsewhere.
 const VS_CODE_ONLY: &[&str] = &[
@@ -74,16 +75,19 @@ pub fn fit(id: &str, m: &Value) -> Fit {
         return Fit::No(format!("It needs {d}, which Microsoft licenses for VS Code only"));
     }
     let keys: Vec<&str> = m["contributes"].as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
-    let (good, mut bad): (Vec<&str>, Vec<&str>) = keys.into_iter().partition(|k| SUPPORTED.contains(k));
-    if m["main"].is_string() || m["browser"].is_string() {
-        bad.insert(0, "code");
+    let (mut good, mut bad): (Vec<&str>, Vec<&str>) = keys.into_iter().partition(|k| SUPPORTED.contains(k));
+    if m["main"].is_string() {
+        good.push("code");
+    } else if m["browser"].is_string() {
+        bad.insert(0, "web code");
     }
     let bad: Vec<&str> = bad.into_iter().map(|k| match k {
-        "code" => "its code",
+        "web code" => "its code (made for the browser only)",
         "grammars" => "syntax colours",
         "languages" => "language settings",
         "snippets" => "snippets",
-        "commands" | "menus" | "keybindings" => "commands",
+        "menus" => "menus",
+        "keybindings" => "shortcuts",
         "configuration" => "settings",
         "views" | "viewsContainers" => "panels",
         "debuggers" | "breakpoints" => "debugging",
@@ -93,7 +97,7 @@ pub fn fit(id: &str, m: &Value) -> Fit {
         (_, true) if !good.is_empty() => Fit::Works,
         (true, true) => Fit::No("It adds nothing KI can use".into()),
         (true, false) => Fit::No(format!("KI can't run {} yet", bad.join(", "))),
-        (false, false) => Fit::Partly(format!("Its themes work in KI; {} don't yet", bad.join(", "))),
+        (false, false) => Fit::Partly(format!("KI doesn't show its {} yet", bad.join(", "))),
         _ => unreachable!(),
     }
 }
@@ -323,6 +327,21 @@ pub struct Installed {
     pub item: Item,
     pub themes: Vec<(String, Palette)>,
     pub icons: Vec<(String, PathBuf)>,
+    /// It has code, run by the extension host; its files stay in `themes/<id>/`.
+    pub code: bool,
+}
+
+/// Installed extensions with code, for the extension host.
+pub fn code_extensions() -> Vec<crate::exthost::Ext> {
+    installed()
+        .into_iter()
+        .filter(|x| x.code)
+        .filter_map(|x| {
+            let dir = dir().join(&x.item.id);
+            let manifest = serde_json::from_str(&strip_jsonc(&std::fs::read_to_string(dir.join("package.json")).ok()?)).ok()?;
+            Some(crate::exthost::Ext { dir, manifest })
+        })
+        .collect()
 }
 
 /// Every theme installed from Open VSX.
@@ -369,7 +388,7 @@ fn read_installed(path: &Path) -> Option<Installed> {
         .flatten()
         .filter_map(|t| Some((t["label"].as_str()?.to_string(), base.join(t["path"].as_str()?))))
         .collect();
-    Some(Installed { item, themes, icons })
+    Some(Installed { item, themes, icons, code: v["code"].as_bool().unwrap_or(false) })
 }
 
 /// The palette chosen in settings: "namespace.name#label".
@@ -409,18 +428,19 @@ pub fn install(it: &Item) -> Result<String, String> {
                 themes.push(json!({ "label": label, "palette": Palette::from_vscode(&v, light).to_json() }));
             }
         }
-        if themes.is_empty() && icons.is_empty() {
-            return Err("it has no colour or file-icon theme, and the rest of it needs VS Code's extension host, which KI does not have".to_string());
+        let code = pkg["main"].is_string();
+        if themes.is_empty() && icons.is_empty() && !code {
+            return Err("it has nothing KI can use yet".to_string());
         }
         let first = themes.first().or(icons.first()).and_then(|t| t["label"].as_str()).unwrap_or("").to_string();
         let doc = json!({
             "id": it.id, "name": it.name, "publisher": it.publisher, "about": it.about, "version": it.version,
             "downloads": it.downloads, "rating": it.rating, "verified": it.verified, "download": it.download,
-            "themes": themes, "icons": icons,
+            "themes": themes, "icons": icons, "code": code,
         });
         std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
-        if !icons.is_empty() {
-            // An icon theme's pictures stay where its mapping points.
+        if !icons.is_empty() || code {
+            // An icon theme's pictures stay where its mapping points; code runs from there.
             let keep = dir().join(&it.id);
             let _ = std::fs::remove_dir_all(&keep);
             std::fs::rename(&ext, &keep).map_err(|e| format!("could not keep its icons: {e}"))?;
@@ -567,8 +587,9 @@ mod tests {
         let j = |id: &str, m: &str| fit(id, &serde_json::from_str(m).unwrap());
         assert_eq!(j("a.theme", r#"{"contributes":{"themes":[]}}"#), Fit::Works);
         assert_eq!(j("a.icons", r#"{"contributes":{"iconThemes":[],"themes":[]}}"#), Fit::Works);
-        assert!(matches!(j("a.t", r#"{"main":"x.js","contributes":{"themes":[],"commands":[]}}"#), Fit::Partly(s) if s.contains("its code, commands")));
-        assert!(matches!(j("eamodio.gitlens", r#"{"main":"x.js","contributes":{"commands":[]}}"#), Fit::No(s) if s.contains("its code")));
+        assert_eq!(j("a.t", r#"{"main":"x.js","contributes":{"themes":[],"commands":[]}}"#), Fit::Works);
+        assert!(matches!(j("eamodio.gitlens", r#"{"main":"x.js","contributes":{"commands":[],"views":[],"menus":[]}}"#), Fit::Partly(s) if s.contains("panels, menus")));
+        assert!(matches!(j("a.web", r#"{"browser":"x.js"}"#), Fit::No(s) if s.contains("browser only")));
         assert!(matches!(j("a.b", r#"{"enabledApiProposals":["x"],"contributes":{"themes":[]}}"#), Fit::No(s) if s.contains("preview")));
         assert!(matches!(j("a.b", r#"{"extensionDependencies":["ms-vscode-remote.remote-ssh"]}"#), Fit::No(s) if s.contains("remote-ssh")));
         assert!(matches!(j("GitHub.copilot-chat", "{}"), Fit::No(_)));

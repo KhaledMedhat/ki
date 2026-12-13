@@ -10,6 +10,8 @@ use gpui::Keystroke;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
+    /// An installed extension's command, by its place in the list the extensions declare.
+    Ext(u16),
     QuickOpen,
     Palette,
     Shortcuts,

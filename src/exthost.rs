@@ -450,6 +450,14 @@ fn startup_calls(root: &Path, exts: &[Ext]) -> Vec<(&'static str, &'static str, 
     ]
 }
 
+/// The codicon font's glyph for `name` ("clock"), as extensions name them in `$(clock)`.
+pub fn codicon(name: &str) -> Option<char> {
+    include_str!("../assets/fonts/codicons.txt")
+        .lines()
+        .find_map(|l| l.split_once(' ').filter(|(n, _)| *n == name))
+        .and_then(|(_, hex)| char::from_u32(u32::from_str_radix(hex.trim(), 16).ok()?))
+}
+
 /// Codicon references in a status text, `$(name)`, split out: (icon or None, text) pieces.
 pub fn icon_text(s: &str) -> Vec<(Option<String>, String)> {
     let mut out = vec![];
@@ -543,6 +551,41 @@ mod tests {
         assert!(seen.iter().any(|s| s == "ran"), "{seen:?}");
     }
 
+    /// A real Open VSX extension: KI_EXTHOST=<unpacked host> KI_VSIX=<.vsix url> cargo test -- --ignored open_vsx_runs
+    #[test]
+    #[ignore]
+    fn open_vsx_runs() {
+        let (Ok(host), Ok(url)) = (std::env::var("KI_EXTHOST"), std::env::var("KI_VSIX")) else { return };
+        let tmp = std::env::temp_dir().join(format!("ki-vsix-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        crate::servers::fetch(&url, &tmp.join("x.vsix")).unwrap();
+        crate::servers::unpack(&tmp.join("x.vsix"), &tmp).unwrap();
+        let dir = tmp.join("extension");
+        let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
+        let log = std::env::temp_dir().join("ki-exthost-vsx.log");
+        let mut h = Host::start(Path::new(&host), &tmp, &[Ext { dir, manifest }], &log).unwrap();
+        let mut seen = vec![];
+        for _ in 0..80 {
+            std::thread::sleep(Duration::from_millis(100));
+            for ev in h.poll() {
+                if let Event::Call { req, service, method, args } = ev {
+                    seen.push(format!("{service}.{method} {}", Value::Array(args).to_string().chars().take(160).collect::<String>()));
+                    let answer = match method.as_str() {
+                        "$getInitialState" => Some(json!({ "isFocused": true, "isActive": true })),
+                        "$getTools" => Some(json!([])),
+                        _ => None,
+                    };
+                    h.reply(req, answer);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        for s in &seen {
+            println!("{s}");
+        }
+        assert!(seen.iter().any(|s| s.starts_with("MainThreadExtensionService.$onDidActivateExtension")), "never activated");
+    }
+
     #[test]
     fn reads_extensions() {
         let e = Ext {
@@ -556,6 +599,8 @@ mod tests {
         let d = defaults(&[e]);
         assert_eq!(d["contents"], json!({ "thing": { "size": 3, "deep": { "on": true } } }));
         assert_eq!(uri(Path::new("C:\\a\\b"))["path"], "/C:/a/b");
+        assert_eq!(codicon("clock"), Some('\u{ea82}'));
+        assert_eq!(codicon("nope"), None);
         assert_eq!(icon_text("$(sync~spin) Go"), [(Some("sync".into()), String::new()), (None, " Go".into())]);
     }
 }

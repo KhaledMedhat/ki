@@ -4,6 +4,7 @@
 mod caret;
 mod editor;
 mod exthost;
+mod ext_ui;
 mod files;
 mod fuzzy;
 mod git;
@@ -1466,6 +1467,8 @@ struct Ki {
     vsx_busy: bool,
     /// Also list marketplace results that can't work in KI.
     vsx_all: bool,
+    /// VS Code extensions with code, run by the extension host.
+    exthost: ext_ui::ExtHostUi,
     vsx_rx: Vec<mpsc::Receiver<VsxMsg>>,
     vsx_details: HashMap<String, openvsx::Details>,
     /// How many files of each extension the project has (worked out once per folder).
@@ -2006,7 +2009,7 @@ impl Ki {
                     .timer(Duration::from_millis(250))
                     .await;
                 let Ok(()) = this.update(cx, |this, cx| {
-                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.vsx_tick() | this.recommend_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() | this.web_tick() {
+                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.vsx_tick() | this.recommend_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() | this.web_tick() | this.exthost_tick() {
                         cx.notify();
                     }
                     let Some((_, rx)) = &this.watcher else { return };
@@ -2085,6 +2088,7 @@ impl Ki {
             vsx_error: None,
             vsx_busy: false,
             vsx_all: false,
+            exthost: ext_ui::ExtHostUi { want: true, ..Default::default() },
             vsx_rx: vec![],
             vsx_details: HashMap::new(),
             proj_exts: None,
@@ -2202,6 +2206,7 @@ impl Ki {
         self.root = root;
         self.folders.clear();
         self.restore_session();
+        self.exthost.want = true;
     }
 
     /// The project folder, then any added ones.
@@ -3643,6 +3648,11 @@ impl Ki {
     fn run(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         self.popover = Popover::None;
         match cmd {
+            Cmd::Ext(i) => {
+                if let Some((id, _)) = self.exthost.commands.get(i as usize).cloned() {
+                    self.ext_command(&id);
+                }
+            }
             Cmd::QuickOpen => self.open_quick_open(""),
             Cmd::Palette => self.open_quick_open(">"),
             Cmd::GoToSymbol => self.open_quick_open("@"),
@@ -6298,13 +6308,17 @@ impl Ki {
     }
 
     /// Commands matching what follows the palette's ">", in list order until something is typed.
-    fn palette_results(&self, query: &str) -> Vec<(Cmd, &'static str, Vec<usize>)> {
+    fn palette_results(&self, query: &str) -> Vec<(Cmd, SharedString, Vec<usize>)> {
         let cargo = self.root.join("Cargo.toml").exists();
-        let mut hits: Vec<(u32, Cmd, &'static str, Vec<usize>)> = COMMANDS
+        let mut hits: Vec<(u32, Cmd, SharedString, Vec<usize>)> = COMMANDS
             .iter()
             .filter(|c| c.0 != Cmd::Palette && (c.0 != Cmd::CargoRun || cargo))
-            .filter_map(|c| fuzzy::score(query.trim(), c.2).map(|(s, p)| (s, c.0, c.2, p)))
+            .filter_map(|c| fuzzy::score(query.trim(), c.2).map(|(s, p)| (s, c.0, c.2.into(), p)))
             .collect();
+        // What the installed extensions add.
+        hits.extend(self.exthost.commands.iter().enumerate().filter_map(|(i, (_, title))| {
+            fuzzy::score(query.trim(), title).map(|(s, p)| (s, Cmd::Ext(i as u16), title.clone().into(), p))
+        }));
         if !query.trim().is_empty() {
             hits.sort_by_key(|h| h.0);
         }
@@ -8818,7 +8832,8 @@ impl Ki {
             .map(|i| {
                 let it = &self.vsx[i];
                 let ins = self.vsx_installed.iter().find(|x| x.item.id == it.id);
-                let on = ins.is_some() && self.vsx_in_use(&it.id);
+                // Code-only extensions are on once installed; themes once chosen.
+                let on = ins.is_some_and(|x| x.code && x.themes.is_empty() && x.icons.is_empty()) || ins.is_some() && self.vsx_in_use(&it.id);
                 let usable = ins.is_some() || it.theme;
                 let mut about = format!("{} · {} downloads", it.publisher, openvsx::count(it.downloads));
                 if let Some(r) = it.rating.filter(|r| *r > 0.) {
@@ -8829,12 +8844,13 @@ impl Ki {
                     name: it.name.clone(),
                     about,
                     state: match (on, ins) {
+                        (true, Some(x)) if x.themes.is_empty() && x.icons.is_empty() => "Installed".into(),
                         (true, _) => "In use".into(),
                         (_, Some(x)) if x.themes.len() + x.icons.len() > 1 => format!("Installed · {} variants", x.themes.len() + x.icons.len()),
                         (_, Some(_)) => "Installed".into(),
                         _ if !usable => format!("Can't run in KI · v{}", it.version),
-                        _ if matches!(it.fit, openvsx::Fit::Partly(_)) => format!("Themes only · v{}", it.version),
-                        _ => format!("Theme · v{}", it.version),
+                        _ if matches!(it.fit, openvsx::Fit::Partly(_)) => format!("Partly works · v{}", it.version),
+                        _ => format!("v{}", it.version),
                     },
                     ready: on,
                     removable: ins.is_some(),
@@ -8975,6 +8991,7 @@ impl Ki {
                         self.apply_setting(settings::Key::Theme);
                     }
                 }
+                self.exthost.want = true;
                 openvsx::uninstall(&id)
             }
             _ => Ok(()),
@@ -8995,9 +9012,16 @@ impl Ki {
                     let ext = self.ext_jobs.remove(i).0;
                     let name = self.ext_row_of(ext).map_or(String::new(), |r| r.name);
                     if let (Ext::Vsx(k), Ok(())) = (ext, &r) {
-                        // Put a new theme on straight away, as VS Code offers to.
+                        // Put a new theme on straight away, as VS Code offers to; start new code.
                         self.ext_refresh();
-                        self.vsx_use(k, None);
+                        let ins = self.vsx_installed.iter().find(|x| x.item.id == self.vsx[k].id);
+                        let (looks, code) = ins.map_or((false, false), |x| (x.themes.len() + x.icons.len() > 0, x.code));
+                        if looks {
+                            self.vsx_use(k, None);
+                        }
+                        if code {
+                            self.exthost.want = true;
+                        }
                     }
                     self.status = Some(match r {
                         Ok(()) => format!("{name} is installed"),
@@ -13334,7 +13358,9 @@ impl Ki {
                 self.branch.clone().filter(|_| !self.show_sidebar),
                 |d, b| d.child(item().child(icon_sized("git-branch", TEXT_3, 14.)).child(b)),
             )
+            .children(self.exthost.items.iter().enumerate().filter(|(_, it)| it.left).map(|(i, it)| self.ext_status_item(i, it, cx)).collect::<Vec<_>>())
             .child(div().flex_1())
+            .children(self.exthost.items.iter().enumerate().filter(|(_, it)| !it.left).map(|(i, it)| self.ext_status_item(i, it, cx)).collect::<Vec<_>>())
             .map(|d| {
                 let (errors, warnings, busy) = self.intel_status();
                 d.when_some(busy, |d, b| d.child(clip(b)))
@@ -14254,6 +14280,20 @@ impl Render for Ki {
             }))
             .when(self.show_sidebar, |d| d.child(self.sidebar(cx)))
             .child(self.main_area(cx))
+            .when(!self.exthost.notes.is_empty(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(u(STATUS_H + 14. + if self.notice.is_some() { 120. } else { 0. }))
+                        .right(u(18.))
+                        .w(u(400.))
+                        .occlude()
+                        .flex()
+                        .flex_col()
+                        .gap(u(8.))
+                        .children(self.ext_note_cards(cx)),
+                )
+            })
             .children(self.notice.as_ref().map(|n| self.notice_card(n, cx)))
             .children(self.popover_layer(cx))
     }
@@ -14330,6 +14370,8 @@ fn main() {
     tie_children_to_ki();
 
     application().with_assets(Assets).run(move |cx: &mut App| {
+        // The codicon font: extensions draw their icons with it ("$(clock)"), as in VS Code.
+        let _ = cx.text_system().add_fonts(vec![Cow::Borrowed(include_bytes!("../assets/fonts/codicon.ttf"))]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
