@@ -32,6 +32,39 @@ pub(crate) struct ExtHostUi {
     langs: HashSet<String>,
     /// Problems by extension (owner), then file.
     diags: HashMap<String, HashMap<PathBuf, Vec<lsp::Diag>>>,
+    /// Completion, hover, quick fix and formatting providers the extensions registered.
+    providers: Vec<Provider>,
+    /// KI's questions to providers, by request id, until answered.
+    pending: HashMap<u32, Pending>,
+}
+
+/// What a provider gives.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Feature {
+    Complete,
+    Hover,
+    Actions,
+    Format,
+}
+
+struct Provider {
+    handle: u64,
+    feature: Feature,
+    /// VS Code document filters: language, scheme, pattern.
+    selector: Value,
+    /// Characters that open completion (".", "<").
+    triggers: Vec<String>,
+}
+
+enum Pending {
+    /// Suggestions for the word starting here.
+    Complete(u64, Pos),
+    Hover(Pos),
+    Actions(u64),
+    /// A quick fix filled in (resolve), then carried out.
+    Resolve(u64),
+    /// Formatting of a file at this edit count; save after if true.
+    Format(PathBuf, u64, bool),
 }
 
 impl ExtHostUi {
@@ -86,6 +119,8 @@ impl Ki {
             x.sel = None;
             x.langs.clear();
             x.diags.clear();
+            x.providers.clear();
+            x.pending.clear();
             let exts = if self.no_folder {
                 vec![]
             } else {
@@ -147,14 +182,20 @@ impl Ki {
         let evs = h.poll();
         let mut changed = false;
         for ev in evs {
-            if let exthost::Event::Call {
-                req,
-                service,
-                method,
-                args,
-            } = ev
-            {
-                changed |= self.exthost_call(req, &service, &method, &args);
+            match ev {
+                exthost::Event::Call {
+                    req,
+                    service,
+                    method,
+                    args,
+                } => changed |= self.exthost_call(req, &service, &method, &args),
+                exthost::Event::Reply { req, value } => {
+                    trace(&format!("<- reply {req} {}", value.as_ref().unwrap_or(&Value::Null)));
+                    if let Some(p) = self.exthost.pending.remove(&req) {
+                        self.ext_answer(p, value.unwrap_or(Value::Null));
+                        changed = true;
+                    }
+                }
             }
         }
         changed
@@ -162,24 +203,7 @@ impl Ki {
 
     /// Answers one call from the host. True if anything shows differently.
     fn exthost_call(&mut self, req: u32, service: &str, method: &str, args: &[Value]) -> bool {
-        if std::env::var_os("KI_EXTHOST_TRACE").is_some() {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(settings::data_dir().join("exthost.log"))
-            {
-                let _ = writeln!(
-                    f,
-                    "<- {service}.{method} {}",
-                    Value::Array(args.to_vec())
-                        .to_string()
-                        .chars()
-                        .take(300)
-                        .collect::<String>()
-                );
-            }
-        }
+        trace(&format!("<- {service}.{method} {}", Value::Array(args.to_vec())));
         let x = &mut self.exthost;
         let s = |i: usize| {
             args.get(i)
@@ -270,22 +294,8 @@ impl Ki {
                 changed = true;
             }
             ("MainThreadBulkEdits", "$tryApplyWorkspaceEdit") => {
-                // Text edits by file; creating, renaming and deleting files is not done yet.
-                let mut by_file: serde_json::Map<String, Value> = serde_json::Map::new();
-                for e in args
-                    .first()
-                    .and_then(|d| d["edits"].as_array())
-                    .into_iter()
-                    .flatten()
-                {
-                    if let (Some(p), Some(te)) = (path_of(&e["resource"]), e.get("textEdit")) {
-                        let list = by_file.entry(lsp::uri(&p)).or_insert_with(|| json!([]));
-                        list.as_array_mut()
-                            .unwrap()
-                            .push(lsp_edit(&te["range"], &te["text"]));
-                    }
-                }
-                self.apply_workspace_edit(&json!({ "changes": by_file }), None);
+                let edit = workspace_edit(args.first().unwrap_or(&Value::Null));
+                self.apply_workspace_edit(&edit, None);
                 answer = Some(json!(true));
                 changed = true;
             }
@@ -390,6 +400,42 @@ impl Ki {
                     self.ext_diags_to_intel(p);
                 }
                 changed = true;
+            }
+            ("MainThreadLanguageFeatures", m)
+                if matches!(
+                    m,
+                    "$registerCompletionsProvider"
+                        | "$registerHoverProvider"
+                        | "$registerCodeActionSupport"
+                        | "$registerDocumentFormattingSupport"
+                ) =>
+            {
+                let feature = match m {
+                    "$registerCompletionsProvider" => Feature::Complete,
+                    "$registerHoverProvider" => Feature::Hover,
+                    "$registerCodeActionSupport" => Feature::Actions,
+                    _ => Feature::Format,
+                };
+                let triggers = match feature {
+                    Feature::Complete => args
+                        .get(2)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|t| t.as_str().map(String::from))
+                        .collect(),
+                    _ => vec![],
+                };
+                x.providers.push(Provider {
+                    handle: args.first().and_then(Value::as_u64).unwrap_or(0),
+                    feature,
+                    selector: args.get(1).cloned().unwrap_or(Value::Null),
+                    triggers,
+                });
+            }
+            ("MainThreadLanguageFeatures", "$unregister") => {
+                let h = args.first().and_then(Value::as_u64);
+                x.providers.retain(|p| Some(p.handle) != h);
             }
             ("MainThreadStatusBar", "$disposeEntry") => {
                 x.items.retain(|i| i.entry != s(0));
@@ -688,6 +734,318 @@ impl Ki {
 }
 
 /// A file as the host takes it.
+impl Ki {
+    /// The handles of extension providers of `f` for `path`.
+    fn ext_providers(&self, f: Feature, path: &Path) -> Vec<u64> {
+        if self.exthost.host.is_none() {
+            return vec![];
+        }
+        let lang = servers::language_id(path);
+        self.exthost
+            .providers
+            .iter()
+            .filter(|p| p.feature == f && selects(&p.selector, &lang))
+            .map(|p| p.handle)
+            .collect()
+    }
+
+    /// Whether an extension gives `f` for the active file.
+    pub(crate) fn ext_serves(&self, f: Feature) -> bool {
+        self.active_tab()
+            .and_then(Tab::path)
+            .is_some_and(|p| !self.ext_providers(f, p).is_empty())
+    }
+
+    /// Whether a provider of `f` has yet to answer.
+    pub(crate) fn ext_waiting(&self, f: Feature) -> bool {
+        self.exthost.pending.values().any(|p| match p {
+            Pending::Complete(..) => f == Feature::Complete,
+            Pending::Hover(_) => f == Feature::Hover,
+            Pending::Actions(_) | Pending::Resolve(_) => f == Feature::Actions,
+            Pending::Format(..) => f == Feature::Format,
+        })
+    }
+
+    /// Whether typing `text` should open completion for an extension.
+    pub(crate) fn ext_trigger(&self, text: &str) -> bool {
+        let Some(path) = self.active_tab().and_then(Tab::path) else {
+            return false;
+        };
+        let lang = servers::language_id(path);
+        self.exthost.providers.iter().any(|p| {
+            p.feature == Feature::Complete
+                && p.triggers.iter().any(|t| t == text)
+                && selects(&p.selector, &lang)
+        })
+    }
+
+    /// `p` in the active file in VS Code's terms (1-based line and UTF-16 column).
+    fn vs_pos(&self, p: Pos) -> (usize, usize) {
+        let col = self
+            .active_tab()
+            .and_then(Tab::buf)
+            .and_then(|b| b.lines.get(p.row))
+            .map_or(p.col, |l| lsp::col16(&l.text, p.col));
+        (p.row + 1, col + 1)
+    }
+
+    /// Asks every provider of `f` for the active file; `args` gets the file's URI put first.
+    /// False when there is none.
+    fn ext_ask(&mut self, f: Feature, method: &str, args: Value, pending: impl Fn(u64) -> Pending) -> bool {
+        let Some(path) = self.active_tab().and_then(Tab::path).map(Path::to_path_buf) else {
+            return false;
+        };
+        let handles = self.ext_providers(f, &path);
+        if handles.is_empty() {
+            return false;
+        }
+        self.exthost_sync(); // the host reads the text as it is now
+        let Some(h) = &mut self.exthost.host else {
+            return false;
+        };
+        for handle in handles {
+            let mut a = vec![json!(handle), exthost::uri(&path)];
+            a.extend(args.as_array().cloned().unwrap_or_default());
+            trace(&format!("-> {method} {}", Value::Array(a.clone())));
+            let req = h.ask("ExtHostLanguageFeatures", method, Value::Array(a));
+            self.exthost.pending.insert(req, pending(handle));
+        }
+        true
+    }
+
+    /// Suggestions from extensions for the word at `start`, the caret at `cur`.
+    pub(crate) fn ext_complete(&mut self, start: Pos, cur: Pos) -> bool {
+        let (l, c) = self.vs_pos(cur);
+        // Typed a trigger character ("/", "."): say so, as some providers only answer then.
+        let before = self
+            .active_tab()
+            .and_then(Tab::buf)
+            .and_then(|b| cur.col.checked_sub(1).and_then(|i| b.lines[cur.row].text.chars().nth(i)))
+            .map(String::from)
+            .filter(|ch| self.ext_trigger(ch));
+        let context = match before {
+            Some(ch) => json!({ "triggerKind": 1, "triggerCharacter": ch }),
+            None => json!({ "triggerKind": 0 }),
+        };
+        self.ext_ask(
+            Feature::Complete,
+            "$provideCompletionItems",
+            json!([{ "lineNumber": l, "column": c }, context]),
+            |h| Pending::Complete(h, start),
+        )
+    }
+
+    pub(crate) fn ext_hover(&mut self, p: Pos) -> bool {
+        let (l, c) = self.vs_pos(p);
+        self.ext_ask(
+            Feature::Hover,
+            "$provideHover",
+            json!([{ "lineNumber": l, "column": c }, null]),
+            |_| Pending::Hover(p),
+        )
+    }
+
+    /// Quick fixes for `a`..`z`; the host passes its own problems there to the providers.
+    pub(crate) fn ext_quick_fixes(&mut self, a: Pos, z: Pos) -> bool {
+        let ((al, ac), (zl, zc)) = (self.vs_pos(a), self.vs_pos(z));
+        self.ext_ask(
+            Feature::Actions,
+            "$provideCodeActions",
+            json!([{ "startLineNumber": al, "startColumn": ac, "endLineNumber": zl, "endColumn": zc },
+                   { "trigger": 1 }]),
+            Pending::Actions,
+        )
+    }
+
+    /// Formats the active file `path` with the first extension that formats it.
+    pub(crate) fn ext_format(&mut self, path: &Path, at: u64, save: bool) -> bool {
+        if self.active_tab().and_then(Tab::path) != Some(path) {
+            return false;
+        }
+        let Some(&handle) = self.ext_providers(Feature::Format, path).first() else {
+            return false;
+        };
+        self.exthost_sync();
+        let tab = self.settings.get(settings::Key::TabSize) as u64;
+        let Some(h) = &mut self.exthost.host else {
+            return false;
+        };
+        let req = h.ask(
+            "ExtHostLanguageFeatures",
+            "$provideDocumentFormattingEdits",
+            json!([handle, exthost::uri(path), { "tabSize": tab, "insertSpaces": true }]),
+        );
+        self.exthost
+            .pending
+            .insert(req, Pending::Format(path.to_path_buf(), at, save));
+        true
+    }
+
+    /// Carries out an extension's quick fix: its edit, then its command; asks the
+    /// extension to fill it in first when it came with neither.
+    pub(crate) fn ext_run_action(&mut self, a: &Value) {
+        let x = &a["ki_ext"];
+        let handle = x["handle"].as_u64().unwrap_or(0);
+        if a["edit"].is_null() && x["command"].is_null() && !x["cacheId"].is_null() {
+            if let Some(h) = &mut self.exthost.host {
+                let req = h.ask(
+                    "ExtHostLanguageFeatures",
+                    "$resolveCodeAction",
+                    json!([handle, x["cacheId"]]),
+                );
+                self.exthost.pending.insert(req, Pending::Resolve(handle));
+            }
+            return;
+        }
+        if !a["edit"].is_null() {
+            self.apply_workspace_edit(&a["edit"], None);
+        }
+        if let Some(id) = x["command"]["id"].as_str() {
+            self.exthost_sync();
+            let mut args = vec![json!(id)];
+            args.extend(x["command"]["arguments"].as_array().cloned().unwrap_or_default());
+            if let Some(h) = &mut self.exthost.host {
+                h.call("ExtHostCommands", "$executeContributedCommand", Value::Array(args));
+            }
+        }
+        if let Some(t) = a["title"].as_str() {
+            self.status = Some(t.to_string().into());
+        }
+    }
+
+    /// A provider answered.
+    fn ext_answer(&mut self, p: Pending, v: Value) {
+        match p {
+            Pending::Complete(handle, start) => {
+                let default = &v["a"];
+                let items: Vec<Value> = v["b"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|i| suggestion(i, default))
+                    .collect();
+                if let (Some(cache), Some(h)) = (v["x"].as_u64(), &mut self.exthost.host) {
+                    // KI keeps what it needs: the host may forget them.
+                    h.call("ExtHostLanguageFeatures", "$releaseCompletionItems", json!([handle, cache]));
+                }
+                self.add_completions(start, Value::Array(items));
+            }
+            Pending::Hover(p) => self.add_hover(p, &v),
+            Pending::Actions(handle) => {
+                let list = v["actions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|a| {
+                        json!({ "title": a["title"], "kind": a["kind"], "isPreferred": a["isPreferred"],
+                                "disabled": a["disabled"],
+                                "edit": if a["edit"].is_null() { Value::Null } else { workspace_edit(&a["edit"]) },
+                                "ki_ext": { "handle": handle, "cacheId": a["cacheId"], "command": a["command"] } })
+                    })
+                    .collect();
+                self.offer_actions(list);
+            }
+            Pending::Resolve(handle) => {
+                let a = json!({
+                    "edit": if v["edit"].is_null() { Value::Null } else { workspace_edit(&v["edit"]) },
+                    "ki_ext": { "handle": handle, "command": v["command"] },
+                });
+                if !(a["edit"].is_null() && v["command"].is_null()) {
+                    self.ext_run_action(&a);
+                }
+            }
+            Pending::Format(path, at, save) => {
+                let edits: Vec<Value> = v
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|e| lsp_edit(&e["range"], &e["text"]))
+                    .collect();
+                self.apply_format(&path, at, save, &Value::Array(edits));
+            }
+        }
+    }
+}
+
+/// With `KI_EXTHOST_TRACE` set, notes `line` (cut to 300 chars) in `exthost.log`.
+fn trace(line: &str) {
+    if std::env::var_os("KI_EXTHOST_TRACE").is_some() {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(settings::data_dir().join("exthost.log"))
+        {
+            let _ = writeln!(f, "{}", line.chars().take(300).collect::<String>());
+        }
+    }
+}
+
+/// Whether a VS Code document selector takes a file in language `lang`.
+// ponytail: glob `pattern`s are taken as matching; check them if an extension's provider
+// shows up on files it doesn't serve.
+fn selects(sel: &Value, lang: &str) -> bool {
+    let one = |f: &Value| {
+        let l = f["language"].as_str().or(f.as_str());
+        let s = f["scheme"].as_str();
+        l.is_none_or(|l| l == "*" || l == lang) && s.is_none_or(|s| s == "*" || s == "file")
+    };
+    match sel {
+        Value::Array(a) => a.iter().any(one),
+        v => one(v),
+    }
+}
+
+/// LSP CompletionItemKind for each of VS Code's (Method, Function, … Snippet).
+const KINDS: [u8; 28] = [
+    2, 3, 4, 5, 6, 7, 22, 8, 9, 10, 23, 24, 11, 12, 21, 13, 20, 14, 1, 16, 17, 18, 16, 19, 25, 1, 1, 15,
+];
+
+/// An extension's suggestion (VS Code's short-keyed form) as an LSP CompletionItem.
+fn suggestion(i: &Value, default: &Value) -> Value {
+    let label = match &i["a"] {
+        Value::String(s) => s.clone(),
+        o => o["label"].as_str().unwrap_or("").to_string(),
+    };
+    let detail = i["c"].as_str().or(i["a"]["description"].as_str()).unwrap_or("");
+    let range = match &i["j"] {
+        Value::Null => &default["replace"],
+        r if !r["replace"].is_null() => &r["replace"],
+        r => r,
+    };
+    let text = i["h"].as_str().map_or_else(|| json!(label), |t| json!(t));
+    let extra: Vec<Value> = i["l"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| lsp_edit(&e["range"], &e["text"]))
+        .collect();
+    json!({
+        "label": label, "detail": detail,
+        "kind": i["b"].as_u64().and_then(|k| KINDS.get(k as usize)).copied().unwrap_or(1),
+        "sortText": i["e"], "filterText": i["f"],
+        "insertTextFormat": if i["i"].as_u64().unwrap_or(0) & 4 != 0 { 2 } else { 1 },
+        "textEdit": lsp_edit(range, &text),
+        "additionalTextEdits": extra,
+        "ki_ext": true,
+    })
+}
+
+/// A VS Code workspace edit as LSP's: text edits by file. Creating, renaming and deleting
+/// files is not done yet.
+fn workspace_edit(dto: &Value) -> Value {
+    let mut by_file = serde_json::Map::new();
+    for e in dto["edits"].as_array().into_iter().flatten() {
+        if let (Some(p), Some(te)) = (path_of(&e["resource"]), e.get("textEdit")) {
+            let list = by_file.entry(lsp::uri(&p)).or_insert_with(|| json!([]));
+            list.as_array_mut()
+                .unwrap()
+                .push(lsp_edit(&te["range"], &te["text"]));
+        }
+    }
+    json!({ "changes": by_file })
+}
+
 fn model_data(p: &Path, lines: &[String], version: u64, dirty: bool) -> Value {
     json!({ "uri": exthost::uri(p), "versionId": version, "lines": lines, "EOL": "\n",
             "languageId": servers::language_id(p), "isDirty": dirty, "encoding": "utf8" })
@@ -788,4 +1146,26 @@ fn declared_commands(e: &exthost::Ext) -> Vec<(String, String)> {
             ))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_providers() {
+        // A Path Intellisense answer: a file suggestion replacing nothing at line 6, col 8.
+        let i = json!({ "a": "readme.md", "b": 20, "e": "b_readme.md", "h": "readme.md",
+                        "j": { "startLineNumber": 6, "startColumn": 8, "endLineNumber": 6, "endColumn": 8 } });
+        let item = &lsp::completion_items(&json!([suggestion(&i, &Value::Null)]))[0];
+        assert_eq!((item.label.as_str(), item.insert.as_str()), ("readme.md", "readme.md"));
+        assert_eq!((item.kind, item.edit_start), (17, Some((5, 7)))); // File, 0-based
+        // Snippets keep their syntax; a label object gives its label.
+        let s = suggestion(&json!({ "a": { "label": "fn" }, "h": "fn $1()", "i": 4 }), &json!({}));
+        assert_eq!((s["label"].as_str(), s["insertTextFormat"].as_u64()), (Some("fn"), Some(2)));
+        let sel = json!([{ "$serialized": true, "language": "css" }, { "language": "*", "scheme": "untitled" }]);
+        assert!(selects(&sel, "css"));
+        assert!(!selects(&sel, "markdown"));
+        assert!(selects(&json!([{ "pattern": "**" }]), "markdown"));
+    }
 }

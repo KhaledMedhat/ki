@@ -8,6 +8,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use super::*;
+use ext_ui::Feature;
 
 enum Wait {
     Hover(Pos),
@@ -347,7 +348,9 @@ impl Ki {
                     if let Some(h) = &mut self.intel.hover
                         && h.pos == p
                     {
-                        h.blocks = lsp::hover_blocks(&result);
+                        let mut b = lsp::hover_blocks(&result);
+                        b.append(&mut h.blocks); // extensions' answers came first
+                        h.blocks = b;
                     }
                 }
                 Some(Wait::Symbols(k, file)) if k == self.intel.sym_key => {
@@ -360,27 +363,7 @@ impl Ki {
                     self.intel.symbols = s;
                 }
                 Some(Wait::Actions) => {
-                    let list: Vec<Value> = result
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|a| a["disabled"].is_null())
-                        .cloned()
-                        .collect();
-                    let mut list = list;
-                    // Fixes for the problem first (preferred ones on top), refactors after.
-                    list.sort_by_key(|a| {
-                        let fix = a["kind"]
-                            .as_str()
-                            .is_some_and(|k| k.starts_with("quickfix"));
-                        (!a["isPreferred"].as_bool().unwrap_or(false), !fix)
-                    });
-                    if list.is_empty() {
-                        self.status = Some("No quick fixes here".into());
-                    } else {
-                        self.intel.completion = None;
-                        self.intel.actions = Some((list, 0));
-                    }
+                    self.offer_actions(result.as_array().cloned().unwrap_or_default())
                 }
                 Some(Wait::Resolved) => self.run_action(result, false),
                 Some(Wait::Signature) => {
@@ -398,6 +381,9 @@ impl Ki {
                 Some(Wait::Completion(start)) if (name, id) == self.intel.complete_id => {
                     let mut items = lsp::completion_items(&result);
                     items.extend(self.emmet_items(start));
+                    if let Some(c) = self.intel.completion.take_if(|c| c.start == start) {
+                        items.extend(c.items.into_iter().filter(|i| !i.raw["ki_ext"].is_null()));
+                    }
                     self.intel.completion = (!items.is_empty()).then_some(Completion {
                         start,
                         items,
@@ -527,6 +513,10 @@ impl Ki {
         };
         let tab = self.settings.get(settings::Key::TabSize) as u64;
         self.lsp_sync();
+        // A formatter extension (Prettier) was installed for this: it goes first.
+        if self.ext_format(path, at, save) {
+            return true;
+        }
         let Some(r) = self.running(path) else {
             return false;
         };
@@ -541,7 +531,7 @@ impl Ki {
     }
 
     /// Puts a formatting reply into the file, unless it changed since it was asked for.
-    fn apply_format(&mut self, path: &Path, at: u64, save: bool, result: &Value) {
+    pub(crate) fn apply_format(&mut self, path: &Path, at: u64, save: bool, result: &Value) {
         let edits = lsp::text_edits(result);
         let Some(i) = self.tabs.iter().position(|t| t.path() == Some(path)) else {
             return;
@@ -781,12 +771,12 @@ impl Ki {
             return false;
         };
         let diags = self.diags_at(&path, p);
-        // No server (plain text): problems from extensions still get a hover.
-        if self
+        let server = self
             .lsp_at(Wait::Hover(p), "textDocument/hover", p, json!({}))
-            .is_none()
-            && diags.is_empty()
-        {
+            .is_some();
+        let ext = self.ext_hover(p);
+        // No server (plain text): problems from extensions still get a hover.
+        if !server && !ext && diags.is_empty() {
             return false;
         }
         self.intel.hover_leave = None;
@@ -824,7 +814,8 @@ impl Ki {
             .and_then(Tab::path)
             .and_then(|p| self.intel.diags.get(&key(p)))
             .is_some_and(|e| e.1.iter().any(|d| !d.is_empty()));
-        if !(self.active_served() || has_diags) || !self.settings.on(settings::Key::Hover) {
+        let served = self.active_served() || has_diags || self.ext_serves(Feature::Hover);
+        if !served || !self.settings.on(settings::Key::Hover) {
             return false;
         }
         let p = self.code_pos(row, x, window);
@@ -872,14 +863,49 @@ impl Ki {
             return;
         };
         let (start, cur) = (b.word_start(), b.cur);
-        match self.lsp_at(
+        let server = self.lsp_at(
             Wait::Completion(start),
             "textDocument/completion",
             cur,
             json!({}),
-        ) {
-            Some(at) => self.intel.complete_id = at,
-            None => self.no_server(),
+        );
+        if let Some(at) = server {
+            self.intel.complete_id = at;
+        }
+        if !self.ext_complete(start, cur) && server.is_none() {
+            self.no_server();
+        }
+    }
+
+    /// Suggestions from an extension (LSP CompletionItems) for the word at `start`.
+    pub(crate) fn add_completions(&mut self, start: Pos, items: Value) {
+        let here = self
+            .active_tab()
+            .and_then(Tab::buf)
+            .is_some_and(|b| b.cur.row == start.row && b.cur.col >= start.col);
+        let new = lsp::completion_items(&items);
+        if !here || new.is_empty() {
+            return;
+        }
+        match &mut self.intel.completion {
+            Some(c) if c.start == start => c.items.extend(new),
+            _ => {
+                self.intel.completion = Some(Completion {
+                    start,
+                    items: new,
+                    sel: 0,
+                })
+            }
+        }
+        self.follow_completion();
+    }
+
+    /// An extension's hover (VS Code's: `contents` as markdown) for the card at `p`.
+    pub(crate) fn add_hover(&mut self, p: Pos, result: &Value) {
+        if let Some(h) = &mut self.intel.hover
+            && h.pos == p
+        {
+            h.blocks.extend(lsp::hover_blocks(result));
         }
     }
 
@@ -942,7 +968,7 @@ impl Ki {
         if is_markup && text == ">" {
             self.close_tag();
         }
-        if !self.active_served() {
+        if !self.active_served() && !self.ext_serves(Feature::Complete) {
             // No server: tag suggestions still come in markup files.
             self.follow_completion();
             let auto = self.settings.on(settings::Key::AutoComplete);
@@ -977,6 +1003,7 @@ impl Ki {
             ")" => self.intel.signature = None,
             _ => {}
         }
+        let trigger = trigger || self.ext_trigger(&text);
         let auto = self.settings.on(settings::Key::AutoComplete);
         if auto && ((typed_ident && starts_word && self.intel.completion.is_none()) || trigger) {
             self.request_completion();
@@ -1269,18 +1296,52 @@ impl Ki {
         let params = json!({ "textDocument": { "uri": lsp::uri(&path) }, "range": range,
                              "context": { "diagnostics": here } });
         self.lsp_sync();
-        match self.running(&path) {
+        self.intel.actions = None;
+        let server = match self.running(&path) {
             Some(r) => {
                 let id = r.client.request("textDocument/codeAction", params);
                 r.wait.insert(id, Wait::Actions);
+                true
             }
-            None => self.no_server(),
+            None => false,
+        };
+        if !self.ext_quick_fixes(a, z) && !server {
+            self.no_server();
+        }
+    }
+
+    /// Quick fixes that came in (from the server or an extension), added to those shown.
+    pub(crate) fn offer_actions(&mut self, list: Vec<Value>) {
+        let mut list: Vec<Value> = list
+            .into_iter()
+            .filter(|a| a["disabled"].is_null())
+            .collect();
+        if let Some((old, _)) = self.intel.actions.take() {
+            list.extend(old);
+        }
+        // Fixes for the problem first (preferred ones on top), refactors after.
+        list.sort_by_key(|a| {
+            let fix = a["kind"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("quickfix"));
+            (!a["isPreferred"].as_bool().unwrap_or(false), !fix)
+        });
+        if list.is_empty() {
+            if !self.ext_waiting(Feature::Actions) {
+                self.status = Some("No quick fixes here".into());
+            }
+        } else {
+            self.intel.completion = None;
+            self.intel.actions = Some((list, 0));
         }
     }
 
     /// Carries out a quick fix: its edit, then its command. Asks the server to fill in
     /// the edit first when it sent only a sketch (`resolve`).
     fn run_action(&mut self, a: Value, resolve: bool) {
+        if !a["ki_ext"].is_null() {
+            return self.ext_run_action(&a);
+        }
         let path = self.active_tab().and_then(Tab::path).map(Path::to_path_buf);
         if resolve && a["edit"].is_null() && !a["data"].is_null() {
             if let Some(r) = path.as_deref().and_then(|p| self.running(p)) {

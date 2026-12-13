@@ -167,7 +167,7 @@ pub const COMMANDS: &[(Cmd, &str, &str, &[&str], &str)] = &[
     (Cmd::SelectAllOccurrences, "select_all_occurrences", "Select all occurrences", &["ctrl-shift-l"], "Put a cursor on every place the selected text appears"),
     (Cmd::CaretAbove, "caret_above", "Add cursor above", &["ctrl-alt-up"], "Add a cursor on the line above"),
     (Cmd::CaretBelow, "caret_below", "Add cursor below", &["ctrl-alt-down"], "Add a cursor on the line below"),
-    (Cmd::Format, "format", "Format document", &["shift-alt-f"], "Let the language server tidy the open file"),
+    (Cmd::Format, "format", "Format document", &["shift-alt-f"], "Let the language server or a formatter extension tidy the open file"),
     (Cmd::Problems, "problems", "Problems", &["ctrl-shift-m"], "List the errors and warnings of the project"),
     (Cmd::Complete, "complete", "Suggest completions", &["ctrl-space"], "List names that can finish the word at the cursor"),
     (Cmd::Rename, "rename", "Rename symbol", &["f2"], "Rename the name under the cursor everywhere it is used"),

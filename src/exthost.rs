@@ -166,6 +166,7 @@ impl Host {
                                         service_id(service),
                                         method,
                                         args,
+                                        false,
                                     ),
                                 );
                             }
@@ -218,10 +219,20 @@ impl Host {
 
     /// Calls `method` on the host's `service`; the answer comes back as a Reply with this id.
     pub fn call(&mut self, service: &str, method: &str, args: Value) -> u32 {
+        self.send(service, method, args, false)
+    }
+
+    /// Like `call`, for methods whose last parameter is a CancellationToken (providers):
+    /// the host adds the token itself.
+    pub fn ask(&mut self, service: &str, method: &str, args: Value) -> u32 {
+        self.send(service, method, args, true)
+    }
+
+    fn send(&mut self, service: &str, method: &str, args: Value, cancel: bool) -> u32 {
         let req = self.next_req;
         self.next_req += 1;
         self.queued
-            .push(request(req, service_id(service), method, &args));
+            .push(request(req, service_id(service), method, &args, cancel));
         self.flush();
         req
     }
@@ -302,9 +313,10 @@ fn service_name(id: u8) -> String {
 }
 
 /// A call with JSON arguments.
-fn request(req: u32, service: u8, method: &str, args: &Value) -> Vec<u8> {
+fn request(req: u32, service: u8, method: &str, args: &Value, cancel: bool) -> Vec<u8> {
     let (m, a) = (method.as_bytes(), args.to_string().into_bytes());
-    let mut v = vec![1u8];
+    // 1: JSON args; 2: the same, and the host passes a CancellationToken last.
+    let mut v = vec![if cancel { 2u8 } else { 1u8 }];
     v.extend(req.to_be_bytes());
     v.push(service);
     v.push(m.len() as u8);
@@ -633,6 +645,7 @@ mod tests {
             service_id("MainThreadCommands"),
             "$registerCommand",
             &json!(["x.y"]),
+            false,
         );
         assert_eq!(
             decode(&r),
