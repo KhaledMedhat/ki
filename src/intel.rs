@@ -72,7 +72,7 @@ pub struct Intel {
     servers: HashMap<&'static str, State>,
     looping: bool,
     /// Problems per file (lowercased path): pushed by the server, and pulled from it.
-    pub(crate) diags: HashMap<String, (PathBuf, [Vec<lsp::Diag>; 2])>,
+    pub(crate) diags: HashMap<String, (PathBuf, [Vec<lsp::Diag>; 3])>,
     /// Where the mouse rests, since when, and whether hover was asked for.
     hover_at: Option<(Pos, Instant, bool)>,
     hover: Option<Hover>,
@@ -201,6 +201,15 @@ impl Ki {
         for (name, m) in msgs {
             self.lsp_msg(name, m);
         }
+        changed |= self.symbol_tick();
+        changed |= self.hover_tick();
+        changed
+    }
+
+    /// Shows the hover card after the mouse rests, hides it after it leaves. Also run from
+    /// the app tick, so files without a server (problems from extensions) get cards too.
+    pub(crate) fn hover_tick(&mut self) -> bool {
+        let mut changed = false;
         if self.intel.hover.is_some()
             && !self.intel.hover_inside
             && self
@@ -212,7 +221,6 @@ impl Ki {
             self.intel.hover_leave = None;
             changed = true;
         }
-        changed |= self.symbol_tick();
         if let Some((p, t, false)) = self.intel.hover_at
             && t.elapsed() >= Duration::from_millis(450)
             && !self.intel.hover_inside
@@ -485,7 +493,7 @@ impl Ki {
         }
     }
 
-    fn set_diags(&mut self, p: PathBuf, source: usize, d: Vec<lsp::Diag>) {
+    pub(crate) fn set_diags(&mut self, p: PathBuf, source: usize, d: Vec<lsp::Diag>) {
         let e = self
             .intel
             .diags
@@ -689,7 +697,7 @@ impl Ki {
                 let colour = match d.severity {
                     1 => DIAG_ERROR,
                     2 => DIAG_WARN,
-                    _ => TEXT_3,
+                    _ => DIAG_INFO,
                 };
                 rows.push(
                     div()
@@ -773,9 +781,11 @@ impl Ki {
             return false;
         };
         let diags = self.diags_at(&path, p);
+        // No server (plain text): problems from extensions still get a hover.
         if self
             .lsp_at(Wait::Hover(p), "textDocument/hover", p, json!({}))
             .is_none()
+            && diags.is_empty()
         {
             return false;
         }
@@ -809,7 +819,12 @@ impl Ki {
 
     /// The mouse moved over code row `row`. True if a card went away.
     pub(crate) fn hover_move(&mut self, row: usize, x: Pixels, window: &Window) -> bool {
-        if !self.active_served() || !self.settings.on(settings::Key::Hover) {
+        let has_diags = self
+            .active_tab()
+            .and_then(Tab::path)
+            .and_then(|p| self.intel.diags.get(&key(p)))
+            .is_some_and(|e| e.1.iter().any(|d| !d.is_empty()));
+        if !(self.active_served() || has_diags) || !self.settings.on(settings::Key::Hover) {
             return false;
         }
         let p = self.code_pos(row, x, window);
@@ -1182,7 +1197,7 @@ impl Ki {
 
     /// Applies a rename: open files change as one undo step each, others on disk.
     /// `verb` names it in the status bar ("Renamed 3 places in 1 file"); None stays quiet.
-    fn apply_workspace_edit(&mut self, v: &Value, verb: Option<&str>) {
+    pub(crate) fn apply_workspace_edit(&mut self, v: &Value, verb: Option<&str>) {
         let all = lsp::workspace_edits(v);
         if all.is_empty() {
             if verb.is_some() {
@@ -1396,7 +1411,7 @@ impl Ki {
             .into_iter()
             .flat_map(|e| e.1.iter().flatten())
             .filter(|d| {
-                (d.severity <= 2 || d.faded) && d.start.0 < range.end && d.end.0 >= range.start
+                (d.severity <= 3 || d.faded) && d.start.0 < range.end && d.end.0 >= range.start
             })
             .map(|d| {
                 let (a, mut z) = (col(d.start), col(d.end));
@@ -1715,7 +1730,7 @@ impl Ki {
                             .size(u(8.))
                             .flex_none()
                             .rounded_full()
-                            .bg(rgba(if *sev == 1 { DIAG_ERROR } else { DIAG_WARN })),
+                            .bg(rgba(match *sev { 1 => DIAG_ERROR, 2 => DIAG_WARN, _ => DIAG_INFO })),
                     )
                     .child(div().text_color(rgba(TEXT)).child(m.clone()))
             }))

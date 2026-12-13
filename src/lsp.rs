@@ -398,6 +398,7 @@ pub fn apply_edits(text: &str, edits: &Edits) -> String {
 }
 
 /// A problem the server found; columns are UTF-16.
+#[derive(Clone)]
 pub struct Diag {
     pub start: (usize, usize),
     pub end: (usize, usize),

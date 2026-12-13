@@ -2013,7 +2013,7 @@ impl Ki {
                     .timer(Duration::from_millis(250))
                     .await;
                 let Ok(()) = this.update(cx, |this, cx| {
-                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.vsx_tick() | this.recommend_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() | this.web_tick() | this.exthost_tick() {
+                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.vsx_tick() | this.recommend_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() | this.web_tick() | this.exthost_tick() | this.hover_tick() {
                         cx.notify();
                     }
                     let Some((_, rx)) = &this.watcher else { return };
@@ -2092,7 +2092,7 @@ impl Ki {
             vsx_error: None,
             vsx_busy: false,
             vsx_all: false,
-            exthost: ext_ui::ExtHostUi { want: true, ..Default::default() },
+            exthost: ext_ui::ExtHostUi::new(),
             vsx_rx: vec![],
             vsx_details: HashMap::new(),
             proj_exts: None,
@@ -11245,14 +11245,14 @@ impl Ki {
                                     .children(
                                         diags
                                             .iter()
-                                            .filter(|d| d.2 <= 2)
+                                            .filter(|d| d.2 <= 3)
                                             .flat_map(|&(a, z, sev, _)| {
                                                 span(ix, l, (a, z)).into_iter().map(move |r| {
                                                     band(r).bottom(u(1.)).h(px(2.)).bg(rgba(
-                                                        if sev == 1 {
-                                                            DIAG_ERROR
-                                                        } else {
-                                                            DIAG_WARN
+                                                        match sev {
+                                                            1 => DIAG_ERROR,
+                                                            2 => DIAG_WARN,
+                                                            _ => DIAG_INFO,
                                                         },
                                                     ))
                                                 })

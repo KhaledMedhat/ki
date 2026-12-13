@@ -306,7 +306,11 @@ impl Keymap {
     }
 
     pub fn get(&self, cmd: Cmd) -> &[String] {
-        &self.keys[Self::ix(cmd)]
+        // Extension commands (Cmd::Ext) have no row of their own.
+        match COMMANDS.iter().position(|c| c.0 == cmd) {
+            Some(i) => &self.keys[i],
+            None => &[],
+        }
     }
 
     pub fn is_default(&self, cmd: Cmd) -> bool {

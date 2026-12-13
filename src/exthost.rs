@@ -47,7 +47,11 @@ pub struct Ext {
 impl Ext {
     /// "publisher.name", as VS Code names it.
     pub fn id(&self) -> String {
-        format!("{}.{}", self.manifest["publisher"].as_str().unwrap_or(""), self.manifest["name"].as_str().unwrap_or(""))
+        format!(
+            "{}.{}",
+            self.manifest["publisher"].as_str().unwrap_or(""),
+            self.manifest["name"].as_str().unwrap_or("")
+        )
     }
 }
 
@@ -55,7 +59,12 @@ impl Ext {
 #[derive(Debug, PartialEq)]
 pub enum Event {
     /// An extension asks the window for something; answer with `reply`.
-    Call { req: u32, service: String, method: String, args: Vec<Value> },
+    Call {
+        req: u32,
+        service: String,
+        method: String,
+        args: Vec<Value>,
+    },
     /// The answer to one of KI's calls (`None`: nothing, or an error).
     Reply { req: u32, value: Option<Value> },
 }
@@ -77,6 +86,10 @@ pub struct Host {
     child: Child,
     wire: Arc<Mutex<Wire>>,
     in_id: Arc<AtomicU32>,
+    /// The host has its startup data; calls made before wait in `queued`, since the first
+    /// message it reads is taken as that data.
+    ready: Arc<std::sync::atomic::AtomicBool>,
+    queued: Vec<Vec<u8>>,
     rx: mpsc::Receiver<Event>,
     next_req: u32,
     /// What to send once a call is answered (an extension activated, then its command runs).
@@ -100,22 +113,29 @@ impl Host {
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(log).map(Stdio::from).unwrap_or(Stdio::null()));
+            .stderr(
+                std::fs::File::create(log)
+                    .map(Stdio::from)
+                    .unwrap_or(Stdio::null()),
+            );
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // no console window
         }
-        let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", node.display()))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("{}: {e}", node.display()))?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let mut stdout = child.stdout.take().ok_or("no stdout")?;
         let wire = Arc::new(Mutex::new(Wire { stdin, out_id: 0 }));
         let in_id = Arc::new(AtomicU32::new(0));
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let init = serde_json::to_vec(&init_data(host_dir, root, exts)).unwrap();
         let startup = startup_calls(root, exts);
         {
-            let (wire, in_id) = (wire.clone(), in_id.clone());
+            let (wire, in_id, ready) = (wire.clone(), in_id.clone(), ready.clone());
             std::thread::spawn(move || {
                 let mut head = [0u8; 13];
                 while stdout.read_exact(&mut head).is_ok() {
@@ -139,8 +159,17 @@ impl Host {
                         // Initialized: tell it the settings and folder, then start what starts.
                         [1] => {
                             for (i, (service, method, args)) in startup.iter().enumerate() {
-                                let _ = w.regular(ack, &request(u32::MAX - i as u32, service_id(service), method, args));
+                                let _ = w.regular(
+                                    ack,
+                                    &request(
+                                        u32::MAX - i as u32,
+                                        service_id(service),
+                                        method,
+                                        args,
+                                    ),
+                                );
                             }
+                            ready.store(true, Ordering::SeqCst);
                         }
                         _ => {
                             drop(w);
@@ -161,13 +190,26 @@ impl Host {
                 loop {
                     std::thread::sleep(Duration::from_secs(5));
                     let mut w = wire.lock().unwrap();
-                    if w.stdin.write_all(&frame(9, 0, in_id.load(Ordering::SeqCst), &[])).and_then(|_| w.stdin.flush()).is_err() {
+                    if w.stdin
+                        .write_all(&frame(9, 0, in_id.load(Ordering::SeqCst), &[]))
+                        .and_then(|_| w.stdin.flush())
+                        .is_err()
+                    {
                         break;
                     }
                 }
             });
         }
-        Ok(Host { child, wire, in_id, rx, next_req: 1, then: HashMap::new() })
+        Ok(Host {
+            child,
+            wire,
+            in_id,
+            ready,
+            queued: vec![],
+            rx,
+            next_req: 1,
+            then: HashMap::new(),
+        })
     }
 
     pub fn alive(&mut self) -> bool {
@@ -178,25 +220,50 @@ impl Host {
     pub fn call(&mut self, service: &str, method: &str, args: Value) -> u32 {
         let req = self.next_req;
         self.next_req += 1;
-        let ack = self.in_id.load(Ordering::SeqCst);
-        let _ = self.wire.lock().unwrap().regular(ack, &request(req, service_id(service), method, &args));
+        self.queued
+            .push(request(req, service_id(service), method, &args));
+        self.flush();
         req
+    }
+
+    /// Sends the calls waiting for the host to be ready, once it is.
+    fn flush(&mut self) {
+        if self.queued.is_empty() || !self.ready.load(Ordering::SeqCst) {
+            return;
+        }
+        let ack = self.in_id.load(Ordering::SeqCst);
+        let mut w = self.wire.lock().unwrap();
+        for m in self.queued.drain(..) {
+            let _ = w.regular(ack, &m);
+        }
     }
 
     /// Answers the host's call `req` (`None`: nothing, VS Code's `undefined`).
     pub fn reply(&mut self, req: u32, value: Option<Value>) {
         let ack = self.in_id.load(Ordering::SeqCst);
-        let _ = self.wire.lock().unwrap().regular(ack, &reply_ok(req, value.as_ref()));
+        let _ = self
+            .wire
+            .lock()
+            .unwrap()
+            .regular(ack, &reply_ok(req, value.as_ref()));
     }
 
     /// Runs an extension's command, starting the extension first if it waits for it.
     pub fn run_command(&mut self, id: &str) {
-        let req = self.call("ExtHostExtensionService", "$activateByEvent", json!([format!("onCommand:{id}"), 0]));
-        self.then.insert(req, ("ExtHostCommands", "$executeContributedCommand", json!([id])));
+        let req = self.call(
+            "ExtHostExtensionService",
+            "$activateByEvent",
+            json!([format!("onCommand:{id}"), 0]),
+        );
+        self.then.insert(
+            req,
+            ("ExtHostCommands", "$executeContributedCommand", json!([id])),
+        );
     }
 
     /// What the host said since last time.
     pub fn poll(&mut self) -> Vec<Event> {
+        self.flush();
         let evs: Vec<Event> = self.rx.try_iter().collect();
         for ev in &evs {
             if let Event::Reply { req, .. } = ev
@@ -221,11 +288,17 @@ fn frame(kind: u8, id: u32, ack: u32, data: &[u8]) -> Vec<u8> {
 }
 
 fn service_id(name: &str) -> u8 {
-    IDS.lines().position(|l| l.trim() == name).map_or(0, |i| i as u8 + 1)
+    IDS.lines()
+        .position(|l| l.trim() == name)
+        .map_or(0, |i| i as u8 + 1)
 }
 
 fn service_name(id: u8) -> String {
-    IDS.lines().nth((id as usize).wrapping_sub(1)).unwrap_or("?").trim().to_string()
+    IDS.lines()
+        .nth((id as usize).wrapping_sub(1))
+        .unwrap_or("?")
+        .trim()
+        .to_string()
 }
 
 /// A call with JSON arguments.
@@ -273,18 +346,31 @@ fn decode(d: &[u8]) -> Option<Event> {
                 let n = r.u32()? as usize;
                 serde_json::from_slice::<Vec<Value>>(r.take(n)?).ok()?
             } else {
-                (0..r.u8()?).map(|_| r.mixed()).collect::<Option<Vec<_>>>()?
+                (0..r.u8()?)
+                    .map(|_| r.mixed())
+                    .collect::<Option<Vec<_>>>()?
             };
-            Some(Event::Call { req, service, method, args })
+            Some(Event::Call {
+                req,
+                service,
+                method,
+                args,
+            })
         }
         7 | 12 => Some(Event::Reply { req, value: None }),
-        8 => Some(Event::Reply { req, value: Some(Value::Null) }),
+        8 => Some(Event::Reply {
+            req,
+            value: Some(Value::Null),
+        }),
         9 | 10 => {
             if kind == 10 {
                 r.u32()?;
             }
             let n = r.u32()? as usize;
-            Some(Event::Reply { req, value: serde_json::from_slice(r.take(n)?).ok() })
+            Some(Event::Reply {
+                req,
+                value: serde_json::from_slice(r.take(n)?).ok(),
+            })
         }
         11 => Some(Event::Reply { req, value: None }),
         _ => None,
@@ -338,7 +424,11 @@ impl<'a> Reader<'a> {
 /// A file URI as VS Code sends it.
 pub fn uri(p: &Path) -> Value {
     let s = p.to_string_lossy().replace('\\', "/");
-    let path = if s.starts_with('/') { s } else { format!("/{s}") };
+    let path = if s.starts_with('/') {
+        s
+    } else {
+        format!("/{s}")
+    };
     json!({ "$mid": 1, "scheme": "file", "path": path })
 }
 
@@ -349,8 +439,18 @@ fn ident(id: &str) -> Value {
 /// When each extension wants to start: what it says, plus what VS Code adds by itself
 /// (its commands start it).
 fn activation_events(m: &Value) -> Vec<String> {
-    let mut v: Vec<String> = m["activationEvents"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(String::from)).collect();
-    for c in m.pointer("/contributes/commands").and_then(Value::as_array).into_iter().flatten() {
+    let mut v: Vec<String> = m["activationEvents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_str().map(String::from))
+        .collect();
+    for c in m
+        .pointer("/contributes/commands")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         if let Some(id) = c["command"].as_str() {
             v.push(format!("onCommand:{id}"));
         }
@@ -374,7 +474,10 @@ fn init_data(host_dir: &Path, root: &Path, exts: &[Ext]) -> Value {
             d
         })
         .collect();
-    let events: serde_json::Map<String, Value> = exts.iter().map(|e| (e.id(), json!(activation_events(&e.manifest)))).collect();
+    let events: serde_json::Map<String, Value> = exts
+        .iter()
+        .map(|e| (e.id(), json!(activation_events(&e.manifest))))
+        .collect();
     json!({
         "version": "1.143.1", "quality": "stable", "parentPid": std::process::id(),
         "environment": {
@@ -395,7 +498,8 @@ fn init_data(host_dir: &Path, root: &Path, exts: &[Ext]) -> Value {
 }
 
 fn folder_name(root: &Path) -> String {
-    root.file_name().map_or("folder".into(), |n| n.to_string_lossy().into_owned())
+    root.file_name()
+        .map_or("folder".into(), |n| n.to_string_lossy().into_owned())
 }
 
 fn workspace_id(root: &Path) -> String {
@@ -415,8 +519,14 @@ fn defaults(exts: &[Ext]) -> Value {
             Value::Array(a) => a.iter().collect(),
             v => vec![v],
         };
-        for (key, p) in parts.iter().filter_map(|c| c["properties"].as_object()).flatten() {
-            let Some(default) = p.get("default") else { continue };
+        for (key, p) in parts
+            .iter()
+            .filter_map(|c| c["properties"].as_object())
+            .flatten()
+        {
+            let Some(default) = p.get("default") else {
+                continue;
+            };
             let mut at = &mut contents;
             let names: Vec<&str> = key.split('.').collect();
             for n in &names[..names.len() - 1] {
@@ -437,16 +547,32 @@ fn defaults(exts: &[Ext]) -> Value {
 fn startup_calls(root: &Path, exts: &[Ext]) -> Vec<(&'static str, &'static str, Value)> {
     let empty = json!({ "contents": {}, "keys": [], "overrides": [] });
     vec![
-        ("ExtHostConfiguration", "$initializeConfiguration", json!([{
-            "defaults": defaults(exts), "policy": empty, "application": empty, "userLocal": empty,
-            "userRemote": empty, "workspace": empty, "folders": [], "configurationScopes": [],
-        }])),
-        ("ExtHostWorkspace", "$initializeWorkspace", json!([{
+        (
+            "ExtHostConfiguration",
+            "$initializeConfiguration",
+            json!([{
+                "defaults": defaults(exts), "policy": empty, "application": empty, "userLocal": empty,
+                "userRemote": empty, "workspace": empty, "folders": [], "configurationScopes": [],
+            }]),
+        ),
+        (
+            "ExtHostWorkspace",
+            "$initializeWorkspace",
+            json!([{
             "id": workspace_id(root), "name": folder_name(root),
             "folders": [{ "uri": uri(root), "name": folder_name(root), "index": 0 }],
-        }, true])),
-        ("ExtHostExtensionService", "$activateByEvent", json!(["*", 0])),
-        ("ExtHostExtensionService", "$activateByEvent", json!(["onStartupFinished", 0])),
+        }, true]),
+        ),
+        (
+            "ExtHostExtensionService",
+            "$activateByEvent",
+            json!(["*", 0]),
+        ),
+        (
+            "ExtHostExtensionService",
+            "$activateByEvent",
+            json!(["onStartupFinished", 0]),
+        ),
     ]
 }
 
@@ -474,7 +600,11 @@ pub fn icon_text(s: &str) -> Vec<(Option<String>, String)> {
             out.push((None, rest[..i].to_string()));
         }
         // "$(sync~spin)" spins in VS Code; the name is before the "~".
-        let name = rest[i + 2..i + j].split('~').next().unwrap_or("").to_string();
+        let name = rest[i + 2..i + j]
+            .split('~')
+            .next()
+            .unwrap_or("")
+            .to_string();
         out.push((Some(name), String::new()));
         rest = &rest[i + j + 1..];
     }
@@ -491,18 +621,43 @@ mod tests {
     #[test]
     fn speaks_the_wire() {
         assert_eq!(service_id("MainThreadAuthentication"), 1);
-        assert_eq!(service_name(service_id("ExtHostCommands")), "ExtHostCommands");
+        assert_eq!(
+            service_name(service_id("ExtHostCommands")),
+            "ExtHostCommands"
+        );
         let f = frame(1, 7, 3, b"ab");
         assert_eq!(f, [1, 0, 0, 0, 7, 0, 0, 0, 3, 0, 0, 0, 2, b'a', b'b']);
         // A call KI sends reads back as the same call.
-        let r = request(5, service_id("MainThreadCommands"), "$registerCommand", &json!(["x.y"]));
+        let r = request(
+            5,
+            service_id("MainThreadCommands"),
+            "$registerCommand",
+            &json!(["x.y"]),
+        );
         assert_eq!(
             decode(&r),
-            Some(Event::Call { req: 5, service: "MainThreadCommands".into(), method: "$registerCommand".into(), args: vec![json!("x.y")] })
+            Some(Event::Call {
+                req: 5,
+                service: "MainThreadCommands".into(),
+                method: "$registerCommand".into(),
+                args: vec![json!("x.y")]
+            })
         );
         // Replies: empty, and JSON.
-        assert_eq!(decode(&reply_ok(9, None)), Some(Event::Reply { req: 9, value: None }));
-        assert_eq!(decode(&reply_ok(9, Some(&json!("hi")))), Some(Event::Reply { req: 9, value: Some(json!("hi")) }));
+        assert_eq!(
+            decode(&reply_ok(9, None)),
+            Some(Event::Reply {
+                req: 9,
+                value: None
+            })
+        );
+        assert_eq!(
+            decode(&reply_ok(9, Some(&json!("hi")))),
+            Some(Event::Reply {
+                req: 9,
+                value: Some(json!("hi"))
+            })
+        );
         // A mixed call: a JSON argument, then undefined.
         let mut m = vec![3u8, 0, 0, 0, 4, service_id("MainThreadStatusBar"), 9];
         m.extend(b"$setEntry");
@@ -512,7 +667,12 @@ mod tests {
         m.push(4);
         assert_eq!(
             decode(&m),
-            Some(Event::Call { req: 4, service: "MainThreadStatusBar".into(), method: "$setEntry".into(), args: vec![json!("a"), Value::Null] })
+            Some(Event::Call {
+                req: 4,
+                service: "MainThreadStatusBar".into(),
+                method: "$setEntry".into(),
+                args: vec![json!("a"), Value::Null]
+            })
         );
     }
 
@@ -520,17 +680,36 @@ mod tests {
     #[test]
     #[ignore]
     fn host_runs() {
-        let (Ok(host), Ok(ext)) = (std::env::var("KI_EXTHOST"), std::env::var("KI_EXT")) else { return };
+        let (Ok(host), Ok(ext)) = (std::env::var("KI_EXTHOST"), std::env::var("KI_EXT")) else {
+            return;
+        };
         let dir = PathBuf::from(ext);
-        let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap())
+                .unwrap();
         let log = std::env::temp_dir().join("ki-exthost-test.log");
-        let mut h = Host::start(Path::new(&host), &dir, &[Ext { dir: dir.clone(), manifest }], &log).unwrap();
+        let mut h = Host::start(
+            Path::new(&host),
+            &dir,
+            &[Ext {
+                dir: dir.clone(),
+                manifest,
+            }],
+            &log,
+        )
+        .unwrap();
         let mut seen = vec![];
         let mut ran = false;
         for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(100));
             for ev in h.poll() {
-                if let Event::Call { req, service, method, args } = &ev {
+                if let Event::Call {
+                    req,
+                    service,
+                    method,
+                    args,
+                } = &ev
+                {
                     seen.push(format!("{service}.{method}"));
                     let answer = match method.as_str() {
                         "$getInitialState" => Some(json!({ "isFocused": true, "isActive": true })),
@@ -553,7 +732,11 @@ mod tests {
                 break;
             }
         }
-        assert!(seen.iter().any(|s| s == "MainThreadMessageService.$showMessage"), "{seen:?}");
+        assert!(
+            seen.iter()
+                .any(|s| s == "MainThreadMessageService.$showMessage"),
+            "{seen:?}"
+        );
         assert!(seen.iter().any(|s| s == "ran"), "{seen:?}");
     }
 
@@ -561,21 +744,38 @@ mod tests {
     #[test]
     #[ignore]
     fn open_vsx_runs() {
-        let (Ok(host), Ok(url)) = (std::env::var("KI_EXTHOST"), std::env::var("KI_VSIX")) else { return };
+        let (Ok(host), Ok(url)) = (std::env::var("KI_EXTHOST"), std::env::var("KI_VSIX")) else {
+            return;
+        };
         let tmp = std::env::temp_dir().join(format!("ki-vsix-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         crate::servers::fetch(&url, &tmp.join("x.vsix")).unwrap();
         crate::servers::unpack(&tmp.join("x.vsix"), &tmp).unwrap();
         let dir = tmp.join("extension");
-        let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap())
+                .unwrap();
         let log = std::env::temp_dir().join("ki-exthost-vsx.log");
         let mut h = Host::start(Path::new(&host), &tmp, &[Ext { dir, manifest }], &log).unwrap();
         let mut seen = vec![];
         for _ in 0..80 {
             std::thread::sleep(Duration::from_millis(100));
             for ev in h.poll() {
-                if let Event::Call { req, service, method, args } = ev {
-                    seen.push(format!("{service}.{method} {}", Value::Array(args).to_string().chars().take(160).collect::<String>()));
+                if let Event::Call {
+                    req,
+                    service,
+                    method,
+                    args,
+                } = ev
+                {
+                    seen.push(format!(
+                        "{service}.{method} {}",
+                        Value::Array(args)
+                            .to_string()
+                            .chars()
+                            .take(160)
+                            .collect::<String>()
+                    ));
                     let answer = match method.as_str() {
                         "$getInitialState" => Some(json!({ "isFocused": true, "isActive": true })),
                         "$getTools" => Some(json!([])),
@@ -589,7 +789,11 @@ mod tests {
         for s in &seen {
             println!("{s}");
         }
-        assert!(seen.iter().any(|s| s.starts_with("MainThreadExtensionService.$onDidActivateExtension")), "never activated");
+        assert!(
+            seen.iter()
+                .any(|s| s.starts_with("MainThreadExtensionService.$onDidActivateExtension")),
+            "never activated"
+        );
     }
 
     #[test]
@@ -601,13 +805,22 @@ mod tests {
                     "configuration": { "properties": { "thing.size": { "default": 3 }, "thing.deep.on": { "default": true } } } } }),
         };
         assert_eq!(e.id(), "Pub.thing");
-        assert_eq!(activation_events(&e.manifest), ["onLanguage:rust", "onCommand:thing.go"]);
+        assert_eq!(
+            activation_events(&e.manifest),
+            ["onLanguage:rust", "onCommand:thing.go"]
+        );
         let d = defaults(&[e]);
-        assert_eq!(d["contents"], json!({ "thing": { "size": 3, "deep": { "on": true } } }));
+        assert_eq!(
+            d["contents"],
+            json!({ "thing": { "size": 3, "deep": { "on": true } } })
+        );
         assert_eq!(uri(Path::new("C:\\a\\b"))["path"], "/C:/a/b");
         assert!(codicon("clock").is_some_and(|s| s.starts_with("<svg")));
         assert_eq!(codicon("clock"), codicon("history"));
         assert_eq!(codicon("nope"), None);
-        assert_eq!(icon_text("$(sync~spin) Go"), [(Some("sync".into()), String::new()), (None, " Go".into())]);
+        assert_eq!(
+            icon_text("$(sync~spin) Go"),
+            [(Some("sync".into()), String::new()), (None, " Go".into())]
+        );
     }
 }

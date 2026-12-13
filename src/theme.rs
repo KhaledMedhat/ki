@@ -208,6 +208,7 @@ pub const MINIMAP_W: f32 = 72.;
 pub const DEBUG_LINE: u32 = 0xe2c08d2e;
 pub const DIAG_ERROR: u32 = 0xf14c4cff;
 pub const DIAG_WARN: u32 = 0xb8aa6cff;
+pub const DIAG_INFO: u32 = 0x3794ffff;
 /// Laid over unused code to grey it out.
 pub const DIAG_FADE: u32 = 0x1a1a1a8c;
 
