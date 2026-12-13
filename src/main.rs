@@ -991,6 +991,8 @@ struct DebugPlan {
 /// A line in the agent conversation.
 enum AgentMsg {
     User(String),
+    /// Pictures the user attached to the message after it.
+    Images(Vec<PathBuf>),
     Text(String),
     /// A tool the agent used: its name and the gist (a file, a command).
     Tool(String, String),
@@ -1017,7 +1019,6 @@ struct Chat {
 /// The small menus of the agent panel.
 #[derive(Clone, Copy, PartialEq)]
 enum AgentPick {
-    NewChat,
     Model,
     Access,
 }
@@ -1029,6 +1030,41 @@ struct AgentUi {
     cur: usize,
     input: String,
     pick: Option<AgentPick>,
+    /// Pictures waiting to go with the next message.
+    attach: Vec<PathBuf>,
+}
+
+/// An agent's prose with its light markdown set: headings in semibold, list items with a
+/// dot, `**bold**` markers dropped, paragraphs spaced.
+fn prose(t: &str) -> Div {
+    div().flex().flex_col().gap(u(6.)).children(t.split("\n\n").filter(|p| !p.trim().is_empty()).map(|para| {
+        div().flex().flex_col().gap(u(3.)).children(para.lines().map(|l| {
+            let clean = |x: &str| x.replace("**", "").replace('`', "");
+            let l = l.trim_end();
+            let head = l.trim_start().starts_with('#');
+            let item = l.trim_start().strip_prefix("- ").or_else(|| l.trim_start().strip_prefix("* "));
+            if head {
+                div().pt(u(4.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child(clean(l.trim_start_matches('#').trim()))
+            } else if let Some(rest) = item {
+                let indent = (l.len() - l.trim_start().len()) as f32;
+                div()
+                    .flex()
+                    .gap(u(8.))
+                    .pl(u(4. + indent * 4.))
+                    .child(div().mt(u(8.)).size(u(4.)).flex_none().rounded_full().bg(rgba(TEXT_3)))
+                    .child(div().flex_1().min_w_0().child(clean(rest)))
+            } else {
+                div().child(clean(l))
+            }
+        }))
+    }))
+}
+
+/// Picture files an agent can be shown.
+fn is_image(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+    })
 }
 
 struct Tab {
@@ -1138,6 +1174,8 @@ struct Ki {
     show_sidebar: bool,
     show_agent: bool,
     agent: AgentUi,
+    /// Every agent: (which, installed, signed in), looked up at most every few seconds.
+    agent_cache: RefCell<Option<(Instant, Vec<(agent::Provider, bool, bool)>)>>,
     /// Changes on disk under the project folder.
     watcher: Option<(notify::RecommendedWatcher, mpsc::Receiver<PathBuf>)>,
     /// More folders in the tree beside `root` (a multi-folder workspace), kept in the session.
@@ -1705,6 +1743,7 @@ impl Ki {
             show_sidebar: true,
             show_agent: false,
             agent: AgentUi::default(),
+            agent_cache: RefCell::default(),
             popover: Popover::None,
             keymap: Keymap::load(),
             shortcuts: ShortcutsUi::default(),
@@ -4843,6 +4882,9 @@ impl Ki {
             let s = self.field_str(f);
             return match key {
                 "v" => {
+                    if f == Field::Agent && self.agent_paste_image(cx) {
+                        return Some(true);
+                    }
                     let t = cx.read_from_clipboard().and_then(|c| c.text())?;
                     let t = if f == Field::Agent { t.as_str() } else { t.lines().next().unwrap_or("") };
                     self.field_insert(f, t);
@@ -9673,13 +9715,81 @@ impl Ki {
     /// Sends the composer's text to the agent, with the open file (and selection) as context.
     /// The agents turned on in Settings, in menu order.
     fn agents_on(&self) -> Vec<agent::Provider> {
-        agent::PROVIDERS
-            .into_iter()
-            .filter(|p| match p {
-                agent::Provider::Claude => self.settings.on(settings::Key::AgentClaude),
-                agent::Provider::Codex => self.settings.on(settings::Key::AgentCodex),
-            })
-            .collect()
+        self.agent_states().into_iter().filter(|a| a.2).map(|a| a.0).collect()
+    }
+
+    /// Every agent: (which, installed, signed in). A turn that worked counts as signed in,
+    /// for agents that keep their sign-in where KI does not look.
+    fn agent_states(&self) -> Vec<(agent::Provider, bool, bool)> {
+        let mut c = self.agent_cache.borrow_mut();
+        if c.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(3)) {
+            let v = agent::PROVIDERS
+                .into_iter()
+                .map(|p| {
+                    let found = p.find().is_some();
+                    let ok = self.settings.text(&format!("agents.{}.ok", p.id())) == "1";
+                    (p, found, found && (ok || p.signed_in()))
+                })
+                .collect();
+            *c = Some((Instant::now(), v));
+        }
+        c.as_ref().unwrap().1.clone()
+    }
+
+    /// Opens `cmd` (an agent's install or sign-in) in a terminal, and looks again soon.
+    fn agent_terminal(&mut self, cmd: &str) {
+        open_terminal(&self.root, Some(cmd));
+        *self.agent_cache.borrow_mut() = None;
+    }
+
+    /// Picks agent `p` with `model` for the chat showing: an empty chat or one with the same
+    /// agent just switches; a chat already talking to another agent gets a new tab.
+    fn agent_pick(&mut self, p: agent::Provider, model: String) {
+        let reuse = self.chat().is_some_and(|c| c.provider == p || c.msgs.is_empty() && c.run.is_none());
+        if !reuse {
+            self.agent_new_chat(p);
+        }
+        if let Some(c) = self.chat_mut() {
+            c.provider = p;
+            c.model = model;
+        }
+        self.field = Some(Field::Agent);
+    }
+
+    /// Adds pictures to the next message.
+    fn agent_attach(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for p in paths {
+            if is_image(&p) && !self.agent.attach.contains(&p) {
+                self.agent.attach.push(p);
+            } else if !is_image(&p) {
+                self.status = Some("Only pictures can be attached (png, jpg, gif, webp, bmp)".into());
+            }
+        }
+    }
+
+    /// Ctrl V with a picture on the clipboard: kept as a file the agent can open.
+    fn agent_paste_image(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else { return false };
+        for e in item.entries() {
+            if let gpui::ClipboardEntry::Image(img) = e {
+                let dir = std::env::temp_dir().join("ki-attach");
+                let _ = std::fs::create_dir_all(&dir);
+                let ext = match img.format {
+                    gpui::ImageFormat::Jpeg => "jpg",
+                    gpui::ImageFormat::Gif => "gif",
+                    gpui::ImageFormat::Webp => "webp",
+                    gpui::ImageFormat::Bmp => "bmp",
+                    _ => "png",
+                };
+                let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+                let path = dir.join(format!("pasted-{n}.{ext}"));
+                if std::fs::write(&path, &img.bytes).is_ok() {
+                    self.agent.attach.push(path);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn chat(&self) -> Option<&Chat> {
@@ -9693,6 +9803,7 @@ impl Ki {
     /// A new chat tab with `p`, using its default model and access from Settings.
     fn agent_new_chat(&mut self, p: agent::Provider) {
         self.agent.pick = None;
+        *self.agent_cache.borrow_mut() = None;
         // An untouched chat is reused rather than piling up empty tabs.
         if let Some(c) = self.chat_mut()
             && c.msgs.is_empty()
@@ -9731,14 +9842,15 @@ impl Ki {
 
     fn agent_send(&mut self) {
         let prompt = self.agent.input.trim().to_string();
-        if prompt.is_empty() {
+        if prompt.is_empty() && self.agent.attach.is_empty() {
             return;
         }
+        let prompt = if prompt.is_empty() { "Look at the attached pictures.".to_string() } else { prompt };
         if self.chat().is_none() {
             match self.agents_on().first() {
                 Some(&p) => self.agent_new_chat(p),
                 None => {
-                    self.status = Some("Turn on an agent in Settings, Agents".into());
+                    self.status = Some("Sign in to an agent first (Settings, Agents)".into());
                     return;
                 }
             }
@@ -9760,16 +9872,20 @@ impl Ki {
         }
         let root = self.root.clone();
         self.agent.input.clear();
+        let images = std::mem::take(&mut self.agent.attach);
         let Some(c) = self.chat_mut() else { return };
         if c.title.is_empty() {
             let t: String = prompt.chars().take(28).collect();
             c.title = if prompt.chars().count() > 28 { format!("{}…", t.trim_end()) } else { t };
         }
+        if !images.is_empty() {
+            c.msgs.push(AgentMsg::Images(images.clone()));
+        }
         c.msgs.push(AgentMsg::User(prompt));
         let p = c.provider;
         match p.find() {
             None => c.msgs.push(AgentMsg::Error(format!("{} is not installed. Install it with: {}", p.name(), p.install()))),
-            Some(exe) => match agent::start(p, &exe, &root, c.mode, c.session.as_deref(), &c.model, &full) {
+            Some(exe) => match agent::start(p, &exe, &root, c.mode, c.session.as_deref(), &c.model, &full, &images) {
                 Ok(r) => c.run = Some(r),
                 Err(e) => c.msgs.push(AgentMsg::Error(e)),
             },
@@ -9787,6 +9903,7 @@ impl Ki {
         };
         let mut changed = false;
         let mut git = false;
+        let mut worked = vec![];
         for c in &mut self.agent.chats {
             let Some(run) = &c.run else { continue };
             let events: Vec<agent::Event> = run.events.try_iter().collect();
@@ -9799,6 +9916,10 @@ impl Ki {
                     agent::Event::Session(s) => c.session = Some(s),
                     agent::Event::Text(t) if !t.trim().is_empty() => c.msgs.push(AgentMsg::Text(t.trim().to_string())),
                     agent::Event::Text(_) => {}
+                    agent::Event::Delta(t) => match c.msgs.last_mut() {
+                        Some(AgentMsg::Text(last)) => last.push_str(&t),
+                        _ => c.msgs.push(AgentMsg::Text(t.trim_start().to_string())),
+                    },
                     agent::Event::Tool(n, g) => c.msgs.push(AgentMsg::Tool(n, rel(&g))),
                     agent::Event::File(f) => {
                         let f = rel(&f);
@@ -9808,8 +9929,9 @@ impl Ki {
                     }
                     agent::Event::Done(err) => {
                         c.run = None;
-                        if let Some(e) = err {
-                            c.msgs.push(AgentMsg::Error(e));
+                        match err {
+                            Some(e) => c.msgs.push(AgentMsg::Error(e)),
+                            None => worked.push(c.provider),
                         }
                         git = true;
                     }
@@ -9819,6 +9941,14 @@ impl Ki {
         }
         if git {
             self.git = git::status(&self.root);
+        }
+        // An agent that answered is signed in, wherever it keeps that.
+        for p in worked {
+            let key = format!("agents.{}.ok", p.id());
+            if self.settings.text(&key) != "1" {
+                self.settings.set_text(&key, "1");
+                self.save_settings();
+            }
         }
         changed
     }
@@ -9838,88 +9968,162 @@ impl Ki {
 
     fn composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let chat = self.chat();
-        let p = chat.map(|c| c.provider).or_else(|| self.agents_on().first().copied());
+        let on = self.agents_on();
+        // What this chat uses; with no chat yet, the first signed-in agent.
+        let p = chat.map(|c| c.provider).or_else(|| on.first().copied());
+        let model = chat.map_or_else(|| p.map_or(String::new(), |p| self.settings.text(&format!("agents.{}.model", p.id())).to_string()), |c| c.model.clone());
+        let mode = chat.map_or(self.settings.get(settings::Key::AgentAccess) as usize, |c| c.mode);
         let focused = self.field == Some(Field::Agent);
         let running = chat.is_some_and(|c| c.run.is_some());
-        let can_send = !running && !self.agent.input.trim().is_empty() && p.is_some();
+        let can_send = !running && (!self.agent.input.trim().is_empty() || !self.agent.attach.is_empty()) && p.is_some();
         let chip = |id: &'static str, on: bool| {
             div()
                 .id(id)
                 .h(u(26.))
                 .px(u(8.))
                 .flex()
+                .flex_none()
                 .items_center()
                 .gap(u(5.))
                 .rounded(u(R_ROW))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgba(HOVER)))
+                .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT)))
                 .when(on, |d| d.bg(rgba(SELECT)))
+        };
+        let placeholder: SharedString = match p {
+            Some(p) => format!("Ask {} anything", p.name()).into(),
+            None => "Sign in to an agent to start".into(),
         };
         div().flex_none().p(u(8.)).child(
             div()
                 .id("composer")
-                .pt(u(12.))
-                .pb(u(8.))
-                .pl(u(14.))
-                .pr(u(10.))
+                .pt(u(10.))
+                .pb(u(6.))
+                .pl(u(12.))
+                .pr(u(8.))
+                .flex()
+                .flex_col()
+                .gap(u(6.))
                 .rounded(u(R_COMPOSER))
                 .bg(rgba(OVERLAY))
                 .border_1()
                 .border_color(rgba(if focused { FOCUS } else { LINE_STRONG }))
-                .cursor_text()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.field = Some(Field::Agent);
-                        cx.notify();
-                    }),
-                )
+                .when(!focused, |d| d.hover(|s| s.border_color(rgba(ACCENT_LINE))))
+                .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(rgba(FOCUS)).bg(rgba(ACCENT_SOFT)))
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    this.agent_attach(paths.paths().iter().cloned());
+                    this.field = Some(Field::Agent);
+                    cx.notify();
+                }))
+                // Pictures waiting to go, each with a remove button.
+                .when(!self.agent.attach.is_empty(), |d| {
+                    d.child(div().flex().flex_wrap().gap(u(6.)).children(self.agent.attach.iter().enumerate().map(|(i, a)| {
+                        div()
+                            .id(("agent-attach", i))
+                            .group("attach")
+                            .relative()
+                            .size(u(52.))
+                            .rounded(u(8.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgba(LINE_STRONG))
+                            .bg(rgba(CARD))
+                            .tooltip(tip(a.file_name().unwrap_or_default().to_string_lossy().into_owned(), None))
+                            .child(img(a.clone()).size_full().object_fit(gpui::ObjectFit::Cover))
+                            .child(
+                                div()
+                                    .id(("agent-attach-x", i))
+                                    .absolute()
+                                    .top(u(3.))
+                                    .right(u(3.))
+                                    .size(u(18.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(rgba(OVERLAY))
+                                    .invisible()
+                                    .group_hover("attach", |s| s.visible())
+                                    .cursor_pointer()
+                                    .child(icon_sized("x", TEXT_STRONG, 11.))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if i < this.agent.attach.len() {
+                                            this.agent.attach.remove(i);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                    })))
+                })
                 .child(
                     div()
-                        .min_h(u(26.))
-                        .max_h(u(160.))
-                        .overflow_hidden()
-                        .text_color(rgba(if self.agent.input.is_empty() { TEXT_3 } else { TEXT_STRONG }))
-                        .child(if self.agent.input.is_empty() {
-                            match p {
-                                Some(p) => format!("Ask {} anything", p.name()),
-                                None => "Turn on an agent in Settings".into(),
+                        .id("agent-input")
+                        .min_h(u(44.))
+                        .max_h(u(180.))
+                        .overflow_y_scroll()
+                        .cursor_text()
+                        .child(self.field_view(Field::Agent, "agent-input", placeholder, true))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                this.field_click(Field::Agent, ev);
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                            if this.field_drag(Field::Agent, ev) {
+                                cx.notify();
                             }
-                        } else {
-                            self.agent.input.clone()
-                        })
-                        .when(focused, |d| d.child(div().ml(u(1.)).w(u(2.)).h(u(18.)).bg(rgba(TEXT_STRONG))))
-                        .flex()
-                        .flex_wrap()
-                        .items_center(),
+                        })),
                 )
                 .child(
                     div()
-                        .mt(u(6.))
                         .flex()
                         .items_center()
                         .gap(u(2.))
                         .text_size(u(SMALL_SIZE))
                         .text_color(rgba(TEXT_2))
-                        .when_some(chat, |d, c| {
+                        .child(
+                            icon_button("agent-attach-add", "attach")
+                                .size(u(28.))
+                                .tooltip(tip("Attach pictures (or paste, or drop them here)", None))
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
+                                    cx.spawn(async move |this, cx| {
+                                        if let Ok(Ok(Some(paths))) = rx.await {
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.agent_attach(paths);
+                                                this.field = Some(Field::Agent);
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                })),
+                        )
+                        // What this chat runs on; a click lists every signed-in agent and its models.
+                        .child(
+                            chip("agent-model", self.agent.pick == Some(AgentPick::Model))
+                                .min_w_0()
+                                .tooltip(tip("Agent and model", None))
+                                .child(icon_sized("sparkles", FOCUS, 13.))
+                                .child(clip(p.map_or("No agent".to_string(), |p| p.name().to_string())).text_color(rgba(TEXT)))
+                                .when(p.is_some(), |d| d.child(div().flex_none().text_color(rgba(TEXT_3)).child(Self::model_label(&model))))
+                                .child(icon_sized("chevron-down", TEXT_3, 12.))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.agent.pick = (this.agent.pick != Some(AgentPick::Model)).then_some(AgentPick::Model);
+                                    cx.notify();
+                                })),
+                        )
+                        .when(p.is_some(), |d| {
                             d.child(
-                                chip("agent-model", self.agent.pick == Some(AgentPick::Model))
-                                    .tooltip(tip("Model for this chat", None))
-                                    .child(div().text_color(rgba(TEXT)).child(c.provider.name()))
-                                    .child(div().text_color(rgba(TEXT_3)).child("·"))
-                                    .child(Self::model_label(&c.model))
-                                    .child(icon_sized("chevron-down", TEXT_3, 12.))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.agent.pick = (this.agent.pick != Some(AgentPick::Model)).then_some(AgentPick::Model);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
                                 chip("agent-access", self.agent.pick == Some(AgentPick::Access))
                                     .tooltip(tip("What it may do without asking", None))
-                                    .child(icon_sized(if c.mode == 2 { "terminal" } else { "file-code" }, TEXT_3, 12.))
-                                    .child(agent::MODES[c.mode])
+                                    .child(icon_sized(if mode == 2 { "terminal" } else if mode == 1 { "file-code" } else { "search" }, TEXT_3, 12.))
+                                    .child(agent::MODES[mode])
                                     .child(icon_sized("chevron-down", TEXT_3, 12.))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
@@ -9932,15 +10136,20 @@ impl Ki {
                         .child(
                             div()
                                 .id("agent-send")
-                                .size(u(BUTTON))
+                                .size(u(30.))
                                 .flex()
+                                .flex_none()
                                 .items_center()
                                 .justify_center()
                                 .rounded_full()
-                                .bg(rgba(if running || can_send { TEXT_STRONG } else { 0xffffff40 }))
-                                .when(running || can_send, |d| d.cursor_pointer())
-                                .tooltip(tip(if running { "Stop" } else { "Send (Enter)" }, None))
-                                .child(if running { icon_sized("square", CARD, 12.) } else { icon("arrow-up", CARD) })
+                                .bg(rgba(if running || can_send { FOCUS } else { RAISED }))
+                                .when(running || can_send, |d| d.cursor_pointer().hover(|s| s.opacity(0.88)))
+                                .tooltip(tip(if running { "Stop" } else { "Send (Enter) · new line: Shift Enter" }, None))
+                                .child(if running {
+                                    icon_sized("square", ON_ACCENT, 12.)
+                                } else {
+                                    icon_sized("arrow-up", if can_send { ON_ACCENT } else { TEXT_3 }, 16.)
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     match this.chat_mut().and_then(|c| c.run.as_mut()) {
@@ -9960,16 +10169,31 @@ impl Ki {
             AgentMsg::User(t) => div()
                 .flex()
                 .justify_end()
+                .pl(u(28.))
                 .child(
                     div()
-                        .max_w(u(300.))
+                        .min_w_0()
                         .px(u(12.))
                         .py(u(8.))
-                        .rounded(u(12.))
-                        .bg(rgba(RAISED))
+                        .rounded(u(14.))
+                        .bg(rgba(ACCENT_SOFT))
+                        .border_1()
+                        .border_color(rgba(ACCENT_LINE))
                         .text_color(rgba(TEXT_STRONG))
                         .child(t.clone()),
                 )
+                .into_any_element(),
+            AgentMsg::Images(list) => div()
+                .flex()
+                .justify_end()
+                .flex_wrap()
+                .gap(u(6.))
+                .children(list.iter().map(|a| {
+                    img(a.clone())
+                        .size(u(84.))
+                        .rounded(u(10.))
+                        .object_fit(gpui::ObjectFit::Cover)
+                }))
                 .into_any_element(),
             AgentMsg::Text(t) => {
                 // Prose, with ``` blocks set as code.
@@ -9993,7 +10217,7 @@ impl Ki {
                                 .text_color(rgba(CODE))
                                 .child(code.trim_end().to_string())
                         } else {
-                            div().child(s.trim().to_string())
+                            prose(s.trim())
                         }
                     }))
                     .into_any_element()
@@ -10024,18 +10248,20 @@ impl Ki {
                 .gap(u(6.))
                 .px(u(10.))
                 .py(u(8.))
-                .rounded(u(R_ROW))
+                .rounded(u(10.))
+                .bg(rgba((DIAG_ERROR & !0xff) | 0x14))
                 .border_1()
-                .border_color(rgba(DIAG_ERROR))
+                .border_color(rgba((DIAG_ERROR & !0xff) | 0x59))
                 .text_size(u(SMALL_SIZE))
                 .text_color(rgba(TEXT))
+                .child(div().flex().items_center().gap(u(6.)).text_color(rgba(DIAG_ERROR)).child(icon_sized("triangle-alert", DIAG_ERROR, 13.)).child("The agent stopped"))
                 .child(e.clone())
                 .child(
                     div().flex().gap(u(6.)).child(
                         pill_button(("agent-fix", i), if p.find().is_some() { format!("Sign in to {}", p.name()) } else { "Install in a terminal".into() }, true)
                             .h(u(26.))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                open_terminal(&this.root, Some(if p.find().is_some() { p.login() } else { p.install() }));
+                                this.agent_terminal(if p.find().is_some() { p.login() } else { p.install() });
                                 cx.notify();
                             })),
                     ),
@@ -10116,14 +10342,12 @@ impl Ki {
             )
             .child(
                 icon_button("agent-new", "plus")
-                    .when(self.agent.pick == Some(AgentPick::NewChat), |d| d.bg(rgba(SELECT)))
                     .tooltip(tip("New chat", None))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let on = this.agents_on();
-                        if on.len() == 1 {
-                            this.agent_new_chat(on[0]);
-                        } else {
-                            this.agent.pick = (this.agent.pick != Some(AgentPick::NewChat)).then_some(AgentPick::NewChat);
+                        let p = this.chat().map(|c| c.provider).or_else(|| this.agents_on().first().copied());
+                        match p {
+                            Some(p) => this.agent_new_chat(p),
+                            None => this.open_settings(Some(settings::Cat::Agents)),
                         }
                         cx.notify();
                     })),
@@ -10141,24 +10365,18 @@ impl Ki {
         // (label, detail, chosen, what a click does)
         type Do = Box<dyn Fn(&mut Ki)>;
         let mut items: Vec<(String, String, bool, Do)> = vec![];
+        // Group headings are rows with no action: (name, "", false, None-like no-op), marked by a leading NUL.
         match pick {
-            AgentPick::NewChat => {
-                for p in self.agents_on() {
-                    let detail = if p.find().is_some() { "" } else { "not installed" };
-                    items.push((p.name().into(), detail.into(), false, Box::new(move |this| this.agent_new_chat(p))));
-                }
-            }
             AgentPick::Model => {
-                if let Some(c) = self.chat() {
-                    for (label, name) in c.provider.models() {
-                        let chosen = name == c.model;
-                        items.push((label, String::new(), chosen, Box::new(move |this| {
-                            if let Some(c) = this.chat_mut() {
-                                c.model = name.clone();
-                            }
-                        })));
+                let cur = self.chat().map(|c| (c.provider, c.model.clone()));
+                for p in self.agents_on() {
+                    items.push((format!("\0{}", p.name()), p.maker().into(), false, Box::new(|_| {})));
+                    for (label, name) in p.models() {
+                        let chosen = cur.as_ref().is_some_and(|(cp, cm)| *cp == p && *cm == name);
+                        items.push((label, String::new(), chosen, Box::new(move |this| this.agent_pick(p, name.clone()))));
                     }
                 }
+                items.push(("Sign in to another agent…".into(), String::new(), false, Box::new(|this| this.open_settings(Some(settings::Cat::Agents)))));
             }
             AgentPick::Access => {
                 let mode = self.chat().map_or(1, |c| c.mode);
@@ -10175,10 +10393,7 @@ impl Ki {
         let items: Vec<(String, String, bool, std::rc::Rc<Do>)> =
             items.into_iter().map(|(a, b, c, d)| (a, b, c, std::rc::Rc::new(d))).collect();
         let place = div().absolute().occlude();
-        let place = match pick {
-            AgentPick::NewChat => place.top(u(TAB_H + 8.)).right(u(8.)),
-            _ => place.bottom(u(96.)).left(u(16.)),
-        };
+        let place = place.bottom(u(56.)).left(u(16.));
         place.child(
             Self::popover_card()
                 .id("agent-menu")
@@ -10191,10 +10406,19 @@ impl Ki {
                     this.agent.pick = None;
                     cx.notify();
                 }))
-                .when(items.is_empty(), |d| {
-                    d.child(div().p(u(8.)).text_color(rgba(TEXT_3)).child("Turn on an agent in Settings, Agents"))
-                })
                 .children(items.into_iter().enumerate().map(|(i, (label, detail, chosen, act))| {
+                    if let Some(head) = label.strip_prefix('\0') {
+                        return div()
+                            .id(("agent-menu-item", i))
+                            .px(u(8.))
+                            .pt(u(if i == 0 { 4. } else { 10. }))
+                            .pb(u(2.))
+                            .flex()
+                            .items_baseline()
+                            .gap(u(6.))
+                            .child(div().text_size(u(TINY_SIZE)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_2)).child(head.to_string()))
+                            .child(div().text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3)).child(detail));
+                    }
                     div()
                         .id(("agent-menu-item", i))
                         .min_h(u(30.))
@@ -10205,7 +10429,8 @@ impl Ki {
                         .gap(u(8.))
                         .rounded(u(6.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(HOVER)))
+                        .hover(|s| s.bg(rgba(ACCENT_SOFT)))
+                        .when(chosen, |d| d.bg(rgba(SELECT)))
                         .child(
                             div()
                                 .flex_1()
@@ -10238,24 +10463,21 @@ impl Ki {
                     .justify_center()
                     .gap(u(10.))
                     .px(u(28.))
-                    .child(icon_sized("sparkles", TEXT_3, 26.))
-                    .child(div().text_color(rgba(TEXT_2)).child(if on.is_empty() { "No agent is turned on" } else { "Start a chat" }))
+                    .child(icon_sized("sparkles", FOCUS, 26.))
+                    .child(div().text_size(u(16.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child(if on.is_empty() { "Sign in to an agent" } else { "What are we building?" }))
                     .child(
                         div()
                             .text_center()
                             .text_size(u(SMALL_SIZE))
                             .text_color(rgba(TEXT_3))
-                            .child("KI runs the agents you already use, on your own sign-in. Choose them in Settings, Agents."),
+                            .child(if on.is_empty() {
+                                "KI runs the coding agents you already pay for, on your own sign-in: Claude Code, Codex, Gemini CLI, Cursor and more."
+                            } else {
+                                "Pick the agent and model under the box. The open file and selection go along with your message."
+                            }),
                     )
-                    .child(div().flex().flex_wrap().justify_center().gap(u(6.)).pt(u(4.)).children(on.iter().map(|&p| {
-                        let current = self.chat().is_some_and(|c| c.provider == p);
-                        pill_button(("agent-start", p as usize), p.name(), current).on_click(cx.listener(move |this, _, _, cx| {
-                            this.agent_new_chat(p);
-                            cx.notify();
-                        }))
-                    })))
                     .when(on.is_empty(), |d| {
-                        d.child(pill_button("agent-settings", "Open Settings", true).on_click(cx.listener(|this, _, _, cx| {
+                        d.child(pill_button("agent-settings", "Choose an agent", true).on_click(cx.listener(|this, _, _, cx| {
                             this.open_settings(Some(settings::Cat::Agents));
                             cx.notify();
                         })))
@@ -10285,7 +10507,7 @@ impl Ki {
                                 .text_size(u(SMALL_SIZE))
                                 .text_color(rgba(TEXT_3))
                                 .child(div().size(u(6.)).rounded_full().bg(rgba(FOCUS)))
-                                .child("Working…"),
+                                .child(format!("{} is working…", p.name())),
                         )
                     })
                     , cx).into_any_element()
@@ -10423,78 +10645,136 @@ impl Ki {
     }
 
     pub(crate) fn agent_cards(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div().flex().flex_col().gap(u(8.)).pt(u(14.)).children(agent::PROVIDERS.into_iter().map(|p| {
-            let found = p.find();
-            let key = format!("agents.{}.model", p.id());
-            let model = self.settings.text(&key).to_string();
-            div()
-                .mx(u(12.))
-                .p(u(14.))
-                .flex()
-                .flex_col()
-                .gap(u(10.))
-                .rounded(u(R_ROW))
-                .border_1()
-                .border_color(rgba(LINE))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(u(8.))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child(p.name()))
-                        .child(div().flex_1())
-                        .child(div().text_size(u(SMALL_SIZE)).text_color(rgba(if found.is_some() { TEXT_2 } else { TEXT_3 })).child(
-                            match &found {
-                                Some(_) => "Installed",
-                                None => "Not installed",
-                            },
-                        )),
-                )
-                .when_some(found.clone(), |d, f| {
-                    d.child(div().text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3)).child(clip_path(f.display().to_string())))
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(u(8.))
-                        .text_size(u(SMALL_SIZE))
-                        .child(div().text_color(rgba(TEXT_2)).child("Default model"))
-                        .child(
-                            div()
-                                .id(("agent-default-model", p as usize))
-                                .h(u(26.))
-                                .px(u(8.))
-                                .flex()
-                                .items_center()
-                                .gap(u(5.))
-                                .rounded(u(R_ROW))
-                                .bg(rgba(RAISED))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgba(HOVER)))
-                                .tooltip(tip("Click for the next model", None))
-                                .child(Self::model_label(&model))
-                                .child(icon_sized("chevron-down", TEXT_3, 12.))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let models = p.models();
-                                    let cur = this.settings.text(&key).to_string();
-                                    let i = models.iter().position(|m| m.1 == cur).map_or(0, |i| (i + 1) % models.len());
-                                    this.settings.set_text(&key, &models[i].1);
-                                    this.save_settings();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            pill_button(("agent-get", p as usize), if found.is_some() { "Sign in" } else { "Install" }, false).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    open_terminal(&this.root, Some(if p.find().is_some() { p.login() } else { p.install() }));
-                                    cx.notify();
-                                }),
+        let states = self.agent_states();
+        div()
+            .flex()
+            .flex_col()
+            .gap(u(8.))
+            .pt(u(14.))
+            .child(
+                div()
+                    .mx(u(12.))
+                    .text_size(u(SMALL_SIZE))
+                    .text_color(rgba(TEXT_3))
+                    .child("Sign in once and the agent shows up in the agent panel's picker. KI drives each agent's own command-line tool; your messages go straight to it, never through KI."),
+            )
+            .children(states.into_iter().map(|(p, found, signed)| {
+                let key = format!("agents.{}.model", p.id());
+                let model = self.settings.text(&key).to_string();
+                let (state, color) = match (found, signed) {
+                    (true, true) => ("Signed in", GIT_ADDED),
+                    (true, false) => ("Installed · not signed in", TEXT_3),
+                    _ => ("Not installed", TEXT_3),
+                };
+                let letter = p.name().chars().next().unwrap_or('?').to_string();
+                div()
+                    .mx(u(12.))
+                    .p(u(12.))
+                    .flex()
+                    .items_center()
+                    .gap(u(12.))
+                    .rounded(u(10.))
+                    .border_1()
+                    .border_color(rgba(if signed { ACCENT_LINE } else { LINE }))
+                    .when(signed, |d| d.bg(rgba(ACCENT_SOFT)))
+                    .child(
+                        div()
+                            .size(u(36.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(u(9.))
+                            .bg(rgba(RAISED))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgba(if signed { FOCUS } else { TEXT_2 }))
+                            .child(letter),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(u(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(u(6.))
+                                    .child(clip(p.name()).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)))
+                                    .child(clip(p.maker()).text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(u(6.))
+                                    .text_size(u(TINY_SIZE))
+                                    .text_color(rgba(color))
+                                    .when(signed, |d| d.child(div().size(u(6.)).rounded_full().bg(rgba(GIT_ADDED))))
+                                    .child(state)
+                                    .when(signed && p.models().len() > 1, |d| {
+                                        d.child(div().text_color(rgba(TEXT_3)).child("·")).child(
+                                            div()
+                                                .id(("agent-default-model", p as usize))
+                                                .flex()
+                                                .items_center()
+                                                .gap(u(3.))
+                                                .rounded(u(4.))
+                                                .px(u(4.))
+                                                .cursor_pointer()
+                                                .text_color(rgba(TEXT_2))
+                                                .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT)))
+                                                .tooltip(tip("Model for new chats (click for the next)", None))
+                                                .child(Self::model_label(&model))
+                                                .child(icon_sized("chevron-down", TEXT_3, 10.))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let models = p.models();
+                                                    let cur = this.settings.text(&key).to_string();
+                                                    let i = models.iter().position(|m| m.1 == cur).map_or(0, |i| (i + 1) % models.len());
+                                                    this.settings.set_text(&key, &models[i].1);
+                                                    this.save_settings();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
                             ),
-                        ),
-                )
-        }))
+                    )
+                    .child(match (found, signed) {
+                        (false, _) => pill_button(("agent-get", p as usize), "Install", true)
+                            .h(u(28.))
+                            .tooltip(tip(p.install(), None))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.agent_terminal(p.install());
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        (true, false) => pill_button(("agent-get", p as usize), "Sign in", true)
+                            .h(u(28.))
+                            .tooltip(tip(format!("Opens {}'s own sign-in", p.name()), None))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.agent_terminal(p.login());
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        (true, true) => match p.logout() {
+                            Some(out) => pill_button(("agent-get", p as usize), "Sign out", false)
+                                .h(u(28.))
+                                .cursor_pointer()
+                                .text_color(rgba(TEXT_2))
+                                .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.set_text(&format!("agents.{}.ok", p.id()), "");
+                                    this.save_settings();
+                                    this.agent_terminal(out);
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                            None => div().into_any_element(),
+                        },
+                    })
+            }))
     }
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
