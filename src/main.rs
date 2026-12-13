@@ -5580,12 +5580,23 @@ impl Ki {
             .when(!self.tabs.is_empty(), |d| {
                 let n = self.tabs.len();
                 d.child(
-                    section("Open editors", div().child(n.to_string()).into_any_element())
-                        .id("open-head")
-                        .cursor_pointer()
-                        .rounded(u(R_ROW))
-                        .hover(|s| s.bg(rgba(HOVER)))
-                        .child(icon_sized(if self.open_eds { "chevron-down" } else { "chevron-right" }, TEXT_2, ICON_SM))
+                    section(
+                        "Open editors",
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(u(6.))
+                            .text_size(u(TINY_SIZE))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(rgba(TEXT_3))
+                            .child(n.to_string())
+                            .child(icon_sized(if self.open_eds { "chevron-down" } else { "chevron-right" }, TEXT_2, ICON_SM))
+                            .into_any_element(),
+                    )
+                    .id("open-head")
+                    .cursor_pointer()
+                    .rounded(u(R_ROW))
+                    .hover(|s| s.bg(rgba(HOVER)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_eds = !this.open_eds;
                             cx.notify();
@@ -6994,7 +7005,7 @@ impl Ki {
                 let on = ins.is_some() && choice == it.id;
                 let mut about = format!("{} · {} downloads", it.publisher, openvsx::count(it.downloads));
                 if let Some(r) = it.rating.filter(|r| *r > 0.) {
-                    about.push_str(&format!(" · ★ {r:.1}"));
+                    about.push_str(&format!(" · rated {r:.1}"));
                 }
                 ExtRow {
                     ext: Ext::Vsx(i),
@@ -7374,6 +7385,8 @@ impl Ki {
                                         .px(u(8.))
                                         .text_size(u(TINY_SIZE))
                                         .when(!primary, |d| d.cursor_pointer().text_color(rgba(TEXT_2)).hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT))))
+                                        // Quiet actions wait for the pointer, so the list reads as names, not buttons.
+                                        .when(!primary && !open, |d| d.invisible().group_hover("ext", |s| s.visible()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.ext_do(ext, label);
@@ -7441,12 +7454,12 @@ impl Ki {
             }
             let d = self.vsx_details.get(&it.id);
             market = market
-                .child(fact("Publisher", if it.verified { format!("{}  ✓ verified", it.publisher) } else { it.publisher.clone() }))
+                .child(fact("Publisher", if it.verified { format!("{} (verified)", it.publisher) } else { it.publisher.clone() }))
                 .child(fact("Version", it.version.clone()))
                 .child(fact("Downloads", openvsx::count(it.downloads)))
                 .when_some(it.rating.filter(|r| *r > 0.), |m, r| {
                     let n = d.map_or(0, |d| d.reviews);
-                    m.child(fact("Rating", if n > 0 { format!("★ {r:.1}  ({n} reviews)") } else { format!("★ {r:.1}") }))
+                    m.child(fact("Rating", if n > 0 { format!("{r:.1} out of 5, {n} reviews") } else { format!("{r:.1} out of 5") }))
                 })
                 .when_some(d, |m, d| {
                     m.when(!d.license.is_empty(), |m| m.child(fact("License", d.license.clone())))
