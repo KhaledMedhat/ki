@@ -225,16 +225,17 @@ impl Ki {
                 })
                 .count()
         };
-        // The list of categories folds away when the page is narrow (search still finds everything).
+        // On a narrow page the categories become an icon rail (names in tooltips), so they never go away.
         let wide = self.column_w() >= 960.;
         let nav = div()
-            .w(u(220.))
+            .w(u(if wide { 220. } else { 56. }))
             .flex_none()
             .flex()
             .flex_col()
             .gap(u(2.))
             .pt(u(12.))
-            .px(u(12.))
+            .px(u(if wide { 12. } else { 8. }))
+            .when(!wide, |d| d.border_r_1().border_color(rgba(LINE)))
             .children(CATS.iter().map(|&(c, label, ic)| {
                 let on = !searching && c == self.set_cat;
                 let n = if c == Cat::Common { 0 } else { count(c) };
@@ -244,6 +245,7 @@ impl Ki {
                     .px(u(10.))
                     .flex()
                     .items_center()
+                    .when(!wide, |d| d.justify_center().px_0().tooltip(tip(label, None)))
                     .gap(u(10.))
                     .rounded(u(R_ROW))
                     .cursor_pointer()
@@ -256,9 +258,8 @@ impl Ki {
                         if on { TEXT_STRONG } else { TEXT_2 },
                         ICON_SM,
                     ))
-                    .child(clip(label))
-                    .child(div().flex_1())
-                    .when(searching && n > 0, |d| {
+                    .when(wide, |d| d.child(clip(label)).child(div().flex_1()))
+                    .when(wide && searching && n > 0, |d| {
                         d.child(
                             div()
                                 .text_size(u(TINY_SIZE))
@@ -308,7 +309,7 @@ impl Ki {
                     .flex()
                     .items_center()
                     .gap(u(10.))
-                    .child(div().flex_1().min_w_0().max_w(u(900.)).child(self.text_field(
+                    .child(div().flex_1().min_w_0().child(self.text_field(
                         "settings-search",
                         Field::Settings,
                         "Search settings and shortcuts",
@@ -437,7 +438,7 @@ impl Ki {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .when(wide, |d| d.child(nav))
+                    .child(nav)
                     .child(div().flex_1().min_w_0().flex().flex_col().child(body)),
             )
             .into_any_element()

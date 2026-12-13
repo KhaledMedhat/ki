@@ -9252,9 +9252,18 @@ impl Ki {
                     cx.notify();
                 }
             }))
+            // The box around both cards covers empty space too (under the shorter one):
+            // a click there is outside the menus. The cards keep their own clicks.
+            .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                if matches!(this.popover, Popover::Menu { .. }) {
+                    this.popover = Popover::None;
+                    cx.notify();
+                }
+            }))
             .child(
                 Self::popover_card()
                     .relative()
+                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                     .w(u(200.))
                     .p(u(6.))
                     .children(MENUS.iter().enumerate().map(|(i, (name, _))| {
@@ -9293,6 +9302,7 @@ impl Ki {
             .child(
                 div()
                     .mt(u(menu as f32 * 32.))
+                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                     .child(self.menu_card(MENUS[menu].1, sel, cx)),
             )
     }
