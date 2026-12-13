@@ -163,6 +163,18 @@ impl Page {
                 s1.borrow_mut().loading = matches!(e, wry::PageLoadEvent::Started);
             })
             .with_initialization_script(init)
+            // The page stays; links to the web open in the browser, as VS Code does.
+            .with_navigation_handler(|u| {
+                let own = u.starts_with(EXT_BASE) || u.starts_with("about:") || u.starts_with("data:");
+                if !own {
+                    open_external(&u);
+                }
+                own
+            })
+            .with_new_window_req_handler(|u, _| {
+                open_external(&u);
+                wry::NewWindowResponse::Deny
+            })
             .with_url(format!("{EXT_BASE}/index.html"))
             .with_visible(false)
             .with_focused(false)
@@ -238,6 +250,18 @@ impl Page {
         Err("This system has no built-in web view".into())
     }
     pub fn reload(&self) {}
+}
+
+/// Opens a web or mail link in the system's browser (nothing else: a page can't run programs).
+#[cfg(any(windows, target_os = "macos"))]
+fn open_external(u: &str) {
+    if !(u.starts_with("https://") || u.starts_with("http://") || u.starts_with("mailto:")) {
+        return;
+    }
+    #[cfg(windows)]
+    let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", u]).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(u).spawn();
 }
 
 /// Where extension pages are served from (wry's custom protocol `kiwv`).

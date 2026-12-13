@@ -9468,59 +9468,27 @@ impl Ki {
             Ext::Debugpy => ".py".into(),
             _ => String::new(),
         };
-        {
-            let h = self.sh("ext-page");
-            self.smooth("ext-page", h.clone(), div()
+        // VS Code's layout: the header with its actions, then the readme (with its pictures
+        // and videos, in a web view) beside a column of facts.
+        let page_readme = match ext {
+            Ext::Vsx(i) => self.ext_readme_view(&self.vsx[i].id),
+            _ => None,
+        };
+        let about = page_readme.is_none() && (!long.is_empty() || !readme.is_empty());
+        let h = self.sh("ext-page");
+        let info = self.smooth("ext-page", h.clone(), div()
             .id("ext-page")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .child(
                 div()
-                    .max_w(u(760.))
-                    .px(u(32.))
-                    .py(u(28.))
+                    .px(u(20.))
+                    .py(u(20.))
                     .flex()
                     .flex_col()
                     .gap(u(20.))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(u(20.))
-                            .child(ext_logo(&r, 88.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(u(6.))
-                                    .child(div().text_size(u(22.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child(r.name.clone()))
-                                    .child(div().text_color(rgba(TEXT_2)).child(r.about.clone()))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(u(6.))
-                                            .text_size(u(SMALL_SIZE))
-                                            .text_color(rgba(if busy { FOCUS } else { TEXT_3 }))
-                                            .when(r.ready, |d| d.child(div().size(u(7.)).rounded_full().bg(rgba(GIT_ADDED))))
-                                            .child(if busy { "Installing…".to_string() } else { r.state.clone() }),
-                                    )
-                                    .child(div().pt(u(6.)).flex().gap(u(8.)).children(self.ext_actions(&r).into_iter().enumerate().map(
-                                        |(j, (label, primary))| {
-                                            pill_button(("ext-page-do", k * 8 + j), label, primary)
-                                                .h(u(30.))
-                                                .when(!primary, |d| d.cursor_pointer().text_color(rgba(TEXT)).hover(|s| s.bg(rgba(ACCENT_HOVER))))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.ext_do_ui(ext, label, cx);
-                                                    cx.notify();
-                                                }))
-                                        },
-                                    ))),
-                            ),
-                    )
-                    .when(!long.is_empty(), |d| d.child(div().text_color(rgba(TEXT)).child(long)))
+                    .when(!about && !long.is_empty(), |d| d.child(div().text_color(rgba(TEXT)).child(long.clone())))
                     .when(!variants.is_empty(), |d| {
                         d.child(
                             div()
@@ -9566,26 +9534,95 @@ impl Ki {
                             .child(fact(
                                 "Runs",
                                 if matches!(ext, Ext::Vsx(_)) {
-                                    "KI keeps only its colours and pictures; none of its code runs.".into()
+                                    "Its code, if it has any, runs in VS Code's extension host: on this computer, or on the folder's WSL or SSH machine. KI keeps a theme's colours and pictures.".into()
                                 } else {
                                     "On this computer only. KI hosts nothing.".into()
                                 },
                             )),
                     )
-                    .when(!readme.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(u(10.))
-                                .pt(u(4.))
-                                .child(div().text_size(u(SMALL_SIZE)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_2)).child("About it"))
-                                .children(readme.into_iter().map(|p| div().text_color(rgba(TEXT_2)).child(p))),
-                        )
-                    }),
             )
-            .track_scroll(&h), cx).into_any_element()
-        }
+            .track_scroll(&h), cx);
+        let h2 = self.sh("ext-about");
+        let left = match page_readme {
+            Some(view) => view,
+            None => self.smooth("ext-about", h2.clone(), div()
+                .id("ext-about")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .max_w(u(760.))
+                        .px(u(32.))
+                        .py(u(20.))
+                        .flex()
+                        .flex_col()
+                        .gap(u(12.))
+                        .when(!long.is_empty(), |d| d.child(div().text_color(rgba(TEXT)).child(long)))
+                        .children(readme.into_iter().map(|p| div().text_color(rgba(TEXT_2)).child(p))),
+                )
+                .track_scroll(&h2), cx).into_any_element(),
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .px(u(32.))
+                    .pt(u(28.))
+                    .pb(u(20.))
+                    .border_b_1()
+                    .border_color(rgba(LINE))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(u(20.))
+                            .child(ext_logo(&r, 88.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(u(6.))
+                                    .child(div().text_size(u(22.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child(r.name.clone()))
+                                    .child(div().text_color(rgba(TEXT_2)).child(r.about.clone()))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(u(6.))
+                                            .text_size(u(SMALL_SIZE))
+                                            .text_color(rgba(if busy { FOCUS } else { TEXT_3 }))
+                                            .when(r.ready, |d| d.child(div().size(u(7.)).rounded_full().bg(rgba(GIT_ADDED))))
+                                            .child(if busy { "Installing…".to_string() } else { r.state.clone() }),
+                                    )
+                                    .child(div().pt(u(6.)).flex().gap(u(8.)).children(self.ext_actions(&r).into_iter().enumerate().map(
+                                        |(j, (label, primary))| {
+                                            pill_button(("ext-page-do", k * 8 + j), label, primary)
+                                                .h(u(30.))
+                                                .when(!primary, |d| d.cursor_pointer().text_color(rgba(TEXT)).hover(|s| s.bg(rgba(ACCENT_HOVER))))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.ext_do_ui(ext, label, cx);
+                                                    cx.notify();
+                                                }))
+                                        },
+                                    ))),
+                            ),
+                    )
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(left))
+                    .child(div().w(u(300.)).flex_none().border_l_1().border_color(rgba(LINE)).flex().flex_col().child(info)),
+            )
+            .into_any_element()
     }
 
     /// GitHub: the account's repositories (switch to one, or clone it), this project's

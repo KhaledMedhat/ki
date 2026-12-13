@@ -80,6 +80,15 @@ pub(crate) struct ExtHostUi {
     pub(crate) custom_seen: HashSet<PathBuf>,
     /// Editors the extensions registered: view type → (text-based, the extension, options).
     custom_providers: HashMap<String, (bool, Value, Value)>,
+    /// The readme on the open extension's page (Extensions): its id and page.
+    readme: Option<Readme>,
+}
+
+struct Readme {
+    id: String,
+    web: Arc<web::ExtWeb>,
+    page: Option<Rc<web::Page>>,
+    making: bool,
 }
 
 /// A file in an extension's editor. A text-based one (`CustomTextEditorProvider`) keeps
@@ -2279,6 +2288,7 @@ impl Ki {
     /// shows and which panels were closed.
     pub(crate) fn ext_web_sync(&mut self, window: &Window, cx: &mut Context<Self>) {
         let over = self.popover != Popover::None || self.ctx_menu.is_some() || self.account_menu || self.dock_menu || self.dock_more;
+        self.ext_readme_sync(over, window, cx);
         let views: Vec<String> = match self.panel {
             Panel::Ext(i) if self.show_sidebar => self
                 .ext_views_of(i as usize)
@@ -2481,6 +2491,67 @@ impl Ki {
         if saved {
             self.save_session();
         }
+    }
+
+    /// The readme page of the extension whose page is in front: made once its readme has
+    /// come, shown while its tab is (and nothing opens over it), kept in KI's theme.
+    fn ext_readme_sync(&mut self, over: bool, window: &Window, cx: &mut Context<Self>) {
+        let want = self
+            .active
+            .and_then(|a| match self.tabs.get(a).map(|t| &t.doc) {
+                Some(Doc::Extension(Ext::Vsx(i))) => self.vsx.get(*i).map(|it| it.id.clone()),
+                _ => None,
+            })
+            .and_then(|id| Some((self.vsx_details.get(&id).filter(|d| !d.readme_html.is_empty())?.readme_html.clone(), id)));
+        if let Some((html, id)) = &want
+            && self.exthost.readme.as_ref().is_none_or(|r| &r.id != id)
+        {
+            let web = Arc::new(web::ExtWeb::default());
+            if let Ok(mut h) = web.html.lock() {
+                *h = html.clone();
+            }
+            if let Ok(mut l) = web.look.lock() {
+                *l = ext_look(false);
+            }
+            self.exthost.readme = Some(Readme { id: id.clone(), web, page: None, making: false });
+        }
+        let Some(r) = &mut self.exthost.readme else { return };
+        let on = want.is_some_and(|w| w.1 == r.id) && !over;
+        let look = ext_look(false);
+        if r.web.look.lock().is_ok_and(|l| *l != look) {
+            if let Ok(mut l) = r.web.look.lock() {
+                *l = look.clone();
+            }
+            if let Some(p) = &r.page {
+                p.run(&format!("window.__kiLook && window.__kiLook({look})"));
+            }
+        }
+        if on && r.page.is_none() && !r.making && let Some(win) = web::handle(window) {
+            r.making = true;
+            let (id, web) = (r.id.clone(), r.web.clone());
+            cx.spawn(async move |this, cx| {
+                let page = web::Page::new_ext(&win, web).map(Rc::new);
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(r) = this.exthost.readme.as_mut().filter(|r| r.id == id) {
+                        r.making = false;
+                        r.page = page.ok();
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        if let Some(p) = &r.page {
+            p.show(on);
+        }
+    }
+
+    /// Where extension `id`'s readme page shows on its page, if it has one to show.
+    pub(crate) fn ext_readme_view(&self, id: &str) -> Option<AnyElement> {
+        let r = self.exthost.readme.as_ref().filter(|r| r.id == id)?;
+        let n = self.exthost.notes.len();
+        let cut = if n == 0 { 0. } else { n as f32 * 82. + 14. };
+        Some(div().flex_1().min_h_0().min_w_0().relative().child(web_canvas(r.page.clone(), cut)).into_any_element())
     }
 
     /// A panel's tab: its page, or why there is none.

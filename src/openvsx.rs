@@ -123,6 +123,74 @@ pub struct Details {
     pub updated: String,
     pub reviews: u64,
     pub readme: Vec<String>,
+    /// The whole readme as a page (pictures, animations and videos too), for a web view.
+    pub readme_html: String,
+}
+
+/// A readme as a page: GitHub-flavoured markdown (tables, task lists, its own HTML), relative
+/// paths taken from `base`, and videos shown as players: `.mp4` / `.webm` / `.mov` pictures
+/// and GitHub attachment links on a line of their own, as GitHub shows them.
+pub fn readme_html(md: &str, base: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html};
+    let attr = |u: &str| u.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+    let video = |u: &str| {
+        let l = u.to_lowercase();
+        let path = l.split(['?', '#']).next().unwrap_or("");
+        l.contains("github.com/user-attachments/assets/") || [".mp4", ".webm", ".mov"].iter().any(|e| path.ends_with(e))
+    };
+    let player = |u: &str| format!("<video src=\"{}\" controls muted playsinline></video>", attr(u));
+    let md: String = md
+        .lines()
+        .map(|l| {
+            let t = l.trim();
+            if t.starts_with("https://") && !t.contains(char::is_whitespace) && video(t) { player(t) } else { l.to_string() }
+        })
+        .collect::<Vec<_>>()
+        .join("
+");
+    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_HEADING_ATTRIBUTES;
+    let mut skip = false;
+    let events = Parser::new_ext(&md, opts).filter_map(|e| match e {
+        Event::Start(Tag::Image { dest_url, .. }) if video(&dest_url) => {
+            skip = true;
+            Some(Event::Html(player(&dest_url).into()))
+        }
+        Event::End(TagEnd::Image) if skip => {
+            skip = false;
+            None
+        }
+        _ if skip => None,
+        e => Some(e),
+    });
+    let mut body = String::new();
+    html::push_html(&mut body, events);
+    format!(
+        r##"<!DOCTYPE html><html><head><meta charset="utf-8"><base href="{}"><style>
+main {{ padding: 20px 8px 48px; max-width: 920px; line-height: 1.6; font-size: 14px; }}
+img, video {{ max-width: 100%; height: auto; }}
+video {{ display: block; margin: 12px 0; border-radius: 6px; }}
+h1, h2 {{ padding-bottom: .3em; border-bottom: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, .25)); }}
+h1 {{ font-size: 1.8em; }} h2 {{ font-size: 1.4em; margin-top: 1.6em; }}
+pre {{ padding: 12px 14px; border-radius: 6px; overflow: auto; background: var(--vscode-textCodeBlock-background, rgba(128, 128, 128, .12)); }}
+pre code {{ background: none; padding: 0; }}
+table {{ border-collapse: collapse; margin: 12px 0; display: block; overflow: auto; }}
+th, td {{ border: 1px solid rgba(128, 128, 128, .3); padding: 6px 12px; }}
+blockquote {{ margin: 0; padding: 0 1em; border-left: 3px solid var(--vscode-textBlockQuote-border, rgba(128, 128, 128, .4)); }}
+hr {{ border: 0; border-top: 1px solid rgba(128, 128, 128, .3); }}
+</style></head><body><main>{body}</main><script>
+// Links within the readme jump; the rest open in the browser (KI's web view sends them there).
+document.addEventListener('click', (e) => {{
+  const a = e.target.closest('a[href^="#"]');
+  if (!a) return;
+  e.preventDefault();
+  const id = decodeURIComponent(a.getAttribute('href').slice(1));
+  const t = document.getElementById(id) || document.getElementsByName(id)[0]
+    || [...document.querySelectorAll('h1,h2,h3,h4,h5,h6')].find((h) => h.textContent.trim().toLowerCase().replace(/[^\w\- ]/g, '').replace(/ /g, '-') === id.toLowerCase());
+  if (t) t.scrollIntoView();
+}});
+</script></body></html>"##,
+        attr(base)
+    )
 }
 
 pub fn dir() -> PathBuf {
@@ -234,19 +302,18 @@ pub fn details(id: &str) -> Result<Details, String> {
     let (ns, name) = id.split_once('.').ok_or("bad id")?;
     let v: Value = serde_json::from_str(&fetch_text(&format!("{API}/{ns}/{name}"))?).map_err(|e| e.to_string())?;
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
-    let readme = v
-        .pointer("/files/readme")
-        .and_then(Value::as_str)
-        .and_then(|u| fetch_text(u).ok())
-        .map(|md| readme_paragraphs(&md))
-        .unwrap_or_default();
+    let url = v.pointer("/files/readme").and_then(Value::as_str).unwrap_or("");
+    let md = if url.is_empty() { String::new() } else { fetch_text(url).unwrap_or_default() };
+    // Its pictures' relative paths are files of the same version.
+    let base = url.rsplit_once('/').map(|(b, _)| format!("{b}/")).unwrap_or_default();
     Ok(Details {
         license: s("license"),
         repository: s("repository").trim_end_matches(".git").to_string(),
         homepage: s("homepage"),
         updated: s("timestamp").chars().take(10).collect(),
         reviews: v["reviewCount"].as_u64().unwrap_or(0),
-        readme,
+        readme: readme_paragraphs(&md),
+        readme_html: if md.trim().is_empty() { String::new() } else { readme_html(&md, &base) },
     })
 }
 
@@ -628,6 +695,26 @@ mod tests {
         assert_eq!(name(t.folder("src", true)), "src-open");
         assert_eq!(name(t.folder("docs", false)), "folder");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn readme_page_shows_pictures_and_videos() {
+        let h = readme_html("# Hi
+
+![shot](images/a.png)
+
+![demo](media/demo.mp4)
+
+https://github.com/user-attachments/assets/1234
+
+|a|b|
+|-|-|
+|1|2|", "https://x/file/");
+        assert!(h.contains(r#"<base href="https://x/file/">"#));
+        assert!(h.contains(r#"<img src="images/a.png" alt="shot""#));
+        assert!(h.contains(r#"<video src="media/demo.mp4" controls"#));
+        assert!(h.contains(r#"<video src="https://github.com/user-attachments/assets/1234" controls"#));
+        assert!(h.contains("<table>"));
     }
 
     #[test]
