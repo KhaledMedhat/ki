@@ -250,6 +250,7 @@ const ASSETS: &[(&str, &[u8])] = embed!(
     "icons/split.svg",
     "icons/square.svg",
     "icons/star.svg",
+    "icons/json.svg",
     "icons/terminal-linux.svg",
     "icons/terminal.svg",
     "icons/text-cursor-input.svg",
@@ -1370,6 +1371,8 @@ struct Ki {
     settings: settings::Settings,
     /// The Settings tab: category, search text and highlighted row.
     set_cat: settings::Cat,
+    /// Settings edits go to this project's .ki/settings.json (the This project tab).
+    set_project: bool,
     set_query: String,
     set_sel: usize,
     /// Shells installed here, the open "new terminal" menu, and the shell the next
@@ -1890,7 +1893,8 @@ impl Ki {
             marks: HashMap::new(),
             git_seen: git::Status::default(),
             settings: settings::Settings::load(),
-            set_cat: settings::Cat::Editor,
+            set_cat: settings::Cat::Common,
+            set_project: false,
             set_query: String::new(),
             set_sel: 0,
             shells: terminal::available(),
@@ -5077,9 +5081,16 @@ impl Ki {
                 let id = settings::DEFS[k as usize].id;
                 // The default is kept as "no value", so it follows KI's default later.
                 let default = matches!(settings::DEFS[k as usize].kind, settings::Kind::Text(d) if d == v);
-                self.settings.set_text(id, if default { "" } else { &v });
+                if self.set_project {
+                    let r = self.settings.set_project(&self.root, id, Some(v.into()));
+                    if let Err(e) = r {
+                        self.status = Some(format!("Could not save this project's settings: {e}").into());
+                    }
+                } else {
+                    self.settings.set_text(id, if default { "" } else { &v });
+                    self.save_settings();
+                }
                 self.apply_setting(k);
-                self.save_settings();
                 self.field = None;
             }
         }

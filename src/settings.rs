@@ -6,6 +6,8 @@ use serde_json::{Map, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cat {
+    /// Not a real category: a handful of settings from the others, shown first.
+    Common,
     Editor,
     Appearance,
     Terminal,
@@ -15,12 +17,27 @@ pub enum Cat {
 }
 
 pub const CATS: &[(Cat, &str, &str)] = &[
+    (Cat::Common, "Commonly used", "star"),
     (Cat::Editor, "Editor", "file-code"),
     (Cat::Appearance, "Appearance", "panel-left"),
     (Cat::Terminal, "Terminal", "terminal"),
     (Cat::Files, "Files and git", "git-branch"),
     (Cat::Agents, "Agents", "sparkles"),
     (Cat::Shortcuts, "Keyboard shortcuts", "keyboard"),
+];
+
+/// What Commonly used lists, in this order.
+pub const COMMON: &[Key] = &[
+    Key::FontSize,
+    Key::TabSize,
+    Key::WordWrap,
+    Key::AutoSave,
+    Key::FormatOnSave,
+    Key::Theme,
+    Key::Zoom,
+    Key::Minimap,
+    Key::TermFontSize,
+    Key::Exclude,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -252,16 +269,31 @@ impl Settings {
     pub fn to_json(&self) -> String {
         let mut m = self.extra.clone();
         for d in DEFS {
-            let v = self.vals[d.key as usize];
-            let v = match d.kind {
-                Kind::Toggle => Value::Bool(v != 0.),
-                Kind::Number { .. } => Value::from(v as i64),
-                Kind::Choice(names) => Value::from(names[v as usize]),
-                Kind::Text(_) => continue,
-            };
-            m.insert(d.id.into(), v);
+            if let Some(v) = json_value(d.key, self.vals[d.key as usize]) {
+                m.insert(d.id.into(), v);
+            }
         }
         serde_json::to_string_pretty(&Value::Object(m)).unwrap_or_default()
+    }
+
+    /// Writes `id` into `root`'s `.ki/settings.json` (None takes it out, keeping the
+    /// file's other keys), then lays the file over these settings again.
+    pub fn set_project(&mut self, root: &std::path::Path, id: &str, v: Option<Value>) -> std::io::Result<()> {
+        let f = Self::project_file(root);
+        let mut m = match serde_json::from_str::<Value>(&std::fs::read_to_string(&f).unwrap_or_default()) {
+            Ok(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        match v {
+            Some(v) => drop(m.insert(id.into(), v)),
+            None => drop(m.remove(id)),
+        }
+        if let Some(dir) = f.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&f, serde_json::to_string_pretty(&Value::Object(m)).unwrap_or_default())?;
+        self.load_project(root);
+        Ok(())
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -291,6 +323,17 @@ impl Settings {
             _ => self.vals[k as usize] == DEFS[k as usize].default,
         }
     }
+}
+
+/// A number setting's value as it is written in JSON (None for text settings).
+pub fn json_value(k: Key, v: f32) -> Option<Value> {
+    let v = clamp(k, v);
+    Some(match DEFS[k as usize].kind {
+        Kind::Toggle => Value::Bool(v != 0.),
+        Kind::Number { .. } => Value::from(v as i64),
+        Kind::Choice(names) => Value::from(names[v as usize]),
+        Kind::Text(_) => return None,
+    })
 }
 
 fn clamp(k: Key, v: f32) -> f32 {
@@ -344,6 +387,21 @@ mod tests {
         let saved = Settings::parse(&s.to_json());
         assert_eq!(saved.get(Key::TabSize), 8.);
         assert_eq!(saved.text_of(Key::Exclude), ".git, target, node_modules");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_values_are_written_and_removed() {
+        let root = std::env::temp_dir().join(format!("ki-proj-write-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".ki")).unwrap();
+        std::fs::write(Settings::project_file(&root), r#"{"other": 1}"#).unwrap();
+        let mut s = Settings::default();
+        s.set_project(&root, "editor.tab_size", json_value(Key::TabSize, 2.)).unwrap();
+        assert_eq!(s.get(Key::TabSize), 2.);
+        assert!(s.from_project(Key::TabSize));
+        s.set_project(&root, "editor.tab_size", None).unwrap();
+        assert_eq!(s.get(Key::TabSize), 4.);
+        assert!(std::fs::read_to_string(Settings::project_file(&root)).unwrap().contains("other"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

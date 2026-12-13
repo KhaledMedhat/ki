@@ -1,7 +1,7 @@
 //! The Settings tab: categories on the left, a search box over everything, rows of
 //! switches and steppers, and the keyboard shortcuts list as one category.
 
-use settings::{CATS, Cat, DEFS, Key, Kind};
+use settings::{CATS, COMMON, Cat, DEFS, Key, Kind};
 
 use super::*;
 
@@ -38,6 +38,9 @@ impl Ki {
 
     fn settings_rows(&self) -> Vec<Row> {
         let q = self.set_query.trim();
+        if q.is_empty() && self.set_cat == Cat::Common {
+            return COMMON.iter().map(|&k| Row::Setting(k)).collect();
+        }
         if q.is_empty() {
             return DEFS
                 .iter()
@@ -58,8 +61,18 @@ impl Ki {
             .collect()
     }
 
-    /// Sets a value, puts it to work and saves the file.
+    /// Sets a value, puts it to work and saves the file (this project's, on the
+    /// This project tab).
     pub(crate) fn change_setting(&mut self, k: Key, v: f32) {
+        if self.set_project && self.on_settings_tab() {
+            let d = &DEFS[k as usize];
+            let r = self.settings.set_project(&self.root, d.id, settings::json_value(k, v));
+            if let Err(e) = r {
+                self.status = Some(format!("Could not save this project's settings: {e}").into());
+            }
+            self.apply_setting(k);
+            return;
+        }
         match DEFS[k as usize].kind {
             // Only Reset comes here for text: back to the default.
             Kind::Text(_) => self.settings.set_text(DEFS[k as usize].id, ""),
@@ -71,6 +84,27 @@ impl Ki {
         }
         self.apply_setting(k);
         self.save_settings();
+    }
+
+    /// Reset: back to KI's default, or (This project tab) to the user's own value.
+    fn reset_setting(&mut self, k: Key) {
+        if self.set_project {
+            if let Err(e) = self.settings.set_project(&self.root, DEFS[k as usize].id, None) {
+                self.status = Some(format!("Could not save this project's settings: {e}").into());
+            }
+            self.apply_setting(k);
+        } else {
+            self.change_setting(k, DEFS[k as usize].default);
+        }
+    }
+
+    /// Changed here: from the default (User), or set by the project (This project).
+    fn modified(&self, k: Key) -> bool {
+        if self.set_project {
+            self.settings.from_project(k)
+        } else {
+            !self.settings.is_default(k)
+        }
     }
 
     pub(crate) fn save_settings(&mut self) {
@@ -182,28 +216,21 @@ impl Ki {
                 })
                 .count()
         };
+        // The list of categories folds away when the page is narrow (search still finds everything).
+        let side = if self.show_sidebar { self.sidebar_w } else { 0. };
+        let agent = if self.show_agent { 360. } else { 0. };
+        let wide = (self.win_w - side - agent) * 100. / zoom() as f32 >= 720.;
         let nav = div()
-            .w(u(232.))
+            .w(u(220.))
             .flex_none()
             .flex()
             .flex_col()
             .gap(u(2.))
-            .pt(u(20.))
+            .pt(u(12.))
             .px(u(12.))
-            .border_r_1()
-            .border_color(rgba(LINE))
-            .child(
-                div()
-                    .px(u(10.))
-                    .pb(u(14.))
-                    .text_size(u(UI_SIZE + 6.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgba(TEXT_STRONG))
-                    .child("Settings"),
-            )
             .children(CATS.iter().map(|&(c, label, ic)| {
                 let on = !searching && c == self.set_cat;
-                let n = count(c);
+                let n = if c == Cat::Common { 0 } else { count(c) };
                 div()
                     .id(("set-cat", c as usize))
                     .h(u(ROW_H + 2.))
@@ -237,16 +264,89 @@ impl Ki {
                         cx.notify();
                     }))
             }));
+        let found = rows.len();
+        let overrides = DEFS.iter().filter(|d| self.settings.from_project(d.key)).count();
+        let scope_tab = |id: &'static str, label: String, project: bool, enabled: bool, cx: &mut Context<Self>| {
+            let on = self.set_project == project;
+            div()
+                .id(id)
+                .h(u(34.))
+                .px(u(4.))
+                .mr(u(16.))
+                .flex()
+                .items_center()
+                .border_b_2()
+                .border_color(rgba(if on { FOCUS } else { 0 }))
+                .text_size(u(SMALL_SIZE))
+                .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
+                .when(!enabled, |d| d.opacity(0.4))
+                .when(enabled, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.text_color(rgba(TEXT_STRONG)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_project = project;
+                            cx.notify();
+                        }))
+                })
+                .child(label)
+        };
         let search = div()
+            .flex_none()
             .px(u(24.))
-            .pt(u(20.))
-            .pb(u(8.))
-            .child(div().max_w(u(760.)).child(self.text_field(
-                "settings-search",
-                Field::Settings,
-                "Search settings and shortcuts",
-                cx,
-            )));
+            .pt(u(16.))
+            .border_b_1()
+            .border_color(rgba(LINE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(10.))
+                    .child(div().flex_1().min_w_0().max_w(u(900.)).child(self.text_field(
+                        "settings-search",
+                        Field::Settings,
+                        "Search settings and shortcuts",
+                        cx,
+                    )))
+                    .when(searching, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(u(SMALL_SIZE))
+                                .text_color(rgba(TEXT_3))
+                                .whitespace_nowrap()
+                                .child(match found {
+                                    0 => "Nothing found".to_string(),
+                                    1 => "1 found".to_string(),
+                                    n => format!("{n} found"),
+                                }),
+                        )
+                    })
+                    .child(
+                        icon_button("set-open-json", "json")
+                            .tooltip(tip(
+                                if self.set_project { "Open this project's settings (JSON)" } else { "Open settings (JSON)" },
+                                None,
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let cmd = if this.set_project { Cmd::ProjectSettings } else { Cmd::SettingsJson };
+                                this.run(cmd, window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .pt(u(6.))
+                    .flex()
+                    .child(scope_tab("set-scope-user", "User".into(), false, true, cx))
+                    .child(scope_tab(
+                        "set-scope-project",
+                        if overrides > 0 { format!("This project ({overrides})") } else { "This project".into() },
+                        true,
+                        !self.no_folder,
+                        cx,
+                    )),
+            );
         let body = if !searching && self.set_cat == Cat::Shortcuts {
             self.shortcuts_view(cx)
         } else {
@@ -307,15 +407,14 @@ impl Ki {
                     .gap(u(6.))
                     .text_size(u(SMALL_SIZE))
                     .text_color(rgba(TEXT_3))
-                    .child(format!("Saved to {}", settings::Settings::file().display()))
-                    .child(pill_button("set-json", "Edit as JSON", false).h(u(26.)).on_click(cx.listener(|this, _, window, cx| {
-                        this.run(Cmd::SettingsJson, window, cx);
-                        cx.notify();
-                    })))
-                    .child(pill_button("set-project", "This project's settings", false).h(u(26.)).on_click(cx.listener(|this, _, window, cx| {
-                        this.run(Cmd::ProjectSettings, window, cx);
-                        cx.notify();
-                    }))),
+                    .child(if self.set_project {
+                        format!(
+                            "Changes here go to {} and win over your own settings in this folder",
+                            settings::Settings::project_file(&self.root).display()
+                        )
+                    } else {
+                        format!("Saved to {}", settings::Settings::file().display())
+                    }),
             );
             self.smooth("settings-list", h, list, cx).into_any_element()
         };
@@ -323,15 +422,15 @@ impl Ki {
             .flex_1()
             .min_h_0()
             .flex()
-            .child(nav)
+            .flex_col()
+            .child(search)
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_h_0()
                     .flex()
-                    .flex_col()
-                    .child(search)
-                    .child(body),
+                    .when(wide, |d| d.child(nav))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(body)),
             )
             .into_any_element()
     }
@@ -347,6 +446,11 @@ impl Ki {
             Row::Setting(k) => (DEFS[k as usize].label, DEFS[k as usize].about),
             Row::Command(c) => (COMMANDS[c].2, COMMANDS[c].4),
         };
+        let group = match r {
+            Row::Setting(k) => CATS.iter().find(|c| c.0 == DEFS[k as usize].cat).map_or("", |c| c.1),
+            Row::Command(_) => "Shortcut",
+        };
+        let changed = matches!(r, Row::Setting(k) if self.modified(k));
         let control = match r {
             Row::Setting(k) => self.setting_control(k, cx).into_any_element(),
             Row::Command(c) => div()
@@ -370,7 +474,8 @@ impl Ki {
         div()
             .id(("set-row", i))
             .group("set-row")
-            .max_w(u(760.))
+            .relative()
+            .max_w(u(900.))
             .min_h(u(ITEM_H + 16.))
             .py(u(8.))
             .px(u(12.))
@@ -383,6 +488,10 @@ impl Ki {
             .border_color(rgba(if selected { FOCUS } else { 0 }))
             .when(selected, |d| d.bg(rgba(SELECT)))
             .hover(|d| d.bg(rgba(ACCENT_HOVER)))
+            // Changed settings get an accent bar at the left, as in VS Code.
+            .when(changed, |d| {
+                d.child(div().absolute().left(u(2.)).top(u(10.)).bottom(u(10.)).w(u(2.)).rounded_full().bg(rgba(FOCUS)))
+            })
             .child(
                 div()
                     .flex_1()
@@ -395,8 +504,24 @@ impl Ki {
                             .flex()
                             .items_center()
                             .gap(u(8.))
-                            .child(div().text_color(rgba(TEXT_STRONG)).child(label))
-                            .when(matches!(r, Row::Setting(k) if self.settings.from_project(k)), |d| {
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgba(TEXT_2))
+                                    .child(format!("{group}: "))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgba(TEXT_STRONG))
+                                            .child(label),
+                                    )
+                                    .flex()
+                                    .items_center(),
+                            )
+                            .when(!self.set_project && matches!(r, Row::Setting(k) if self.settings.from_project(k)), |d| {
                                 d.child(
                                     div()
                                         .px(u(6.))
@@ -404,7 +529,8 @@ impl Ki {
                                         .bg(rgba(RAISED))
                                         .text_size(u(TINY_SIZE))
                                         .text_color(rgba(TEXT_2))
-                                        .child("Set by this project"),
+                                        .whitespace_nowrap()
+                                        .child("This project overrides it"),
                                 )
                             }),
                     )
@@ -417,7 +543,7 @@ impl Ki {
             )
             .when_some(
                 match r {
-                    Row::Setting(k) if !self.settings.is_default(k) => Some(k),
+                    Row::Setting(k) if self.modified(k) => Some(k),
                     _ => None,
                 },
                 |d, k| {
@@ -439,10 +565,18 @@ impl Ki {
                             })
                             .hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT_STRONG)))
                             .child(icon_sized("rotate-ccw", TEXT_2, ICON_SM))
-                            .child("Reset")
+                            .child(if self.set_project { "Remove" } else { "Reset" })
+                            .tooltip(tip(
+                                if self.set_project {
+                                    "Take it out of this project's settings; your own value applies again"
+                                } else {
+                                    "Back to KI's default"
+                                },
+                                None,
+                            ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.change_setting(k, DEFS[k as usize].default);
+                                this.reset_setting(k);
                                 cx.notify();
                             })),
                     )
