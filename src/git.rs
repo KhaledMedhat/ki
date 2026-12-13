@@ -447,3 +447,56 @@ mod tests {
         );
     }
 }
+
+/// One commit, as History lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Commit {
+    pub hash: String,
+    pub subject: String,
+    pub author: String,
+    pub when: String,
+}
+
+/// The last `n` commits of the branch, newest first.
+pub fn log(root: &Path, n: usize) -> Vec<Commit> {
+    let out = git(root, &["log", &format!("-n{n}"), "--format=%h%x1f%s%x1f%an%x1f%ar"]).unwrap_or_default();
+    parse_log(&out)
+}
+
+fn parse_log(out: &str) -> Vec<Commit> {
+    out.lines()
+        .filter_map(|l| {
+            let mut p = l.split('\x1f');
+            Some(Commit {
+                hash: p.next()?.into(),
+                subject: p.next()?.into(),
+                author: p.next()?.into(),
+                when: p.next()?.into(),
+            })
+        })
+        .collect()
+}
+
+/// The files a commit changed: (git's letter, path).
+pub fn commit_files(root: &Path, hash: &str) -> Vec<(char, String)> {
+    let out = git(root, &["show", "--name-status", "--format=", hash]).unwrap_or_default();
+    out.lines()
+        .filter_map(|l| {
+            let mut p = l.split('\t');
+            let s = p.next()?.chars().next()?;
+            Some((s, p.last()?.to_string()))
+        })
+        .collect()
+}
+
+/// The file `rel` as of `rev` (empty when it did not exist then).
+pub fn text_at(root: &Path, rev: &str, rel: &str) -> String {
+    git(root, &["show", &format!("{rev}:{rel}")]).unwrap_or_default()
+}
+
+#[test]
+fn reads_log() {
+    let c = parse_log("abc1234\x1fFix it\x1fAda\x1f2 days ago\n");
+    assert_eq!(c[0].hash, "abc1234");
+    assert_eq!(c[0].when, "2 days ago");
+}

@@ -22,6 +22,7 @@ mod theme;
 mod openvsx;
 mod remote;
 mod github;
+mod web;
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -199,6 +200,8 @@ macro_rules! embed {
 const ASSETS: &[(&str, &[u8])] = embed!(
     "icons/account.svg",
     "icons/arrow-down.svg",
+    "icons/arrow-left.svg",
+    "icons/arrow-right.svg",
     "icons/arrow-up-from-line.svg",
     "icons/arrow-up.svg",
     "icons/at-sign.svg",
@@ -405,6 +408,7 @@ fn panel_name(p: Panel) -> &'static str {
         Panel::Profile => "Profile",
         Panel::Problems => "Problems",
         Panel::Debug => "Run and debug",
+        Panel::History => "History",
     }
 }
 
@@ -1021,6 +1025,9 @@ enum Doc {
     Settings,
     /// An extension's page.
     Extension(Ext),
+    /// A browser tab: its page lives in `Ki::webs`; `url` is where it was opened
+    /// (empty: the start page).
+    Web { id: u32, url: String },
     /// A file as of the last commit beside how it is now: `rows` pair their lines.
     Diff {
         rel: String,
@@ -1177,6 +1184,74 @@ impl Tab {
     }
 }
 
+/// A dock entry: a sidebar panel, the browser, or a web app (name, address) that opens
+/// in a browser tab.
+#[derive(Clone, PartialEq)]
+enum DockItem {
+    Panel(Panel),
+    Browser,
+    Web(String, String),
+}
+
+const DOCK_DEFAULT: &str = "files\nsearch\ngit\nextensions\ndebug";
+/// What the dock's + offers, besides pages pinned from the browser.
+const DOCK_CHOICES: &[&str] = &[
+    "files", "search", "git", "history", "extensions", "debug", "problems", "github", "browser",
+    "web|Excalidraw|https://excalidraw.com",
+];
+
+fn dock_item(s: &str) -> Option<DockItem> {
+    Some(match s {
+        "files" => DockItem::Panel(Panel::Files),
+        "search" => DockItem::Panel(Panel::Search),
+        "git" => DockItem::Panel(Panel::Git),
+        "history" => DockItem::Panel(Panel::History),
+        "extensions" => DockItem::Panel(Panel::Extensions),
+        "debug" => DockItem::Panel(Panel::Debug),
+        "problems" => DockItem::Panel(Panel::Problems),
+        "github" => DockItem::Panel(Panel::Profile),
+        "browser" => DockItem::Browser,
+        _ => {
+            let mut p = s.strip_prefix("web|")?.splitn(2, '|');
+            DockItem::Web(p.next()?.to_string(), p.next()?.to_string())
+        }
+    })
+}
+
+/// The address in a `web|name|address` dock entry.
+fn open_url_of(key: &str) -> &str {
+    key.splitn(3, '|').nth(2).unwrap_or("")
+}
+
+/// A dock entry's icon, name and command.
+fn dock_look(item: &DockItem) -> (&'static str, String, Option<Cmd>) {
+    match item {
+        DockItem::Panel(p) => {
+            let (ic, cmd) = match p {
+                Panel::Files => ("files", Some(Cmd::ShowFiles)),
+                Panel::Search => ("search", Some(Cmd::ShowSearch)),
+                Panel::Git => ("git-compare", Some(Cmd::ShowGit)),
+                Panel::History => ("history", None),
+                Panel::Extensions => ("blocks", Some(Cmd::ShowExtensions)),
+                Panel::Debug => ("play", Some(Cmd::ShowDebug)),
+                Panel::Problems => ("warning", Some(Cmd::Problems)),
+                Panel::Profile => ("github", None),
+            };
+            (ic, if *p == Panel::Profile { "GitHub and account".into() } else { panel_name(*p).into() }, cmd)
+        }
+        DockItem::Browser => ("globe", "Browser".into(), Some(Cmd::Browser)),
+        DockItem::Web(name, _) => ("globe", name.clone(), None),
+    }
+}
+
+#[test]
+fn reads_dock_items() {
+    assert!(dock_item("history") == Some(DockItem::Panel(Panel::History)));
+    assert!(dock_item("web|Docs|https://a.dev/x|y") == Some(DockItem::Web("Docs".into(), "https://a.dev/x|y".into())));
+    assert!(dock_item("nope").is_none());
+    assert_eq!(open_url_of("web|Docs|https://a.dev"), "https://a.dev");
+}
+
 #[derive(PartialEq)]
 enum Popover {
     None,
@@ -1212,6 +1287,7 @@ enum Panel {
     Profile,
     Problems,
     Debug,
+    History,
 }
 
 /// A sidebar text box that has the keyboard.
@@ -1226,6 +1302,7 @@ enum Field {
     Settings,
     TreeName,
     ExtQuery,
+    WebUrl,
     /// A text setting being edited (its draft is `set_draft`).
     SetText(settings::Key),
 }
@@ -1239,7 +1316,7 @@ const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("File", &[Some(Cmd::NewFile), Some(Cmd::NewWindow), None, Some(Cmd::OpenFile), Some(Cmd::OpenFolder), Some(Cmd::OpenRecent), None, Some(Cmd::AddFolder), Some(Cmd::OpenWorkspace), Some(Cmd::SaveWorkspace), None, Some(Cmd::RemoteClone), Some(Cmd::RemoteWsl), Some(Cmd::RemoteSsh), Some(Cmd::RemoteContainer), Some(Cmd::RemoteCodespace), None, Some(Cmd::Save), Some(Cmd::SaveAs), Some(Cmd::SaveAll), None, Some(Cmd::Settings), Some(Cmd::Shortcuts), None, Some(Cmd::RevertFile), Some(Cmd::CloseTab), Some(Cmd::CloseAll), Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
     ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::ShowSearch), None, Some(Cmd::ToggleComment), Some(Cmd::Format), Some(Cmd::Rename), None, Some(Cmd::Fold), Some(Cmd::Unfold), Some(Cmd::FoldAll), Some(Cmd::UnfoldAll)]),
     ("Selection", &[Some(Cmd::SelectAll), None, Some(Cmd::CopyLineUp), Some(Cmd::CopyLineDown), Some(Cmd::MoveLineUp), Some(Cmd::MoveLineDown), Some(Cmd::Duplicate), None, Some(Cmd::CaretAbove), Some(Cmd::CaretBelow), Some(Cmd::AddNextOccurrence), Some(Cmd::SelectAllOccurrences)]),
-    ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::SplitEditor), Some(Cmd::SingleEditor), None, Some(Cmd::ShowFiles), Some(Cmd::ShowSearch), Some(Cmd::ShowGit), Some(Cmd::ShowDebug), Some(Cmd::ShowExtensions), None, Some(Cmd::Problems), Some(Cmd::Terminal), None, Some(Cmd::ToggleWordWrap), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
+    ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::SplitEditor), Some(Cmd::SingleEditor), None, Some(Cmd::ShowFiles), Some(Cmd::ShowSearch), Some(Cmd::ShowGit), Some(Cmd::ShowDebug), Some(Cmd::ShowExtensions), Some(Cmd::Browser), None, Some(Cmd::Problems), Some(Cmd::Terminal), None, Some(Cmd::ToggleWordWrap), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
     ("Go", &[Some(Cmd::QuickOpen), None, Some(Cmd::GoToSymbol), Some(Cmd::ProjectSymbol), None, Some(Cmd::GoToDefinition), Some(Cmd::FindReferences), None, Some(Cmd::GoToLine), None, Some(Cmd::NextProblem), Some(Cmd::PrevProblem), Some(Cmd::QuickFix), None, Some(Cmd::Complete), Some(Cmd::SignatureHelp), None, Some(Cmd::SwitchBranch)]),
     ("Run", &[Some(Cmd::StartDebug), Some(Cmd::CargoRun), Some(Cmd::StopDebug), None, Some(Cmd::StepOver), Some(Cmd::StepInto), Some(Cmd::StepOut), Some(Cmd::PauseDebug), None, Some(Cmd::ToggleBreakpoint)]),
     ("Terminal", &[Some(Cmd::NewTerminal), Some(Cmd::Terminal), None, Some(Cmd::NextTerminal), Some(Cmd::PrevTerminal), Some(Cmd::CloseTerminal), None, Some(Cmd::CargoRun), Some(Cmd::ExternalTerminal)]),
@@ -1412,6 +1489,17 @@ struct Ki {
     hub_signing: bool,
     /// The avatar's menu, and when a click outside last shut it.
     account_menu: bool,
+    /// Browser tabs' pages by tab id (or why one could not be made).
+    webs: HashMap<u32, Result<Rc<web::Page>, String>>,
+    web_next: u32,
+    /// The address bar's text.
+    web_url: String,
+    /// Dev servers found when the start page opened.
+    web_ports: Vec<u16>,
+    dock_menu: bool,
+    history: Vec<git::Commit>,
+    /// The commit opened in History, with its files.
+    history_open: Option<(String, Vec<(char, String)>)>,
     account_shut: Option<Instant>,
     shell: Option<terminal::Shell>,
     shell_err: Option<String>,
@@ -1894,7 +1982,7 @@ impl Ki {
                     .timer(Duration::from_millis(250))
                     .await;
                 let Ok(()) = this.update(cx, |this, cx| {
-                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.vsx_tick() | this.recommend_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() {
+                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.vsx_tick() | this.recommend_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() | this.web_tick() {
                         cx.notify();
                     }
                     let Some((_, rx)) = &this.watcher else { return };
@@ -1997,6 +2085,13 @@ impl Ki {
             hub_want: false,
             hub_signing: false,
             account_menu: false,
+            webs: HashMap::new(),
+            web_next: 0,
+            web_url: String::new(),
+            web_ports: vec![],
+            dock_menu: false,
+            history: vec![],
+            history_open: None,
             account_shut: None,
             shell: None,
             shell_err: None,
@@ -2987,10 +3082,22 @@ impl Ki {
 
     /// Opens (or refreshes) the side-by-side changes of `rel` since the last commit.
     fn open_diff(&mut self, rel: &str) {
-        let full = self.root.join(rel);
+        self.open_diff_at(rel, None);
+    }
+
+    /// The side-by-side changes of `rel`: since the last commit, or (`at`) made by that commit.
+    fn open_diff_at(&mut self, rel_path: &str, at: Option<&str>) {
+        let full = self.root.join(rel_path);
         let lang = syntax::for_path(&full);
-        let old_t = git::head_text(&self.root, Path::new(rel)).unwrap_or_default();
-        let new_t = std::fs::read_to_string(&full).unwrap_or_default();
+        let (old_t, new_t) = match at {
+            Some(h) => (git::text_at(&self.root, &format!("{h}^"), rel_path), git::text_at(&self.root, h, rel_path)),
+            None => (
+                git::head_text(&self.root, Path::new(rel_path)).unwrap_or_default(),
+                std::fs::read_to_string(&full).unwrap_or_default(),
+            ),
+        };
+        let key = at.map_or_else(|| rel_path.to_string(), |h| format!("{h}:{rel_path}"));
+        let rel = key.as_str();
         let (old, new) = (Buffer::from_text(&old_t, lang), Buffer::from_text(&new_t, lang));
         let lines = |t: &str, b: &Buffer| -> Vec<String> {
             if t.is_empty() {
@@ -3002,7 +3109,11 @@ impl Ki {
         let (a, b) = (lines(&old_t, &old), lines(&new_t, &new));
         let rows = git::side_by_side(a.len(), b.len(), &git::hunks(&a, &b));
         let doc = Doc::Diff { rel: rel.to_string(), old, new, rows };
-        let name = rel.rsplit('/').next().unwrap_or(rel);
+        let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        let title = match at {
+            Some(h) => format!("{name} ({h})"),
+            None => format!("{name} (changes)"),
+        };
         match self
             .tabs
             .iter()
@@ -3012,7 +3123,7 @@ impl Ki {
                 self.tabs[i].doc = doc;
                 self.show_tab(i);
             }
-            None => self.push_tab(format!("{name} (changes)").into(), doc),
+            None => self.push_tab(title.into(), doc),
         }
     }
 
@@ -3259,6 +3370,7 @@ impl Ki {
             Doc::File { .. } => self.code_view(ti, cx),
             Doc::Diff { .. } => self.diff_view(ti, cx),
             Doc::Extension(e) => self.ext_page(*e, cx),
+            Doc::Web { id, url } => self.web_view(ti, *id, url.clone(), cx),
             Doc::Settings if self.active == Some(ti) => self.settings_view(cx),
             Doc::Settings => div()
                 .id(("pane", ti))
@@ -3678,6 +3790,7 @@ impl Ki {
             Cmd::ShowSearch => self.show_panel(Panel::Search),
             Cmd::ShowGit => self.show_panel(Panel::Git),
             Cmd::ShowExtensions => self.show_panel(Panel::Extensions),
+            Cmd::Browser => self.open_browser(),
             Cmd::GoToDefinition => self.go_to_definition(),
             Cmd::FindReferences => self.find_references(),
             Cmd::SignatureHelp => self.request_signature(),
@@ -5732,6 +5845,10 @@ impl Ki {
                 self.hub_want = true;
             }
             Panel::Extensions => self.ext_refresh(),
+            Panel::History => {
+                self.git = git::status(&self.root);
+                self.history = git::log(&self.root, 200);
+            }
             _ => {}
         }
         self.field = (p == Panel::Search).then_some(Field::Search);
@@ -5748,6 +5865,7 @@ impl Ki {
             Field::Settings => &mut self.set_query,
             Field::TreeName => &mut self.tree_name,
             Field::ExtQuery => &mut self.ext_query,
+            Field::WebUrl => &mut self.web_url,
             Field::SetText(_) => &mut self.set_draft,
         }
     }
@@ -5763,6 +5881,7 @@ impl Ki {
             Field::Settings => &self.set_query,
             Field::TreeName => &self.tree_name,
             Field::ExtQuery => &self.ext_query,
+            Field::WebUrl => &self.web_url,
             Field::SetText(_) => &self.set_draft,
         }
     }
@@ -5942,6 +6061,7 @@ impl Ki {
             Field::Replace => self.replace_one(),
             Field::Rename => self.do_rename(),
             Field::Settings | Field::ExtQuery => self.field = None,
+            Field::WebUrl => self.web_submit(),
             Field::TreeName => self.tree_commit(),
             Field::SetText(k) => {
                 let v = self.set_draft.trim().to_string();
@@ -6912,6 +7032,7 @@ impl Ki {
                                 Panel::Profile => self.profile_panel(d, cx),
                                 Panel::Problems => self.problems_panel(d, cx),
                                 Panel::Debug => self.debug_panel(d, cx),
+                                Panel::History => self.history_panel(d, cx),
                             }),
                     )
                     .child(self.sidebar_dock(cx)),
@@ -9749,29 +9870,8 @@ impl Ki {
     /// icon per panel with a tooltip.
     fn sidebar_dock(&self, cx: &mut Context<Self>) -> Div {
         let changes = self.git.changes.len();
-        let item = |id: &'static str, ic: &'static str, p: Panel, cmd: Option<Cmd>| {
-            let on = self.panel == p;
-            div()
-                .id(id)
-                .relative()
-                .size(u(32.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(u(R_ROW))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(ACCENT_HOVER)))
-                .when(on, |d| d.bg(rgba(SELECT)))
-                .child(icon(ic, if on { TEXT_STRONG } else { TEXT_2 }))
-                .tooltip(tip(panel_name(p), cmd.and_then(|c| self.keys(c))))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.show_panel(p);
-                    cx.notify();
-                }))
-        };
         // A circle for one digit; a pill only when the number needs it.
-        let badge = div()
+        let badge = || div()
             .absolute()
             .top(u(-4.))
             .right(u(-6.))
@@ -9794,42 +9894,483 @@ impl Ki {
             } else {
                 changes.to_string()
             });
-        div().flex_none().pt(u(8.)).px(u(2.)).child(
-            div()
-                .h(u(44.))
+        let active_web = self.active_tab().and_then(|t| match &t.doc {
+            Doc::Web { url, .. } => Some(url.clone()),
+            _ => None,
+        });
+        let entries = self.dock_list().into_iter().enumerate().filter_map(|(i, k)| {
+            let item = dock_item(&k)?;
+            let (ic, label, cmd) = dock_look(&item);
+            let on = match &item {
+                DockItem::Panel(p) => self.panel == *p,
+                DockItem::Browser => active_web.as_deref() == Some(""),
+                DockItem::Web(_, url) => active_web.as_deref() == Some(url.as_str()),
+            };
+            let el = div()
+                .id(("dock", i))
+                .relative()
+                .size(u(32.))
+                .flex_none()
                 .flex()
                 .items_center()
+                .justify_center()
+                .rounded(u(R_ROW))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+                .when(on, |d| d.bg(rgba(SELECT)))
+                .child(match &item {
+                    DockItem::Web(name, _) => avatar(name, 18.).into_any_element(),
+                    _ => icon(ic, if on { TEXT_STRONG } else { TEXT_2 }).into_any_element(),
+                })
+                .tooltip(tip(label, cmd.and_then(|c| self.keys(c))))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match &item {
+                        DockItem::Panel(p) => this.show_panel(*p),
+                        DockItem::Browser => this.open_browser(),
+                        DockItem::Web(_, url) => this.open_web(url.clone()),
+                    }
+                    cx.notify();
+                }));
+            Some(match k.as_str() {
+                "git" if changes > 0 => el.child(badge()),
+                "debug" if self.debug.as_ref().is_some_and(|s| !matches!(s.state, dap::State::Ended(_))) => {
+                    el.child(div().absolute().top(u(5.)).right(u(5.)).size(u(7.)).rounded_full().bg(rgba(GIT_ADDED)))
+                }
+                _ => el,
+            })
+        }).collect::<Vec<_>>();
+        let more = div()
+            .relative()
+            .child(
+                icon_button("dock-more", "plus")
+                    .size(u(32.))
+                    .when(self.dock_menu, |d| d.bg(rgba(SELECT)))
+                    .tooltip(tip("Change the dock", None))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dock_menu = !this.dock_menu;
+                        cx.notify();
+                    })),
+            )
+            .when(self.dock_menu, |d| {
+                d.child(
+                    div().absolute().top(u(-8.)).right_0().child(
+                        deferred(anchored().anchor(gpui::Anchor::BottomRight).snap_to_window_with_margin(u(8.)).child(self.dock_menu_card(cx)))
+                            .with_priority(2),
+                    ),
+                )
+            });
+        div().flex_none().pt(u(8.)).px(u(2.)).child(
+            div()
+                .min_h(u(44.))
+                .py(u(6.))
+                .flex()
+                .flex_wrap()
+                .items_center()
                 .justify_around()
+                .gap(u(2.))
                 .px(u(4.))
                 .rounded(u(10.))
                 .bg(rgba(OVERLAY))
                 .border_1()
                 .border_color(rgba(LINE_STRONG))
                 .shadow_md()
-                .child(item(
-                    "dock-files",
-                    "files",
-                    Panel::Files,
-                    Some(Cmd::ShowFiles),
-                ))
-                .child(item(
-                    "dock-search",
-                    "search",
-                    Panel::Search,
-                    Some(Cmd::ShowSearch),
-                ))
-                .child(
-                    item("dock-git", "git-compare", Panel::Git, Some(Cmd::ShowGit))
-                        .when(changes > 0, |d| d.child(badge)),
-                )
-                .child(item("dock-ext", "blocks", Panel::Extensions, Some(Cmd::ShowExtensions)))
-                .child(
-                    item("dock-debug", "play", Panel::Debug, Some(Cmd::ShowDebug)).when(
-                        self.debug.as_ref().is_some_and(|s| !matches!(s.state, dap::State::Ended(_))),
-                        |d| d.child(div().absolute().top(u(5.)).right(u(5.)).size(u(7.)).rounded_full().bg(rgba(GIT_ADDED))),
-                    ),
-                ),
+                .children(entries)
+                .child(more),
         )
+    }
+
+    // ---------- browser tab ----------
+
+    /// Opens a browser tab at `url` (empty: the start page), or goes to the tab already
+    /// showing it.
+    fn open_web(&mut self, url: String) {
+        if let Some(i) = self.tabs.iter().position(|t| matches!(&t.doc, Doc::Web { url: u, .. } if *u == url)) {
+            self.show_tab(i);
+            return;
+        }
+        self.web_next += 1;
+        let id = self.web_next;
+        if url.is_empty() {
+            self.web_ports = web::dev_servers();
+            self.field = Some(Field::WebUrl);
+        }
+        self.web_url = url.clone();
+        let title = if url.is_empty() { "New tab".to_string() } else { url.clone() };
+        self.push_tab(title.into(), Doc::Web { id, url });
+    }
+
+    /// Points the browser tab `ti` at `url` (its page is made on the next frame).
+    fn web_load(&mut self, ti: usize, url: String) {
+        let Some(Doc::Web { id, url: u }) = self.tabs.get_mut(ti).map(|t| &mut t.doc) else { return };
+        match self.webs.get(id) {
+            Some(Ok(p)) => p.go(&url),
+            _ => {
+                *u = url.clone();
+                self.webs.remove(id);
+            }
+        }
+        self.web_url = url;
+    }
+
+    fn web_submit(&mut self) {
+        let url = web::address(&self.web_url);
+        self.field = None;
+        if let Some(ti) = self.active
+            && !url.is_empty()
+        {
+            self.web_load(ti, url);
+        }
+    }
+
+    /// Makes the pages of shown browser tabs, drops closed ones, and shows only those in
+    /// view with nothing open over them (a web view draws over everything in its box).
+    fn web_sync(&mut self, window: &Window) {
+        let shown: Vec<u32> = self
+            .pane_tabs()
+            .into_iter()
+            .filter_map(|t| match self.tabs.get(t).map(|t| &t.doc) {
+                Some(Doc::Web { id, url }) if !url.is_empty() => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for t in &self.tabs {
+            if let Doc::Web { id, url } = &t.doc
+                && shown.contains(id)
+                && !self.webs.contains_key(id)
+            {
+                self.webs.insert(*id, web::Page::new(window, url).map(Rc::new));
+            }
+        }
+        let live: Vec<u32> = self.tabs.iter().filter_map(|t| if let Doc::Web { id, .. } = t.doc { Some(id) } else { None }).collect();
+        self.webs.retain(|id, _| live.contains(id));
+        let over = self.popover != Popover::None || self.ctx_menu.is_some() || self.account_menu || self.dock_menu || self.notice.is_some();
+        for (id, p) in &self.webs {
+            if let Ok(p) = p {
+                p.show(!over && shown.contains(id));
+            }
+        }
+        // The address bar follows the page unless it is being typed in.
+        if self.field != Some(Field::WebUrl)
+            && let Some(Doc::Web { id, url }) = self.active_tab().map(|t| &t.doc)
+        {
+            self.web_url = match self.webs.get(id) {
+                Some(Ok(p)) => p.state.borrow().url.clone(),
+                _ => url.clone(),
+            };
+        }
+    }
+
+    /// Takes in what pages reported: titles name their tabs; links that asked for a new
+    /// window open in a new tab. True if anything changed.
+    fn web_tick(&mut self) -> bool {
+        let mut got = false;
+        let mut open = vec![];
+        for t in &mut self.tabs {
+            let Doc::Web { id, .. } = &t.doc else { continue };
+            let Some(Ok(p)) = self.webs.get(id) else { continue };
+            let mut s = p.state.borrow_mut();
+            if !std::mem::take(&mut s.changed) {
+                continue;
+            }
+            got = true;
+            open.extend(s.new_tab.take());
+            let name = if s.title.trim().is_empty() { s.url.clone() } else { s.title.clone() };
+            if !name.is_empty() {
+                t.title = name.into();
+            }
+        }
+        for u in open {
+            self.open_web(u);
+        }
+        got
+    }
+
+    /// A browser tab: back, forward, reload, the address, pin, developer tools and open
+    /// outside; under them the page (or the start page, or why there is none).
+    fn web_view(&self, ti: usize, id: u32, url: String, cx: &mut Context<Self>) -> AnyElement {
+        let page = self.webs.get(&id).and_then(|p| p.as_ref().ok()).cloned();
+        let err = self.webs.get(&id).and_then(|p| p.as_ref().err()).cloned();
+        let (loading, title, cur) = match &page {
+            Some(p) => {
+                let s = p.state.borrow();
+                (s.loading, s.title.clone(), if s.url.is_empty() { url.clone() } else { s.url.clone() })
+            }
+            None => (false, String::new(), url.clone()),
+        };
+        let nav = |key: &'static str, ic: &'static str, label: &'static str, js: &'static str| {
+            icon_button(key, ic)
+                .size(u(28.))
+                .tooltip(tip(label, None))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(Ok(p)) = this.webs.get(&id) {
+                        p.run(js);
+                    }
+                    cx.notify();
+                }))
+        };
+        let pin_key = format!("web|{}|{cur}", if title.trim().is_empty() { cur.clone() } else { title.replace('|', " ") });
+        let pinned = self.dock_list().iter().any(|k| k.starts_with("web|") && k.ends_with(&format!("|{cur}")));
+        let open_url = cur.clone();
+        let bar = div()
+            .h(u(44.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(u(4.))
+            .px(u(8.))
+            .border_b_1()
+            .border_color(rgba(if loading { FOCUS } else { LINE }))
+            .child(nav("web-back", "arrow-left", "Back", "history.back()"))
+            .child(nav("web-fwd", "arrow-right", "Forward", "history.forward()"))
+            .child(nav("web-reload", "refresh", "Reload", "location.reload()"))
+            .child(div().flex_1().min_w_0().child(self.text_field("web-url", Field::WebUrl, "Address, a port like 3000, or a search", cx)))
+            .when(!cur.is_empty(), |d| {
+                d.child(
+                    icon_button("web-pin", "star")
+                        .size(u(28.))
+                        .when(pinned, |d| d.bg(rgba(SELECT)))
+                        .tooltip(tip(if pinned { "Unpin from the dock" } else { "Pin to the dock" }, None))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match this.dock_list().into_iter().find(|k| k.starts_with("web|") && k.ends_with(&format!("|{}", open_url_of(&pin_key)))) {
+                                Some(k) => this.dock_toggle(&k),
+                                None => this.dock_toggle(&pin_key),
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    icon_button("web-dev", "debug-alt")
+                        .size(u(28.))
+                        .tooltip(tip("Developer tools", None))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(Ok(p)) = this.webs.get(&id) {
+                                p.devtools();
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    icon_button("web-out", "external-link")
+                        .size(u(28.))
+                        .tooltip(tip("Open in your browser", None))
+                        .on_click(move |_, _, cx| cx.open_url(&open_url)),
+                )
+            });
+        let body = if url.is_empty() {
+            let ports = self.web_ports.clone();
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(u(10.))
+                .child(icon_sized("globe", TEXT_3, 32.))
+                .child(div().text_color(rgba(TEXT_STRONG)).font_weight(FontWeight::SEMIBOLD).child("Open a page"))
+                .child(div().text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)).child(if ports.is_empty() {
+                    "Type an address above. No dev server is answering on the usual ports yet."
+                } else {
+                    "Type an address above, or open a dev server that is running:"
+                }))
+                .child(div().flex().flex_wrap().justify_center().gap(u(8.)).children(ports.into_iter().map(|p| {
+                    pill_button(("web-port", p as usize), format!("localhost:{p}"), false)
+                        .h(u(30.))
+                        .cursor_pointer()
+                        .text_color(rgba(TEXT))
+                        .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.web_load(ti, format!("http://localhost:{p}"));
+                            cx.notify();
+                        }))
+                })))
+                .into_any_element()
+        } else if let Some(e) = err {
+            let out = url.clone();
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(u(10.))
+                .child(div().text_color(rgba(TEXT_2)).child(e))
+                .child(pill_button("web-sys", "Open in your browser", true).on_click(move |_, _, cx| cx.open_url(&out)))
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .relative()
+                .bg(rgba(CARD))
+                .child(
+                    canvas(
+                        move |b, _, _| {
+                            if let Some(p) = &page {
+                                p.place(b);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .into_any_element()
+        };
+        div().flex_1().min_h_0().flex().flex_col().child(bar).child(body).into_any_element()
+    }
+
+    /// Goes to the browser's start-page tab, or opens one.
+    fn open_browser(&mut self) {
+        self.open_web(String::new());
+    }
+
+    // ---------- dock ----------
+
+    /// The dock's entries, as kept in settings (`dock.items`, one per line).
+    fn dock_list(&self) -> Vec<String> {
+        let s = self.settings.text("dock.items");
+        let s = if s.is_empty() { DOCK_DEFAULT } else { s };
+        s.lines().filter(|l| dock_item(l).is_some()).map(String::from).collect()
+    }
+
+    /// Adds an entry to the dock's end, or takes it off.
+    fn dock_toggle(&mut self, key: &str) {
+        let mut v = self.dock_list();
+        match v.iter().position(|k| k == key) {
+            Some(i) => {
+                v.remove(i);
+            }
+            None => v.push(key.to_string()),
+        }
+        let joined = v.join("\n");
+        self.settings.set_text("dock.items", if v.is_empty() { "none" } else { &joined });
+        self.save_settings();
+    }
+
+    /// The dock's +: every entry it can hold, ticked when it is there.
+    fn dock_menu_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let list = self.dock_list();
+        let mut keys: Vec<String> = DOCK_CHOICES.iter().map(|s| s.to_string()).collect();
+        keys.extend(list.iter().filter(|k| !DOCK_CHOICES.contains(&k.as_str())).cloned());
+        Self::popover_card()
+            .w(u(240.))
+            .p(u(6.))
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.dock_menu = false;
+                cx.notify();
+            }))
+            .child(div().px(u(10.)).pt(u(4.)).pb(u(6.)).text_size(u(SMALL_SIZE)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_2)).child("In the dock"))
+            .children(keys.into_iter().enumerate().filter_map(|(i, k)| {
+                let item = dock_item(&k)?;
+                let on = list.contains(&k);
+                let (ic, label, _) = dock_look(&item);
+                Some(
+                    div()
+                        .id(("dock-pick", i))
+                        .h(u(32.))
+                        .px(u(10.))
+                        .flex()
+                        .items_center()
+                        .gap(u(10.))
+                        .rounded(u(R_ROW))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+                        .child(div().size(u(16.)).flex_none().when(on, |d| d.child(icon("check", TEXT_STRONG))))
+                        .child(match &item {
+                            DockItem::Web(name, _) => avatar(name, 16.).into_any_element(),
+                            _ => icon(ic, TEXT_2).into_any_element(),
+                        })
+                        .child(clip(label))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dock_toggle(&k);
+                            cx.notify();
+                        })),
+                )
+            }))
+            .child(
+                div()
+                    .px(u(10.))
+                    .pt(u(6.))
+                    .pb(u(4.))
+                    .text_size(u(TINY_SIZE))
+                    .text_color(rgba(TEXT_3))
+                    .child("Pin any page with the star in a browser tab: docs, a whiteboard, your app on localhost."),
+            )
+    }
+
+    // ---------- history ----------
+
+    fn history_toggle(&mut self, hash: &str) {
+        self.history_open = match &self.history_open {
+            Some((h, _)) if h == hash => None,
+            _ => Some((hash.to_string(), git::commit_files(&self.root, hash))),
+        };
+    }
+
+    /// History: the branch's commits, newest first; a commit opens to its files, and a
+    /// file opens what that commit changed in it, side by side.
+    fn history_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
+        if !self.git.repo {
+            return d.child(note("history", "No history", "This folder is not a git repository."));
+        }
+        let rows = self.history.iter().enumerate().map(|(i, c)| {
+            let open = self.history_open.as_ref().filter(|(h, _)| *h == c.hash).map(|(_, f)| f.clone());
+            let hash = c.hash.clone();
+            let row = div()
+                .id(("hist", i))
+                .min_h(u(44.))
+                .px(u(10.))
+                .py(u(4.))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(u(1.))
+                .rounded(u(R_ROW))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+                .when(open.is_some(), |d| d.bg(rgba(SELECT)))
+                .child(clip(c.subject.clone()).text_color(rgba(TEXT_STRONG)))
+                .child(clip(format!("{} · {} · {}", c.hash, c.author, c.when)).text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.history_toggle(&hash);
+                    cx.notify();
+                }));
+            let files = open.unwrap_or_default().into_iter().enumerate().map(|(j, (s, path))| {
+                let (h, p) = (self.history[i].hash.clone(), path.clone());
+                div()
+                    .id(ElementId::NamedInteger("hist-file".into(), ((i as u64) << 16) | j as u64))
+                    .h(u(ROW_H))
+                    .pl(u(22.))
+                    .pr(u(10.))
+                    .flex()
+                    .items_center()
+                    .gap(u(8.))
+                    .rounded(u(R_ROW))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+                    .child(div().w(u(12.)).flex_none().text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3)).child(s.to_string()))
+                    .child(clip(path))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_diff_at(&p, Some(&h));
+                        cx.notify();
+                    }))
+            });
+            div().flex().flex_col().child(row).children(files.collect::<Vec<_>>())
+        }).collect::<Vec<_>>();
+        d.child(
+            section_head(format!("History  {}", self.history.len())).child(
+                icon_button("hist-refresh", "refresh")
+                    .size(u(24.))
+                    .tooltip(tip("Refresh", None))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.history = git::log(&this.root, 200);
+                        cx.notify();
+                    })),
+            ),
+        )
+        .child(div().id("history").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(u(2.)).children(rows))
     }
 
     /// The menu names, and the open one's items beside them.
@@ -13408,6 +13949,7 @@ impl Render for Ki {
             self.hub_want = false;
             self.hub_refresh(cx);
         }
+        self.web_sync(window);
         let w = f32::from(window.viewport_size().width);
         if w < self.win_w {
             // Shrinking: give the editor room first by folding the agent panel, then the sidebar.
@@ -13479,6 +14021,10 @@ impl Render for Ki {
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
                 this.field = None;
                 this.term_focus = false;
+                // A click outside a page gives the keyboard back to KI.
+                for p in this.webs.values().flatten() {
+                    p.unfocus();
+                }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if let Some((x0, w0)) = this.side_drag {
