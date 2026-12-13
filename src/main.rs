@@ -5109,7 +5109,7 @@ impl Ki {
 
     /// Starts (or extends) an eased scroll for a mouse wheel step. Trackpads and Shift
     /// (sideways) are left to GPUI: they already move smoothly.
-    fn smooth_wheel(&mut self, key: SharedString, handle: &ScrollHandle, ev: &ScrollEvent, window: &mut Window) -> bool {
+    fn smooth_wheel(&mut self, key: SharedString, handle: &ScrollHandle, ev: &ScrollEvent, window: &Window) -> bool {
         let gpui::ScrollDelta::Lines(l) = ev.delta else { return false };
         let max = handle.max_offset().y;
         if ev.modifiers.shift || l.y == 0. || max <= px(0.) {
@@ -5121,8 +5121,7 @@ impl Ki {
             Some(s) => s.2 = to,
             None => self.smooth.push((key, handle.clone(), to)),
         }
-        window.request_animation_frame();
-        true
+        true // the caller's notify draws a frame, and render keeps them coming
     }
 
     /// One frame of every eased scroll. True while any is still moving.
@@ -6025,6 +6024,7 @@ impl Ki {
                     .collect(),
                 None => vec![self.root_name(), t.title.to_string()],
             },
+            None if self.no_folder => vec![],
             None => vec![self.root_name()],
         };
         let n = crumbs.len();
@@ -7466,14 +7466,7 @@ impl Ki {
                     .flex_col()
                     .gap(u(18.))
                     .child(ki_mark(56., TEXT_STRONG))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(u(4.))
-                            .child(div().text_size(u(26.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child("KI"))
-                            .child(div().text_color(rgba(TEXT_2)).child("Open a folder to start working.")),
-                    )
+                    .child(div().text_size(u(17.)).text_color(rgba(TEXT_2)).child("Open a folder to start working."))
                     .child(
                         div().flex().gap(u(8.)).child(
                             pill_button("welcome-open", "Open folder…", true)
@@ -10513,6 +10506,16 @@ fn start_folder() -> Option<PathBuf> {
 }
 
 fn main() {
+    // A crash leaves its reason behind (the window just vanishes otherwise).
+    std::panic::set_hook(Box::new(|info| {
+        let text = format!("{info}
+
+{}", std::backtrace::Backtrace::force_capture());
+        use std::io::Write;
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(settings::config_dir().join("last-crash.txt"));
+        let _ = f.map(|mut f| writeln!(f, "{text}
+"));
+    }));
     let root = start_folder().map(|r| std::path::absolute(&r).unwrap_or(r));
     if let Some(r) = &root {
         remember_folder(r);
