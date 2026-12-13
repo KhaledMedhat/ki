@@ -1,12 +1,16 @@
 //! Design tokens. Colours are 0xRRGGBBAA (use `rgba()`), sizes go through `u()` so Ctrl +/- zooms everything.
 //! Spec: design/ki-ui-v2.src.html (same names). Colours from Cursor Dark, layout and popovers after T3 Code.
 
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+use serde_json::{Map, Value};
 
 use gpui::{Pixels, px};
 
 /// A colour theme. The tokens below are the Dark one; another theme swaps each token for
 /// its own colour in `rgba()`, so the rest of KI never needs to know which theme is on.
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Palette {
     /// Light themes also turn white overlays (lines, hover, selection) into black ones.
     light: bool,
@@ -63,6 +67,16 @@ pub const ACCENTS: [(&str, u32, u32); 7] = [
 pub const ACCENT_NAMES: &[&str] = &["Theme's own", "Steel", "Sage", "Sand", "Rose", "Lavender", "Ocean"];
 
 static THEME: AtomicUsize = AtomicUsize::new(0);
+/// A theme installed from Open VSX, when one is in use: it wins over THEME.
+static CUSTOM: RwLock<Option<Palette>> = RwLock::new(None);
+
+pub fn set_custom(p: Option<Palette>) {
+    *CUSTOM.write().unwrap() = p;
+}
+
+pub fn custom_on() -> bool {
+    CUSTOM.read().unwrap().is_some()
+}
 static ACCENT: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_theme(theme: usize, accent: usize) {
@@ -88,10 +102,11 @@ pub fn rgba(c: u32) -> gpui::Rgba {
 
 /// Token `c` in theme `t` with accent `a`.
 fn map(t: usize, a: usize, c: u32) -> u32 {
-    if t == 0 && a == 0 {
+    let custom = *CUSTOM.read().unwrap();
+    if t == 0 && a == 0 && custom.is_none() {
         return c;
     }
-    let p = &PALETTES[t];
+    let p = &custom.unwrap_or(PALETTES[t]);
     let accent = match ACCENTS[a] {
         (_, 0, _) => p.accent,
         (_, dark, light) => if p.light { light } else { dark },
@@ -274,6 +289,232 @@ pub fn u(v: f32) -> Pixels {
     px(v * zoom() as f32 / 100.)
 }
 
+// ---------- themes from VS Code ----------
+
+/// "#rgb", "#rgba", "#rrggbb" or "#rrggbbaa" as 0xRRGGBBAA.
+fn hex(s: &str) -> Option<u32> {
+    let h = s.trim().strip_prefix('#')?;
+    let v = u32::from_str_radix(h, 16).ok()?;
+    let dup = |x: u32| (x << 4) | x;
+    Some(match h.len() {
+        3 => (dup(v >> 8 & 15) << 24) | (dup(v >> 4 & 15) << 16) | (dup(v & 15) << 8) | 0xff,
+        4 => (dup(v >> 12 & 15) << 24) | (dup(v >> 8 & 15) << 16) | (dup(v >> 4 & 15) << 8) | dup(v & 15),
+        6 => (v << 8) | 0xff,
+        8 => v,
+        _ => return None,
+    })
+}
+
+fn chan(c: u32, i: u32) -> f32 {
+    ((c >> (24 - 8 * i)) & 0xff) as f32
+}
+
+/// `a` moved `k` (0..1) of the way to `b`, opaque.
+fn mix(a: u32, b: u32, k: f32) -> u32 {
+    let ch = |i| (chan(a, i) + (chan(b, i) - chan(a, i)) * k).round() as u32;
+    (ch(0) << 24) | (ch(1) << 16) | (ch(2) << 8) | 0xff
+}
+
+/// A see-through colour laid over `bg`.
+fn over(c: u32, bg: u32) -> u32 {
+    mix(bg, c | 0xff, (c & 0xff) as f32 / 255.)
+}
+
+fn luma(c: u32) -> f32 {
+    (0.2126 * chan(c, 0) + 0.7152 * chan(c, 1) + 0.0722 * chan(c, 2)) / 255.
+}
+
+/// JSON with comments and trailing commas (how VS Code themes are written) as JSON.
+pub fn strip_jsonc(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i = (i + 1).min(b.len());
+                out.push_str(&src[start..i]);
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 2;
+            }
+            b',' => {
+                let rest = src[i + 1..].trim_start();
+                if !(rest.starts_with('}') || rest.starts_with(']')) {
+                    out.push(',');
+                }
+                i += 1;
+            }
+            _ => {
+                let ch = src[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+impl Palette {
+    /// KI's colours for a VS Code colour theme (`colors` and `tokenColors`). `light` comes
+    /// from the theme's uiTheme, when it says.
+    pub fn from_vscode(theme: &Value, light: Option<bool>) -> Palette {
+        let colors = theme.get("colors").and_then(Value::as_object).cloned().unwrap_or_default();
+        let get = |k: &str| colors.get(k).and_then(Value::as_str).and_then(hex);
+        let bg = get("editor.background").map(|c| over(c, 0x1e1e1eff)).unwrap_or(0x1e1e1eff);
+        let light = light.unwrap_or(luma(bg) > 0.5);
+        let fg = get("editor.foreground").or(get("foreground")).map(|c| over(c, bg)).unwrap_or(if light { 0x333333ff } else { 0xd4d4d4ff });
+        let solid = |k: &str| get(k).map(|c| over(c, bg));
+        let canvas = ["sideBar.background", "activityBar.background", "titleBar.activeBackground"]
+            .iter()
+            .filter_map(|k| solid(k))
+            .find(|&c| c != bg)
+            .unwrap_or_else(|| mix(bg, 0x000000ff, if light { 0.04 } else { 0.18 }));
+        let overlay = ["editorWidget.background", "quickInput.background", "dropdown.background"]
+            .iter()
+            .filter_map(|k| solid(k))
+            .next()
+            .unwrap_or_else(|| mix(bg, fg, 0.04));
+        let text2 = solid("descriptionForeground").filter(|&c| c != fg).unwrap_or_else(|| mix(fg, bg, 0.3));
+        // The accent carries ON_ACCENT text: light enough for dark ink on dark themes,
+        // dark enough for white on light ones.
+        let mut accent = ["focusBorder", "button.background", "textLink.foreground", "activityBarBadge.background", "editorCursor.foreground"]
+            .iter()
+            .filter_map(|k| solid(k))
+            .find(|&c| (luma(c) - luma(bg)).abs() > 0.15)
+            .unwrap_or(if light { 0x5b7299ff } else { FOCUS });
+        for _ in 0..10 {
+            match (light, luma(accent)) {
+                (false, l) if l < 0.45 => accent = mix(accent, 0xffffffff, 0.15),
+                (true, l) if l > 0.35 => accent = mix(accent, 0x000000ff, 0.15),
+                _ => break,
+            }
+        }
+        let base = &PALETTES[if light { 1 } else { 0 }];
+        let syn = token_colours(theme, base.syn, bg);
+        let git = [
+            solid("gitDecoration.addedResourceForeground").or(solid("gitDecoration.untrackedResourceForeground")).unwrap_or(base.git[0]),
+            solid("gitDecoration.modifiedResourceForeground").unwrap_or(base.git[1]),
+            solid("gitDecoration.deletedResourceForeground").unwrap_or(base.git[2]),
+        ];
+        let diag = [solid("editorError.foreground").unwrap_or(base.diag[0]), solid("editorWarning.foreground").unwrap_or(base.diag[1])];
+        Palette {
+            light,
+            canvas,
+            card: bg,
+            raised: mix(bg, fg, 0.09),
+            overlay,
+            text: fg,
+            strong: mix(fg, if light { 0x000000ff } else { 0xffffffff }, 0.6),
+            text2,
+            text3: mix(fg, bg, 0.4),
+            gutter: solid("editorLineNumber.foreground").unwrap_or_else(|| mix(fg, bg, 0.55)),
+            code: fg,
+            accent,
+            syn,
+            git,
+            diag,
+        }
+    }
+
+    /// (background, accent) for a swatch.
+    pub fn swatch(&self) -> (u32, u32) {
+        (self.canvas, self.accent)
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut m = Map::new();
+        let mut put = |k: &str, c: u32| {
+            m.insert(k.into(), Value::from(format!("#{c:08x}")));
+        };
+        for (k, c) in self.named() {
+            put(k, c);
+        }
+        m.insert("light".into(), Value::from(self.light));
+        Value::Object(m)
+    }
+
+    pub fn from_json(v: &Value) -> Option<Palette> {
+        let mut p = PALETTES[if v.get("light")?.as_bool()? { 1 } else { 0 }];
+        p.light = v["light"].as_bool()?;
+        let names: Vec<&str> = p.named().iter().map(|n| n.0).collect();
+        for (i, k) in names.into_iter().enumerate() {
+            let c = hex(v.get(k)?.as_str()?)?;
+            *p.slot(i) = c;
+        }
+        Some(p)
+    }
+
+    fn named(&self) -> [(&'static str, u32); 22] {
+        let p = self;
+        [
+            ("canvas", p.canvas), ("card", p.card), ("raised", p.raised), ("overlay", p.overlay), ("text", p.text),
+            ("strong", p.strong), ("text2", p.text2), ("text3", p.text3), ("gutter", p.gutter), ("code", p.code),
+            ("accent", p.accent), ("keyword", p.syn[0]), ("string", p.syn[1]), ("function", p.syn[2]),
+            ("number", p.syn[3]), ("self", p.syn[4]), ("comment", p.syn[5]), ("added", p.git[0]),
+            ("modified", p.git[1]), ("deleted", p.git[2]), ("error", p.diag[0]), ("warning", p.diag[1]),
+        ]
+    }
+
+    fn slot(&mut self, i: usize) -> &mut u32 {
+        let p = self;
+        match i {
+            0 => &mut p.canvas, 1 => &mut p.card, 2 => &mut p.raised, 3 => &mut p.overlay, 4 => &mut p.text,
+            5 => &mut p.strong, 6 => &mut p.text2, 7 => &mut p.text3, 8 => &mut p.gutter, 9 => &mut p.code,
+            10 => &mut p.accent, 11..=16 => &mut p.syn[i - 11], 17..=19 => &mut p.git[i - 17],
+            _ => &mut p.diag[i - 20],
+        }
+    }
+}
+
+/// The six syntax colours from a theme's tokenColors (TextMate scopes), else `base`'s.
+fn token_colours(theme: &Value, base: [u32; 6], bg: u32) -> [u32; 6] {
+    let mut rules: Vec<(Vec<String>, u32)> = vec![];
+    for r in theme.get("tokenColors").and_then(Value::as_array).into_iter().flatten() {
+        let Some(fg) = r.pointer("/settings/foreground").and_then(Value::as_str).and_then(hex) else { continue };
+        let scopes: Vec<String> = match r.get("scope") {
+            Some(Value::String(s)) => s.split(',').map(|x| x.trim().to_string()).collect(),
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(|x| x.trim().to_string()).collect(),
+            _ => continue,
+        };
+        rules.push((scopes, over(fg, bg)));
+    }
+    const WANT: [&[&str]; 6] = [
+        &["keyword.control", "storage.type", "keyword", "storage"],
+        &["string.quoted", "string"],
+        &["entity.name.function", "support.function", "meta.function-call"],
+        &["constant.numeric", "constant.language", "constant"],
+        &["variable.language", "entity.name.type", "support.type", "variable.parameter"],
+        &["comment"],
+    ];
+    let mut out = base;
+    for (i, want) in WANT.iter().enumerate() {
+        let hit = want.iter().find_map(|w| {
+            rules.iter().find(|(scopes, _)| {
+                scopes.iter().any(|s| !s.contains(' ') && (s == w || s.starts_with(&format!("{w}."))))
+            })
+        });
+        if let Some((_, c)) = hit {
+            out[i] = *c;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,6 +533,30 @@ mod tests {
         assert_eq!(map(5, 2, FOCUS), 0x4f7a5cff); // its light shade on Paper
         assert_eq!(map(0, 2, CODE_SELECT), 0x8fb59c40);
         assert_eq!(PALETTES.len(), THEME_NAMES.len());
+    }
+
+    #[test]
+    fn reads_vscode_themes() {
+        let src = r##"{
+            // a comment, "with a quote"
+            "colors": { "editor.background": "#282a36", "editor.foreground": "#f8f8f2", "focusBorder": "#6272a4", },
+            /* block */ "tokenColors": [
+                { "scope": "comment", "settings": { "foreground": "#6272a4" } },
+                { "scope": ["keyword.control", "storage"], "settings": { "foreground": "#ff79c6" } },
+                { "scope": "string.quoted.double, string", "settings": { "foreground": "#f1fa8c" } },
+            ],
+        }"##;
+        let v: Value = serde_json::from_str(&strip_jsonc(src)).unwrap();
+        let p = Palette::from_vscode(&v, None);
+        assert!(!p.light);
+        assert_eq!(p.card, 0x282a36ff);
+        assert_eq!(p.syn[0], 0xff79c6ff);
+        assert_eq!(p.syn[1], 0xf1fa8cff);
+        assert_eq!(p.syn[5], 0x6272a4ff);
+        assert!(luma(p.accent) >= 0.45, "accent light enough for dark text");
+        assert_eq!(Palette::from_json(&p.to_json()), Some(p));
+        assert_eq!(hex("#abc"), Some(0xaabbccff));
+        assert_eq!(strip_jsonc(r#"{"a": "x // y", }"#), r#"{"a": "x // y" }"#);
         assert!(ACCENTS.iter().zip(ACCENT_NAMES).all(|(a, n)| a.0 == *n));
     }
 }

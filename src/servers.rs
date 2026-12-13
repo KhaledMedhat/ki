@@ -480,7 +480,7 @@ pub(crate) fn fetch_text(url: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn unpack(file: &Path, dir: &Path) -> Result<(), String> {
+pub(crate) fn unpack(file: &Path, dir: &Path) -> Result<(), String> {
     run(Command::new(system("tar"))
         .arg("-xf")
         .arg(file)

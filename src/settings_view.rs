@@ -65,6 +65,10 @@ impl Ki {
             Kind::Text(_) => self.settings.set_text(DEFS[k as usize].id, ""),
             _ => self.settings.set(k, v),
         }
+        if k == Key::Theme {
+            // A built-in theme takes over from an Open VSX one.
+            self.settings.set_text("appearance.customTheme", "");
+        }
         self.apply_setting(k);
         self.save_settings();
     }
@@ -93,6 +97,7 @@ impl Ki {
             Key::Zoom => set_zoom(s.get(Key::Zoom) as u32),
             Key::Theme | Key::Accent => {
                 set_theme(s.get(Key::Theme) as usize, s.get(Key::Accent) as usize);
+                crate::theme::set_custom(crate::openvsx::palette_for(s.text("appearance.customTheme")));
                 // Syntax colours are baked into each line: redo them.
                 for t in &mut self.tabs {
                     if let Doc::File { buf, .. } = &mut t.doc {
@@ -520,7 +525,7 @@ impl Ki {
                 .max_w(u(420.))
                 .gap(u(4.))
                 .children(names.iter().enumerate().map(|(i, name)| {
-                    let on = v as usize == i;
+                    let on = v as usize == i && !(k == Key::Theme && crate::theme::custom_on());
                     // Shells that are not installed can still be picked, but say so.
                     let missing = k == Key::Shell
                         && terminal::KINDS

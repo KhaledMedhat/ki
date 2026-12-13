@@ -19,6 +19,7 @@ mod settings_view;
 mod syntax;
 mod terminal;
 mod theme;
+mod openvsx;
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -123,6 +124,7 @@ const ASSETS: &[(&str, &[u8])] = embed!(
     "icons/refresh.svg",
     "icons/collapse.svg",
     "icons/columns.svg",
+    "icons/palette.svg",
     "icons/folder.svg",
     "icons/folder-search.svg",
     "icons/folder-open.svg",
@@ -517,7 +519,8 @@ fn file_mark(name: &str, color: u32) -> AnyElement {
 }
 
 /// An extension's picture on a rounded tile: its language's logo, a theme's colours, or an icon.
-fn ext_logo(ext: Ext, size: f32) -> AnyElement {
+fn ext_logo(r: &ExtRow, size: f32) -> AnyElement {
+    let ext = r.ext;
     let inner = size * 0.56;
     let logo = |file: &str| -> AnyElement {
         match file_logo(file) {
@@ -536,7 +539,14 @@ fn ext_logo(ext: Ext, size: f32) -> AnyElement {
         .bg(rgba(RAISED))
         .border_1()
         .border_color(rgba(LINE));
+    if let Some(p) = &r.pic {
+        return tile.bg(rgba(CARD)).child(img(p.clone()).size(u(size * 0.8)).object_fit(gpui::ObjectFit::Contain).rounded(u(size * 0.12))).into_any_element();
+    }
+    if let Some((bg, accent)) = r.swatch {
+        return tile.bg(gpui::rgba(bg)).child(div().size(u(size * 0.36)).rounded_full().bg(gpui::rgba(accent))).into_any_element();
+    }
     match ext {
+        Ext::Vsx(_) => tile.child(icon_sized("palette", FOCUS, inner)),
         Ext::Server(i) => {
             let e = servers::SERVERS[i].exts().first().copied().unwrap_or("txt");
             tile.child(logo(&format!("x.{e}")))
@@ -544,10 +554,7 @@ fn ext_logo(ext: Ext, size: f32) -> AnyElement {
         Ext::Debugpy => tile.child(logo("x.py")),
         Ext::CodeLldb => tile.child(icon_sized("play", FOCUS, inner)),
         Ext::Agent(_) => tile.child(icon_sized("sparkles", FOCUS, inner)),
-        Ext::Theme(i) => {
-            let (bg, accent) = theme::theme_swatch(i);
-            tile.bg(gpui::rgba(bg)).child(div().size(u(size * 0.36)).rounded_full().bg(gpui::rgba(accent)))
-        }
+        Ext::Theme(_) => tile,
     }
     .into_any_element()
 }
@@ -569,6 +576,7 @@ fn ext_details(ext: Ext) -> (&'static str, String) {
             format!("{} works in the Agent panel on your own sign-in and subscription. KI only drives the command-line tool you already have; nothing goes through KI.", p.name()),
         ),
         Ext::Theme(i) => ("Colour theme", format!("{} recolours the whole of KI: the editor, panels, syntax, git and problem colours. Pick an accent colour in Settings, Appearance.", theme::THEME_NAMES[i])),
+        Ext::Vsx(_) => ("Colour theme from Open VSX", String::new()),
     }
 }
 
@@ -739,9 +747,18 @@ enum Ext {
     Debugpy,
     Agent(agent::Provider),
     Theme(usize),
+    /// A colour theme from Open VSX: an index into `Ki::vsx`.
+    Vsx(usize),
+}
+
+/// What comes back from Open VSX.
+enum VsxMsg {
+    Hits(String, Result<Vec<openvsx::Item>, String>),
+    Details(String, openvsx::Details),
 }
 
 /// One row of the Extensions panel, worked out when the panel opens or a job ends.
+#[derive(Clone)]
 struct ExtRow {
     ext: Ext,
     name: String,
@@ -751,6 +768,10 @@ struct ExtRow {
     ready: bool,
     /// Downloaded by KI, so it can be removed.
     removable: bool,
+    /// Its picture, for one that has its own (Open VSX icons).
+    pic: Option<PathBuf>,
+    /// A theme's (background, accent).
+    swatch: Option<(u32, u32)>,
 }
 
 /// What a tab's menu does to tab `i`.
@@ -1082,6 +1103,18 @@ struct Ki {
     tree_name: String,
     set_draft: String,
     ext_query: String,
+    /// Open VSX themes seen this session (found or installed); `Ext::Vsx` indexes it.
+    vsx: Vec<openvsx::Item>,
+    vsx_installed: Vec<openvsx::Installed>,
+    /// The last search's results, in order.
+    vsx_hits: Vec<usize>,
+    /// The query last sent, and when the box last changed without a search.
+    vsx_sent: Option<String>,
+    vsx_typed: Option<Instant>,
+    vsx_error: Option<String>,
+    vsx_busy: bool,
+    vsx_rx: Vec<mpsc::Receiver<VsxMsg>>,
+    vsx_details: HashMap<String, openvsx::Details>,
     /// Cut or copied in the tree: (path, cut).
     tree_clip: Option<(PathBuf, bool)>,
     ext_rows: Vec<ExtRow>,
@@ -1529,7 +1562,7 @@ impl Ki {
                     .timer(Duration::from_millis(250))
                     .await;
                 let Ok(()) = this.update(cx, |this, cx| {
-                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() {
+                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.vsx_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() {
                         cx.notify();
                     }
                     let Some((_, rx)) = &this.watcher else { return };
@@ -1596,6 +1629,15 @@ impl Ki {
             tree_name: String::new(),
             set_draft: String::new(),
             ext_query: String::new(),
+            vsx: vec![],
+            vsx_installed: vec![],
+            vsx_hits: vec![],
+            vsx_sent: None,
+            vsx_typed: None,
+            vsx_error: None,
+            vsx_busy: false,
+            vsx_rx: vec![],
+            vsx_details: HashMap::new(),
             tree_clip: None,
             ext_rows: vec![],
             ext_jobs: vec![],
@@ -6813,15 +6855,22 @@ impl Ki {
     /// Works out every row's state (runs a few quick checks, so not every frame).
     fn ext_refresh(&mut self) {
         let mut rows = vec![];
-        let theme = self.settings.get(settings::Key::Theme) as usize;
+        let theme = if theme::custom_on() { usize::MAX } else { self.settings.get(settings::Key::Theme) as usize };
+        self.vsx_installed = openvsx::installed();
+        for k in 0..self.vsx_installed.len() {
+            let it = self.vsx_installed[k].item.clone();
+            self.vsx_add(it);
+        }
         for (i, name) in theme::THEME_NAMES.iter().enumerate() {
             rows.push(ExtRow {
                 ext: Ext::Theme(i),
                 name: (*name).into(),
-                about: "Colour theme".into(),
+                about: "Colour theme · built in".into(),
                 state: if i == theme { "In use".into() } else { String::new() },
                 ready: i == theme,
                 removable: false,
+                pic: None,
+                swatch: Some(theme::theme_swatch(i)),
             });
         }
         for (i, sv) in servers::SERVERS.iter().enumerate() {
@@ -6842,6 +6891,8 @@ impl Ki {
                 state: state.into(),
                 ready,
                 removable: sv.downloaded(),
+                pic: None,
+                swatch: None,
             });
         }
         let lldb = servers::codelldb_ready();
@@ -6852,6 +6903,8 @@ impl Ki {
             state: if lldb { "Installed" } else { "Downloads on first use" }.into(),
             ready: lldb,
             removable: lldb,
+            pic: None,
+            swatch: None,
         });
         let py = dap::python();
         let debugpy = py.as_ref().is_some_and(|p| {
@@ -6876,6 +6929,8 @@ impl Ki {
             .into(),
             ready: debugpy,
             removable: false,
+            pic: None,
+            swatch: None,
         });
         for p in agent::PROVIDERS {
             let found = p.find().is_some();
@@ -6886,9 +6941,153 @@ impl Ki {
                 state: if found { "Installed" } else { "Not installed" }.into(),
                 ready: found,
                 removable: false,
+                pic: None,
+                swatch: None,
             });
         }
         self.ext_rows = rows;
+    }
+
+    /// Adds (or refreshes) an Open VSX theme in `vsx`, returning its index.
+    fn vsx_add(&mut self, it: openvsx::Item) -> usize {
+        match self.vsx.iter().position(|v| v.id == it.id) {
+            Some(i) => {
+                let old = &mut self.vsx[i];
+                if !it.download.is_empty() {
+                    let icon = it.icon.clone().or(old.icon.take());
+                    *old = openvsx::Item { icon, ..it };
+                }
+                i
+            }
+            None => {
+                self.vsx.push(it);
+                self.vsx.len() - 1
+            }
+        }
+    }
+
+    /// Puts installed Open VSX theme `i` on: its variant `label`, else its first.
+    fn vsx_use(&mut self, i: usize, label: Option<String>) {
+        let id = &self.vsx[i].id;
+        let Some(ins) = self.vsx_installed.iter().find(|x| &x.item.id == id) else { return };
+        let Some(label) = label.or_else(|| ins.themes.first().map(|t| t.0.clone())) else { return };
+        self.settings.set_text("appearance.customTheme", &format!("{id}#{label}"));
+        self.save_settings();
+        self.apply_setting(settings::Key::Theme);
+        self.ext_refresh();
+    }
+
+    /// The Open VSX theme variant in use, as "id#label".
+    fn vsx_choice(&self) -> &str {
+        if theme::custom_on() { self.settings.text("appearance.customTheme") } else { "" }
+    }
+
+    /// Rows for Open VSX themes: installed ones, then the last search's.
+    fn vsx_rows(&self) -> Vec<ExtRow> {
+        let choice = self.vsx_choice().split('#').next().unwrap_or("").to_string();
+        let mut ids: Vec<usize> = self.vsx_installed.iter().filter_map(|x| self.vsx.iter().position(|v| v.id == x.item.id)).collect();
+        ids.extend(self.vsx_hits.iter().filter(|i| !ids.contains(i)).copied().collect::<Vec<_>>());
+        ids.into_iter()
+            .map(|i| {
+                let it = &self.vsx[i];
+                let ins = self.vsx_installed.iter().find(|x| x.item.id == it.id);
+                let on = ins.is_some() && choice == it.id;
+                let mut about = format!("{} · {} downloads", it.publisher, openvsx::count(it.downloads));
+                if let Some(r) = it.rating.filter(|r| *r > 0.) {
+                    about.push_str(&format!(" · ★ {r:.1}"));
+                }
+                ExtRow {
+                    ext: Ext::Vsx(i),
+                    name: it.name.clone(),
+                    about,
+                    state: match (on, ins) {
+                        (true, _) => "In use".into(),
+                        (_, Some(x)) if x.themes.len() > 1 => format!("Installed · {} variants", x.themes.len()),
+                        (_, Some(_)) => "Installed".into(),
+                        _ => format!("Open VSX · v{}", it.version),
+                    },
+                    ready: on,
+                    removable: ins.is_some(),
+                    pic: it.icon.clone(),
+                    swatch: ins.and_then(|x| x.themes.first()).map(|t| t.1.swatch()),
+                }
+            })
+            .collect()
+    }
+
+    /// Every row: KI's own, then Open VSX themes.
+    fn all_ext_rows(&self) -> Vec<ExtRow> {
+        let mut v = self.ext_rows.clone();
+        v.extend(self.vsx_rows());
+        v
+    }
+
+    fn ext_row_of(&self, ext: Ext) -> Option<ExtRow> {
+        match ext {
+            Ext::Vsx(_) => self.vsx_rows().into_iter().find(|r| r.ext == ext),
+            _ => self.ext_rows.iter().find(|r| r.ext == ext).cloned(),
+        }
+    }
+
+    /// Searches Open VSX a moment after the search box stops changing (and lists the most
+    /// popular themes when the panel first opens), and takes in answers. True if any came.
+    fn vsx_tick(&mut self) -> bool {
+        let mut got = false;
+        let mut i = 0;
+        while i < self.vsx_rx.len() {
+            match self.vsx_rx[i].try_recv() {
+                Ok(VsxMsg::Hits(q, r)) => {
+                    self.vsx_rx.remove(i);
+                    got = true;
+                    if self.vsx_sent.as_deref() != Some(q.as_str()) {
+                        continue; // an older search
+                    }
+                    self.vsx_busy = false;
+                    match r {
+                        Ok(items) => {
+                            self.vsx_error = None;
+                            self.vsx_hits = items.into_iter().map(|it| self.vsx_add(it)).collect();
+                        }
+                        Err(e) => self.vsx_error = Some(e),
+                    }
+                }
+                Ok(VsxMsg::Details(id, d)) => {
+                    self.vsx_rx.remove(i);
+                    self.vsx_details.insert(id, d);
+                    got = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.vsx_rx.remove(i);
+                    got = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => i += 1,
+            }
+        }
+        if !(self.show_sidebar && self.panel == Panel::Extensions) {
+            return got;
+        }
+        let q = self.ext_query.trim().to_string();
+        if self.vsx_sent.as_deref() == Some(q.as_str()) {
+            self.vsx_typed = None;
+            return got;
+        }
+        let wait = self.vsx_sent.is_some() && self.vsx_typed.is_none_or(|t| t.elapsed() < Duration::from_millis(400));
+        if self.vsx_typed.is_none() {
+            self.vsx_typed = Some(Instant::now());
+        }
+        if wait {
+            return got;
+        }
+        self.vsx_typed = None;
+        self.vsx_sent = Some(q.clone());
+        self.vsx_busy = true;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let r = openvsx::search(&q);
+            let _ = tx.send(VsxMsg::Hits(q, r));
+        });
+        self.vsx_rx.push(rx);
+        true
     }
 
     /// Gets `ext` in the background (or, for agents, in a terminal the user can watch).
@@ -6927,6 +7126,10 @@ impl Ki {
                 self.ext_refresh();
                 return;
             }
+            Ext::Vsx(i) => {
+                let it = self.vsx[i].clone();
+                Box::new(move || openvsx::install(&it).map(|_| ()))
+            }
         };
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || tx.send(job()));
@@ -6941,6 +7144,15 @@ impl Ki {
                 sv.remove()
             }
             Ext::CodeLldb => servers::remove_codelldb(),
+            Ext::Vsx(i) => {
+                let id = self.vsx[i].id.clone();
+                if self.settings.text("appearance.customTheme").split('#').next() == Some(id.as_str()) {
+                    self.settings.set_text("appearance.customTheme", "");
+                    self.save_settings();
+                    self.apply_setting(settings::Key::Theme);
+                }
+                openvsx::uninstall(&id)
+            }
             _ => Ok(()),
         };
         if let Err(e) = r {
@@ -6957,7 +7169,12 @@ impl Ki {
             match self.ext_jobs[i].1.try_recv() {
                 Ok(r) => {
                     let ext = self.ext_jobs.remove(i).0;
-                    let name = self.ext_rows.iter().find(|r| r.ext == ext).map_or(String::new(), |r| r.name.clone());
+                    let name = self.ext_row_of(ext).map_or(String::new(), |r| r.name);
+                    if let (Ext::Vsx(k), Ok(())) = (ext, &r) {
+                        // Put a new theme on straight away, as VS Code offers to.
+                        self.ext_refresh();
+                        self.vsx_use(k, None);
+                    }
                     self.status = Some(match r {
                         Ok(()) => format!("{name} is installed"),
                         Err(e) => format!("Could not install {name}: {e}"),
@@ -6984,6 +7201,9 @@ impl Ki {
             return vec![];
         }
         match r.ext {
+            Ext::Vsx(_) if r.ready => vec![("Uninstall", false)],
+            Ext::Vsx(_) if r.removable => vec![("Use", true), ("Uninstall", false)],
+            Ext::Vsx(_) => vec![("Install", true)],
             Ext::Theme(_) if r.ready => vec![],
             Ext::Theme(_) => vec![("Use", true)],
             Ext::Agent(_) if r.ready => vec![("Sign in", false)],
@@ -7010,6 +7230,7 @@ impl Ki {
                 self.ext_refresh();
             }
             (_, "Uninstall") => self.ext_remove(ext),
+            (Ext::Vsx(i), "Use") => self.vsx_use(i, None),
             _ => self.ext_install(ext),
         }
     }
@@ -7020,22 +7241,61 @@ impl Ki {
             self.active = Some(i);
             return;
         }
-        let name = self.ext_rows.iter().find(|r| r.ext == ext).map_or_else(String::new, |r| r.name.clone());
+        let name = self.ext_row_of(ext).map_or_else(String::new, |r| r.name);
+        if let Ext::Vsx(i) = ext {
+            let id = self.vsx[i].id.clone();
+            if !self.vsx_details.contains_key(&id) {
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    if let Ok(d) = openvsx::details(&id) {
+                        let _ = tx.send(VsxMsg::Details(id, d));
+                    }
+                });
+                self.vsx_rx.push(rx);
+            }
+        }
         self.push_tab(name.into(), Doc::Extension(ext));
     }
 
     fn extensions_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
         let q = self.ext_query.trim().to_lowercase();
         let hit = |r: &&ExtRow| q.is_empty() || r.name.to_lowercase().contains(&q) || r.about.to_lowercase().contains(&q);
-        let sections: [(&str, fn(&ExtRow) -> bool); 3] = [
-            ("Installed", |r| r.ready && !matches!(r.ext, Ext::Theme(_))),
-            ("Available", |r| !r.ready && !matches!(r.ext, Ext::Theme(_))),
-            ("Themes", |r| matches!(r.ext, Ext::Theme(_))),
+        let sections: [(&str, fn(&ExtRow) -> bool); 4] = [
+            ("Installed", |r| r.ready && !matches!(r.ext, Ext::Theme(_) | Ext::Vsx(_))),
+            ("Available", |r| !r.ready && !matches!(r.ext, Ext::Theme(_) | Ext::Vsx(_))),
+            ("Themes", |r| matches!(r.ext, Ext::Theme(_)) || matches!(r.ext, Ext::Vsx(_)) && r.removable),
+            ("Open VSX themes", |r| matches!(r.ext, Ext::Vsx(_)) && !r.removable),
         ];
+        let all = self.all_ext_rows();
+        let searching = self.vsx_sent.as_deref() != Some(self.ext_query.trim()) || self.vsx_busy;
         let mut list = div().id("ext-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().pb(u(12.));
         let mut any = false;
         for (title, is) in sections {
-            let rows: Vec<(usize, &ExtRow)> = self.ext_rows.iter().enumerate().filter(|(_, r)| is(r) && hit(r)).collect();
+            let market = title.starts_with("Open VSX");
+            // Open VSX already searched for the query: its answers are not filtered again.
+            let rows: Vec<(usize, &ExtRow)> = all.iter().enumerate().filter(|(_, r)| is(r) && (market || hit(r))).collect();
+            if market {
+                any = true;
+                let note = if searching {
+                    Some("Searching open-vsx.org…".to_string())
+                } else if let Some(e) = &self.vsx_error {
+                    Some(format!("Open VSX did not answer: {e}"))
+                } else if rows.is_empty() {
+                    Some("No themes on Open VSX match".to_string())
+                } else {
+                    None
+                };
+                list = list.child(section_head(title.into()).child(
+                    div().text_size(u(TINY_SIZE)).font_weight(FontWeight::NORMAL).text_color(rgba(TEXT_3)).child(if rows.is_empty() { String::new() } else { rows.len().to_string() }),
+                ));
+                if let Some(n) = note {
+                    list = list.child(div().px(u(10.)).py(u(8.)).text_size(u(SMALL_SIZE)).text_color(rgba(if searching { FOCUS } else { TEXT_3 })).child(n));
+                }
+                for (k, r) in rows {
+                    list = list.child(self.ext_row(k, r, cx));
+                }
+                continue;
+            }
             if rows.is_empty() {
                 continue;
             }
@@ -7078,7 +7338,7 @@ impl Ki {
                 this.open_ext(ext);
                 cx.notify();
             }))
-            .child(ext_logo(ext, 36.))
+            .child(ext_logo(r, 36.))
             .child(
                 div()
                     .flex_1()
@@ -7127,11 +7387,12 @@ impl Ki {
 
     /// An extension's own page, in a tab.
     fn ext_page(&self, ext: Ext, cx: &mut Context<Self>) -> AnyElement {
-        let Some((k, r)) = self.ext_rows.iter().enumerate().find(|(_, r)| r.ext == ext) else {
+        let all = self.all_ext_rows();
+        let Some((k, r)) = all.into_iter().enumerate().find(|(_, r)| r.ext == ext) else {
             return div().flex_1().into_any_element();
         };
         let busy = self.ext_jobs.iter().any(|j| j.0 == ext);
-        let (kind, long) = ext_details(ext);
+        let (kind, mut long) = ext_details(ext);
         let fact = |label: &'static str, value: String| {
             div()
                 .flex()
@@ -7142,6 +7403,60 @@ impl Ki {
                 .child(div().w(u(120.)).flex_none().text_color(rgba(TEXT_3)).child(label))
                 .child(div().flex_1().min_w_0().text_color(rgba(TEXT)).child(value))
         };
+        let link = |label: &'static str, url: String, n: usize| {
+            let shown = url.trim_start_matches("https://").trim_start_matches("http://").to_string();
+            div()
+                .flex()
+                .gap(u(12.))
+                .py(u(6.))
+                .border_b_1()
+                .border_color(rgba(LINE))
+                .child(div().w(u(120.)).flex_none().text_color(rgba(TEXT_3)).child(label))
+                .child(
+                    div()
+                        .id(("ext-link", n))
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(u(6.))
+                        .text_color(rgba(FOCUS))
+                        .cursor_pointer()
+                        .hover(|s| s.underline())
+                        .child(clip(shown))
+                        .child(icon_sized("external-link", FOCUS, 12.))
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+        };
+        // Open VSX: what the registry says about it, its variants and its readme.
+        let mut market = div().flex().flex_col();
+        let mut readme: Vec<String> = vec![];
+        let mut variants: Vec<(String, bool)> = vec![];
+        if let Ext::Vsx(i) = ext {
+            let it = &self.vsx[i];
+            long = it.about.clone();
+            let choice = self.vsx_choice().to_string();
+            if let Some(ins) = self.vsx_installed.iter().find(|x| x.item.id == it.id) {
+                variants = ins.themes.iter().map(|t| (t.0.clone(), choice == format!("{}#{}", it.id, t.0))).collect();
+            }
+            let d = self.vsx_details.get(&it.id);
+            market = market
+                .child(fact("Publisher", if it.verified { format!("{}  ✓ verified", it.publisher) } else { it.publisher.clone() }))
+                .child(fact("Version", it.version.clone()))
+                .child(fact("Downloads", openvsx::count(it.downloads)))
+                .when_some(it.rating.filter(|r| *r > 0.), |m, r| {
+                    let n = d.map_or(0, |d| d.reviews);
+                    m.child(fact("Rating", if n > 0 { format!("★ {r:.1}  ({n} reviews)") } else { format!("★ {r:.1}") }))
+                })
+                .when_some(d, |m, d| {
+                    m.when(!d.license.is_empty(), |m| m.child(fact("License", d.license.clone())))
+                        .when(!d.updated.is_empty(), |m| m.child(fact("Updated", d.updated.clone())))
+                        .when(d.repository.starts_with("http"), |m| m.child(link("Repository", d.repository.clone(), 0)))
+                        .when(d.homepage.starts_with("http") && d.homepage != d.repository, |m| m.child(link("Website", d.homepage.clone(), 1)))
+                })
+                .child(link("Open VSX", format!("https://open-vsx.org/extension/{}", it.id.replacen('.', "/", 1)), 2));
+            readme = d.map(|d| d.readme.clone()).unwrap_or_default();
+        }
         let types = match ext {
             Ext::Server(i) => servers::SERVERS[i].exts().iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join("  "),
             Ext::CodeLldb => ".rs  .c  .cpp".into(),
@@ -7167,7 +7482,7 @@ impl Ki {
                         div()
                             .flex()
                             .gap(u(20.))
-                            .child(ext_logo(ext, 88.))
+                            .child(ext_logo(&r, 88.))
                             .child(
                                 div()
                                     .flex_1()
@@ -7187,7 +7502,7 @@ impl Ki {
                                             .when(r.ready, |d| d.child(div().size(u(7.)).rounded_full().bg(rgba(GIT_ADDED))))
                                             .child(if busy { "Installing…".to_string() } else { r.state.clone() }),
                                     )
-                                    .child(div().pt(u(6.)).flex().gap(u(8.)).children(self.ext_actions(r).into_iter().enumerate().map(
+                                    .child(div().pt(u(6.)).flex().gap(u(8.)).children(self.ext_actions(&r).into_iter().enumerate().map(
                                         |(j, (label, primary))| {
                                             pill_button(("ext-page-do", k * 8 + j), label, primary)
                                                 .h(u(30.))
@@ -7200,7 +7515,40 @@ impl Ki {
                                     ))),
                             ),
                     )
-                    .child(div().text_color(rgba(TEXT)).child(long))
+                    .when(!long.is_empty(), |d| d.child(div().text_color(rgba(TEXT)).child(long)))
+                    .when(!variants.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(u(8.))
+                                .child(div().text_size(u(SMALL_SIZE)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_2)).child("Variants"))
+                                .child(div().flex().flex_wrap().gap(u(6.)).children(variants.into_iter().enumerate().map(|(j, (label, on))| {
+                                    let l2 = label.clone();
+                                    div()
+                                        .id(("ext-variant", j))
+                                        .h(u(28.))
+                                        .px(u(10.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(u(6.))
+                                        .rounded(u(R_ROW))
+                                        .border_1()
+                                        .text_size(u(SMALL_SIZE))
+                                        .cursor_pointer()
+                                        .when(on, |d| d.bg(rgba(ACCENT_SOFT)).border_color(rgba(ACCENT_LINE)).text_color(rgba(FOCUS)))
+                                        .when(!on, |d| d.border_color(rgba(LINE_STRONG)).text_color(rgba(TEXT)).hover(|s| s.bg(rgba(HOVER))))
+                                        .when(on, |d| d.child(icon_sized("check", FOCUS, 12.)))
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Ext::Vsx(i) = ext {
+                                                this.vsx_use(i, Some(l2.clone()));
+                                            }
+                                            cx.notify();
+                                        }))
+                                }))),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -7209,8 +7557,27 @@ impl Ki {
                             .child(fact("Kind", kind.into()))
                             .when(!types.is_empty(), |d| d.child(fact("File types", types)))
                             .child(fact("Status", r.state.clone()))
-                            .child(fact("Runs", "On this computer only. KI hosts nothing.".into())),
-                    ),
+                            .child(market)
+                            .child(fact(
+                                "Runs",
+                                if matches!(ext, Ext::Vsx(_)) {
+                                    "KI keeps only its colours; none of its code runs.".into()
+                                } else {
+                                    "On this computer only. KI hosts nothing.".into()
+                                },
+                            )),
+                    )
+                    .when(!readme.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(u(10.))
+                                .pt(u(4.))
+                                .child(div().text_size(u(SMALL_SIZE)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_2)).child("About it"))
+                                .children(readme.into_iter().map(|p| div().text_color(rgba(TEXT_2)).child(p))),
+                        )
+                    }),
             )
             .track_scroll(&h), cx).into_any_element()
         }
