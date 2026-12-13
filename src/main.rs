@@ -615,6 +615,9 @@ fn file_logo(name: &str) -> Option<Result<&'static str, (&'static str, u32)>> {
 
 /// The icon in front of a file name: its language logo, or a plain file icon.
 fn file_mark(name: &str, color: u32) -> AnyElement {
+    if let Some(p) = openvsx::file_icon(name) {
+        return img(p).size(u(16.)).flex_none().into_any_element();
+    }
     match file_logo(name) {
         Some(Ok(p)) => img(p).size(u(16.)).flex_none().into_any_element(),
         Some(Err((p, tint))) => svg()
@@ -662,8 +665,6 @@ fn ext_logo(r: &ExtRow, size: f32) -> AnyElement {
         }
         Ext::Debugpy => tile.child(logo("x.py")),
         Ext::CodeLldb => tile.child(icon_sized("play", FOCUS, inner)),
-        Ext::Agent(_) => tile.child(icon_sized("sparkles", FOCUS, inner)),
-        Ext::Theme(_) => tile,
     }
     .into_any_element()
 }
@@ -680,12 +681,7 @@ fn ext_details(ext: Ext) -> (&'static str, String) {
         ),
         Ext::CodeLldb => ("Debugger", "CodeLLDB lets KI debug Rust, C and C++: breakpoints, stepping, the call stack and variables. KI downloads it the first time you debug, or now with Install.".into()),
         Ext::Debugpy => ("Debugger", "debugpy lets KI debug Python: breakpoints, stepping, the call stack and variables. It installs with pip into your own Python.".into()),
-        Ext::Agent(p) => (
-            "Coding agent",
-            format!("{} works in the Agent panel on your own sign-in and subscription. KI only drives the command-line tool you already have; nothing goes through KI.", p.name()),
-        ),
-        Ext::Theme(i) => ("Colour theme", format!("{} recolours the whole of KI: the editor, panels, syntax, git and problem colours. Pick an accent colour in Settings, Appearance.", theme::THEME_NAMES[i])),
-        Ext::Vsx(_) => ("Colour theme from Open VSX", String::new()),
+        Ext::Vsx(_) => ("Theme", String::new()),
     }
 }
 
@@ -854,8 +850,6 @@ enum Ext {
     Server(usize),
     CodeLldb,
     Debugpy,
-    Agent(agent::Provider),
-    Theme(usize),
     /// A colour theme from Open VSX: an index into `Ki::vsx`.
     Vsx(usize),
 }
@@ -881,6 +875,17 @@ struct ExtRow {
     pic: Option<PathBuf>,
     /// A theme's (background, accent).
     swatch: Option<(u32, u32)>,
+    /// Suggested for this project (it has files of that language).
+    rec: bool,
+}
+
+/// A notification in the corner, VS Code style: a line, and what to do about it.
+struct Notice {
+    text: String,
+    /// Language support it offers to install.
+    install: Vec<Ext>,
+    /// Names "Don't ask again" stops asking about.
+    names: Vec<&'static str>,
 }
 
 /// What a tab's menu does to tab `i`.
@@ -1269,6 +1274,9 @@ struct Ki {
     vsx_busy: bool,
     vsx_rx: Vec<mpsc::Receiver<VsxMsg>>,
     vsx_details: HashMap<String, openvsx::Details>,
+    /// How many files of each extension the project has (worked out once per folder).
+    proj_exts: Option<HashMap<String, usize>>,
+    notice: Option<Notice>,
     /// Cut or copied in the tree: (path, cut).
     tree_clip: Option<(PathBuf, bool)>,
     ext_rows: Vec<ExtRow>,
@@ -1716,7 +1724,7 @@ impl Ki {
                     .timer(Duration::from_millis(250))
                     .await;
                 let Ok(()) = this.update(cx, |this, cx| {
-                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.vsx_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() {
+                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.vsx_tick() | this.recommend_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() {
                         cx.notify();
                     }
                     let Some((_, rx)) = &this.watcher else { return };
@@ -1796,6 +1804,8 @@ impl Ki {
             vsx_busy: false,
             vsx_rx: vec![],
             vsx_details: HashMap::new(),
+            proj_exts: None,
+            notice: None,
             tree_clip: None,
             ext_rows: vec![],
             ext_jobs: vec![],
@@ -1878,6 +1888,8 @@ impl Ki {
         self.settings.load_project(&root);
         remember_folder(&root);
         self.logo = project_logo(&root);
+        self.proj_exts = None;
+        self.notice = None;
         self.no_folder = false;
         self.root = root;
         self.folders.clear();
@@ -6152,15 +6164,18 @@ impl Ki {
                                 let cut = this.tree_clip.as_ref().is_some_and(|(p, c)| *c && *p == e.path);
                                 let change = this.tree_change(&e.path, e.is_dir);
                                 let lead = if e.is_dir {
-                                    icon(
-                                        if e.expanded {
-                                            "chevron-down"
-                                        } else {
-                                            "chevron-right"
-                                        },
-                                        TEXT_2,
-                                    )
-                                    .into_any_element()
+                                    let chevron = icon(if e.expanded { "chevron-down" } else { "chevron-right" }, TEXT_2);
+                                    match openvsx::folder_icon(&e.name, e.expanded) {
+                                        // An icon theme: VS Code's twistie and folder picture.
+                                        Some(f) => div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(u(2.))
+                                            .child(chevron.size(u(14.)))
+                                            .child(img(f).size(u(16.)).flex_none())
+                                            .into_any_element(),
+                                        None => chevron.into_any_element(),
+                                    }
                                 } else {
                                     file_mark(&e.name, TEXT_3)
                                 };
@@ -7235,24 +7250,14 @@ impl Ki {
     /// Works out every row's state (runs a few quick checks, so not every frame).
     fn ext_refresh(&mut self) {
         let mut rows = vec![];
-        let theme = if theme::custom_on() { usize::MAX } else { self.settings.get(settings::Key::Theme) as usize };
         self.vsx_installed = openvsx::installed();
         for k in 0..self.vsx_installed.len() {
             let it = self.vsx_installed[k].item.clone();
             self.vsx_add(it);
         }
-        for (i, name) in theme::THEME_NAMES.iter().enumerate() {
-            rows.push(ExtRow {
-                ext: Ext::Theme(i),
-                name: (*name).into(),
-                about: "Colour theme · built in".into(),
-                state: if i == theme { "In use".into() } else { String::new() },
-                ready: i == theme,
-                removable: false,
-                pic: None,
-                swatch: Some(theme::theme_swatch(i)),
-            });
-        }
+        let has = |exts: &[&str], counts: &Option<HashMap<String, usize>>| {
+            counts.as_ref().is_some_and(|c| exts.iter().any(|e| c.contains_key(*e)))
+        };
         for (i, sv) in servers::SERVERS.iter().enumerate() {
             let (state, ready) = if self.ext_off(sv.name) {
                 ("Turned off", false)
@@ -7267,12 +7272,13 @@ impl Ki {
             rows.push(ExtRow {
                 ext: Ext::Server(i),
                 name: sv.name.into(),
-                about: format!("Language server · {}", exts.join(" ")),
-                state: state.into(),
+                about: format!("Language support · {}", exts.join(" ")),
+                state: if ready { state.into() } else { "Not installed".into() },
                 ready,
                 removable: sv.downloaded(),
                 pic: None,
                 swatch: None,
+                rec: !ready && has(sv.exts(), &self.proj_exts) && !self.ext_ignored(sv.name),
             });
         }
         let lldb = servers::codelldb_ready();
@@ -7280,11 +7286,12 @@ impl Ki {
             ext: Ext::CodeLldb,
             name: "CodeLLDB".into(),
             about: "Debugger · Rust, C, C++".into(),
-            state: if lldb { "Installed" } else { "Downloads on first use" }.into(),
+            state: if lldb { "Installed" } else { "Not installed" }.into(),
             ready: lldb,
             removable: lldb,
             pic: None,
             swatch: None,
+            rec: !lldb && has(&["rs", "c", "cpp"], &self.proj_exts) && !self.ext_ignored("CodeLLDB"),
         });
         let py = dap::python();
         let debugpy = py.as_ref().is_some_and(|p| {
@@ -7311,21 +7318,141 @@ impl Ki {
             removable: false,
             pic: None,
             swatch: None,
+            rec: !debugpy && py.is_some() && has(&["py"], &self.proj_exts) && !self.ext_ignored("debugpy"),
         });
-        for p in agent::PROVIDERS {
-            let found = p.find().is_some();
-            rows.push(ExtRow {
-                ext: Ext::Agent(p),
-                name: p.name().into(),
-                about: "Coding agent · your own sign-in".into(),
-                state: if found { "Installed" } else { "Not installed" }.into(),
-                ready: found,
-                removable: false,
-                pic: None,
-                swatch: None,
-            });
-        }
         self.ext_rows = rows;
+    }
+
+    /// Language support the user said not to suggest again.
+    fn ext_ignored(&self, name: &str) -> bool {
+        self.settings.text("extensions.ignored").split(',').any(|n| n == name)
+    }
+
+    /// Counts the project's files by extension (once per folder) and, if it uses languages
+    /// whose support is not installed, offers it in the corner, like VS Code's recommendations.
+    fn recommend_tick(&mut self) -> bool {
+        if self.proj_exts.is_some() || self.no_folder {
+            return false;
+        }
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for f in self.walk_all() {
+            if let Some(e) = Path::new(&f).extension().and_then(|e| e.to_str()) {
+                *counts.entry(e.to_ascii_lowercase()).or_default() += 1;
+            }
+        }
+        self.proj_exts = Some(counts);
+        self.ext_refresh();
+        let recs: Vec<(Ext, String)> = self.ext_rows.iter().filter(|r| r.rec).map(|r| (r.ext, r.name.clone())).collect();
+        if recs.is_empty() || self.notice.is_some() {
+            return true;
+        }
+        let names: Vec<String> = recs.iter().map(|r| r.1.clone()).collect();
+        self.notice = Some(Notice {
+            text: format!(
+                "This project has {} files. Install the recommended language support ({})?",
+                if names.len() == 1 { "these".to_string() } else { "several kinds of".to_string() },
+                names.join(", ")
+            ),
+            install: recs.iter().map(|r| r.0).collect(),
+            names: recs.iter().filter_map(|r| self.ext_static_name(r.0)).collect(),
+        });
+        true
+    }
+
+    /// The fixed name an extension is remembered by in settings.
+    fn ext_static_name(&self, ext: Ext) -> Option<&'static str> {
+        match ext {
+            Ext::Server(i) => Some(servers::SERVERS[i].name),
+            Ext::CodeLldb => Some("CodeLLDB"),
+            Ext::Debugpy => Some("debugpy"),
+            _ => None,
+        }
+    }
+
+    /// Opening a file whose language support is missing: ask, once, instead of downloading.
+    fn recommend_server(&mut self, s: &'static servers::Server) {
+        if self.notice.is_some() || self.ext_ignored(s.name) || self.ext_jobs.iter().any(|j| j.0 == Ext::Server(servers::SERVERS.iter().position(|x| x.name == s.name).unwrap_or(0))) {
+            return;
+        }
+        let Some(i) = servers::SERVERS.iter().position(|x| x.name == s.name) else { return };
+        let what = s.exts().first().map_or(String::new(), |e| format!(".{e} "));
+        self.notice = Some(Notice {
+            text: format!("Install {} for {what}files? It adds completions, errors, go to definition and formatting.", s.name),
+            install: vec![Ext::Server(i)],
+            names: vec![s.name],
+        });
+    }
+
+    fn notice_card(&self, n: &Notice, cx: &mut Context<Self>) -> impl IntoElement {
+        let quiet = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .h(u(26.))
+                .px(u(10.))
+                .flex()
+                .items_center()
+                .rounded(u(R_ROW))
+                .cursor_pointer()
+                .text_color(rgba(TEXT_2))
+                .hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT)))
+                .child(label)
+        };
+        div()
+            .absolute()
+            .bottom(u(STATUS_H + 14.))
+            .right(u(18.))
+            .w(u(400.))
+            .occlude()
+            .child(
+                Self::popover_card()
+                    .p(u(14.))
+                    .flex()
+                    .flex_col()
+                    .gap(u(12.))
+                    .text_size(u(SMALL_SIZE))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(u(10.))
+                            .child(div().pt(u(1.)).child(icon_sized("info", FOCUS, 16.)))
+                            .child(div().flex_1().min_w_0().text_color(rgba(TEXT)).child(n.text.clone()))
+                            .child(icon_button("notice-x", "x").size(u(22.)).on_click(cx.listener(|this, _, _, cx| {
+                                this.notice = None;
+                                cx.notify();
+                            }))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .items_center()
+                            .gap(u(4.))
+                            .child(quiet("notice-never", "Don't ask again").on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(n) = this.notice.take() {
+                                    let mut v: Vec<String> = this.settings.text("extensions.ignored").split(',').filter(|x| !x.is_empty()).map(String::from).collect();
+                                    v.extend(n.names.iter().map(|x| x.to_string()));
+                                    this.settings.set_text("extensions.ignored", &v.join(","));
+                                    this.save_settings();
+                                    this.ext_refresh();
+                                }
+                                cx.notify();
+                            })))
+                            .child(quiet("notice-show", "Show").on_click(cx.listener(|this, _, _, cx| {
+                                this.notice = None;
+                                this.show_panel(Panel::Extensions);
+                                cx.notify();
+                            })))
+                            .child(pill_button("notice-install", if n.install.len() > 1 { "Install all" } else { "Install" }, true).h(u(28.)).on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(n) = this.notice.take() {
+                                    for e in n.install {
+                                        this.ext_install(e);
+                                    }
+                                    this.ext_refresh();
+                                }
+                                cx.notify();
+                            }))),
+                    ),
+            )
     }
 
     /// Adds (or refreshes) an Open VSX theme in `vsx`, returning its index.
@@ -7348,13 +7475,27 @@ impl Ki {
 
     /// Puts installed Open VSX theme `i` on: its variant `label`, else its first.
     fn vsx_use(&mut self, i: usize, label: Option<String>) {
-        let id = &self.vsx[i].id;
-        let Some(ins) = self.vsx_installed.iter().find(|x| &x.item.id == id) else { return };
-        let Some(label) = label.or_else(|| ins.themes.first().map(|t| t.0.clone())) else { return };
-        self.settings.set_text("appearance.customTheme", &format!("{id}#{label}"));
+        let id = self.vsx[i].id.clone();
+        let Some(ins) = self.vsx_installed.iter().find(|x| x.item.id == id) else { return };
+        let label = label.or_else(|| ins.themes.first().map(|t| t.0.clone()));
+        let (key, label) = match label {
+            Some(l) if ins.themes.iter().any(|t| t.0 == l) => ("appearance.customTheme", l),
+            Some(l) if ins.icons.iter().any(|t| t.0 == l) => ("appearance.iconTheme", l),
+            _ => match ins.icons.first() {
+                Some(t) => ("appearance.iconTheme", t.0.clone()),
+                None => return,
+            },
+        };
+        self.settings.set_text(key, &format!("{id}#{label}"));
         self.save_settings();
         self.apply_setting(settings::Key::Theme);
         self.ext_refresh();
+    }
+
+    /// Whether Open VSX theme `id` is the colour or icon theme in use.
+    fn vsx_in_use(&self, id: &str) -> bool {
+        let of = |k: &str| self.settings.text(k).split('#').next() == Some(id);
+        of("appearance.iconTheme") || theme::custom_on() && of("appearance.customTheme")
     }
 
     /// The Open VSX theme variant in use, as "id#label".
@@ -7364,14 +7505,13 @@ impl Ki {
 
     /// Rows for Open VSX themes: installed ones, then the last search's.
     fn vsx_rows(&self) -> Vec<ExtRow> {
-        let choice = self.vsx_choice().split('#').next().unwrap_or("").to_string();
         let mut ids: Vec<usize> = self.vsx_installed.iter().filter_map(|x| self.vsx.iter().position(|v| v.id == x.item.id)).collect();
         ids.extend(self.vsx_hits.iter().filter(|i| !ids.contains(i)).copied().collect::<Vec<_>>());
         ids.into_iter()
             .map(|i| {
                 let it = &self.vsx[i];
                 let ins = self.vsx_installed.iter().find(|x| x.item.id == it.id);
-                let on = ins.is_some() && choice == it.id;
+                let on = ins.is_some() && self.vsx_in_use(&it.id);
                 let mut about = format!("{} · {} downloads", it.publisher, openvsx::count(it.downloads));
                 if let Some(r) = it.rating.filter(|r| *r > 0.) {
                     about.push_str(&format!(" · rated {r:.1}"));
@@ -7382,14 +7522,15 @@ impl Ki {
                     about,
                     state: match (on, ins) {
                         (true, _) => "In use".into(),
-                        (_, Some(x)) if x.themes.len() > 1 => format!("Installed · {} variants", x.themes.len()),
+                        (_, Some(x)) if x.themes.len() + x.icons.len() > 1 => format!("Installed · {} variants", x.themes.len() + x.icons.len()),
                         (_, Some(_)) => "Installed".into(),
-                        _ => format!("Open VSX · v{}", it.version),
+                        _ => format!("v{}", it.version),
                     },
                     ready: on,
                     removable: ins.is_some(),
                     pic: it.icon.clone(),
                     swatch: ins.and_then(|x| x.themes.first()).map(|t| t.1.swatch()),
+                    rec: false,
                 }
             })
             .collect()
@@ -7497,15 +7638,6 @@ impl Ki {
                     }
                 })
             }
-            Ext::Agent(p) => {
-                open_terminal(&self.root, Some(if p.find().is_some() { p.login() } else { p.install() }));
-                return;
-            }
-            Ext::Theme(i) => {
-                self.change_setting(settings::Key::Theme, i as f32);
-                self.ext_refresh();
-                return;
-            }
             Ext::Vsx(i) => {
                 let it = self.vsx[i].clone();
                 Box::new(move || openvsx::install(&it).map(|_| ()))
@@ -7526,10 +7658,12 @@ impl Ki {
             Ext::CodeLldb => servers::remove_codelldb(),
             Ext::Vsx(i) => {
                 let id = self.vsx[i].id.clone();
-                if self.settings.text("appearance.customTheme").split('#').next() == Some(id.as_str()) {
-                    self.settings.set_text("appearance.customTheme", "");
-                    self.save_settings();
-                    self.apply_setting(settings::Key::Theme);
+                for key in ["appearance.customTheme", "appearance.iconTheme"] {
+                    if self.settings.text(key).split('#').next() == Some(id.as_str()) {
+                        self.settings.set_text(key, "");
+                        self.save_settings();
+                        self.apply_setting(settings::Key::Theme);
+                    }
                 }
                 openvsx::uninstall(&id)
             }
@@ -7584,10 +7718,6 @@ impl Ki {
             Ext::Vsx(_) if r.ready => vec![("Uninstall", false)],
             Ext::Vsx(_) if r.removable => vec![("Use", true), ("Uninstall", false)],
             Ext::Vsx(_) => vec![("Install", true)],
-            Ext::Theme(_) if r.ready => vec![],
-            Ext::Theme(_) => vec![("Use", true)],
-            Ext::Agent(_) if r.ready => vec![("Sign in", false)],
-            Ext::Agent(_) => vec![("Install", true)],
             Ext::Server(i) if self.ext_off(servers::SERVERS[i].name) => vec![("Enable", true)],
             Ext::Server(_) if r.removable => vec![("Disable", false), ("Uninstall", false)],
             Ext::Server(_) if r.ready => vec![("Disable", false)],
@@ -7640,28 +7770,35 @@ impl Ki {
     fn extensions_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
         let q = self.ext_query.trim().to_lowercase();
         let hit = |r: &&ExtRow| q.is_empty() || r.name.to_lowercase().contains(&q) || r.about.to_lowercase().contains(&q);
+        let searching_q = !q.is_empty();
+        // VS Code's order: what this project wants, what is installed, then the marketplace.
         let sections: [(&str, fn(&ExtRow) -> bool); 4] = [
-            ("Installed", |r| r.ready && !matches!(r.ext, Ext::Theme(_) | Ext::Vsx(_))),
-            ("Available", |r| !r.ready && !matches!(r.ext, Ext::Theme(_) | Ext::Vsx(_))),
-            ("Themes", |r| matches!(r.ext, Ext::Theme(_)) || matches!(r.ext, Ext::Vsx(_)) && r.removable),
-            ("Open VSX themes", |r| matches!(r.ext, Ext::Vsx(_)) && !r.removable),
+            ("Recommended", |r| r.rec),
+            ("Installed", |r| r.ready && !matches!(r.ext, Ext::Vsx(_)) || matches!(r.ext, Ext::Vsx(_)) && r.removable),
+            ("Language support", |r| !r.ready && !r.rec && !matches!(r.ext, Ext::Vsx(_))),
+            ("Marketplace", |r| matches!(r.ext, Ext::Vsx(_)) && !r.removable),
         ];
         let all = self.all_ext_rows();
         let searching = self.vsx_sent.as_deref() != Some(self.ext_query.trim()) || self.vsx_busy;
         let mut list = div().id("ext-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().pb(u(12.));
         let mut any = false;
         for (title, is) in sections {
-            let market = title.starts_with("Open VSX");
+            let market = title == "Marketplace";
+            // Uninstalled language support is a list to search, not to scroll past.
+            if title == "Language support" && !searching_q {
+                continue;
+            }
+            let title = if market && !searching_q { "Popular themes" } else { title };
             // Open VSX already searched for the query: its answers are not filtered again.
             let rows: Vec<(usize, &ExtRow)> = all.iter().enumerate().filter(|(_, r)| is(r) && (market || hit(r))).collect();
             if market {
                 any = true;
                 let note = if searching {
-                    Some("Searching open-vsx.org…".to_string())
+                    Some("Searching the marketplace…".to_string())
                 } else if let Some(e) = &self.vsx_error {
-                    Some(format!("Open VSX did not answer: {e}"))
+                    Some(format!("The marketplace did not answer: {e}"))
                 } else if rows.is_empty() {
-                    Some("No themes on Open VSX match".to_string())
+                    Some("No colour or icon themes match. Language support is listed above.".to_string())
                 } else {
                     None
                 };
@@ -7692,7 +7829,7 @@ impl Ki {
         }
         let h = self.sh("ext-list");
         let list = self.smooth("ext-list", h.clone(), list.track_scroll(&h), cx);
-        d.child(div().px(u(2.)).pt(u(4.)).pb(u(4.)).child(self.text_field("ext-search", Field::ExtQuery, "Search extensions", cx)))
+        d.child(div().px(u(2.)).pt(u(4.)).pb(u(4.)).child(self.text_field("ext-search", Field::ExtQuery, "Search extensions and themes", cx)))
             .child(list)
     }
 
@@ -7818,8 +7955,10 @@ impl Ki {
             let it = &self.vsx[i];
             long = it.about.clone();
             let choice = self.vsx_choice().to_string();
+            let icon_choice = self.settings.text("appearance.iconTheme").to_string();
             if let Some(ins) = self.vsx_installed.iter().find(|x| x.item.id == it.id) {
                 variants = ins.themes.iter().map(|t| (t.0.clone(), choice == format!("{}#{}", it.id, t.0))).collect();
+                variants.extend(ins.icons.iter().map(|t| (t.0.clone(), icon_choice == format!("{}#{}", it.id, t.0))));
             }
             let d = self.vsx_details.get(&it.id);
             market = market
@@ -7836,7 +7975,7 @@ impl Ki {
                         .when(d.repository.starts_with("http"), |m| m.child(link("Repository", d.repository.clone(), 0)))
                         .when(d.homepage.starts_with("http") && d.homepage != d.repository, |m| m.child(link("Website", d.homepage.clone(), 1)))
                 })
-                .child(link("Open VSX", format!("https://open-vsx.org/extension/{}", it.id.replacen('.', "/", 1)), 2));
+                .child(link("Marketplace", format!("https://open-vsx.org/extension/{}", it.id.replacen('.', "/", 1)), 2));
             readme = d.map(|d| d.readme.clone()).unwrap_or_default();
         }
         let types = match ext {
@@ -7943,7 +8082,7 @@ impl Ki {
                             .child(fact(
                                 "Runs",
                                 if matches!(ext, Ext::Vsx(_)) {
-                                    "KI keeps only its colours; none of its code runs.".into()
+                                    "KI keeps only its colours and pictures; none of its code runs.".into()
                                 } else {
                                     "On this computer only. KI hosts nothing.".into()
                                 },
@@ -11623,6 +11762,7 @@ impl Render for Ki {
             }))
             .when(self.show_sidebar, |d| d.child(self.sidebar(cx)))
             .child(self.main_area(cx))
+            .children(self.notice.as_ref().map(|n| self.notice_card(n, cx)))
             .children(self.popover_layer(cx))
     }
 }

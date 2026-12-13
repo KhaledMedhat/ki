@@ -98,6 +98,7 @@ impl Ki {
             Key::Theme | Key::Accent => {
                 set_theme(s.get(Key::Theme) as usize, s.get(Key::Accent) as usize);
                 crate::theme::set_custom(crate::openvsx::palette_for(s.text("appearance.customTheme")));
+                crate::openvsx::set_icon_theme(s.text("appearance.iconTheme"));
                 // Syntax colours are baked into each line: redo them.
                 for t in &mut self.tabs {
                     if let Doc::File { buf, .. } = &mut t.doc {

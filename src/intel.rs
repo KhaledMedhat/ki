@@ -108,11 +108,17 @@ impl Ki {
 
     /// Starts the server of every open file's language that isn't running yet.
     pub(crate) fn ensure_lsp(&mut self, cx: &mut Context<Self>) {
+        let mut recommend = vec![];
         for t in &self.tabs {
             let Some(s) = t.path().and_then(servers::for_path) else {
                 continue;
             };
             if self.intel.servers.contains_key(s.name) || self.ext_off(s.name) {
+                continue;
+            }
+            // Missing language support is offered (VS Code style), never fetched unasked.
+            if s.needs_download() {
+                recommend.push(s);
                 continue;
             }
             let (tx, rx) = mpsc::channel();
@@ -121,6 +127,9 @@ impl Ki {
             self.intel
                 .servers
                 .insert(s.name, State::Getting(rx, s.needs_download()));
+        }
+        if let Some(s) = recommend.first() {
+            self.recommend_server(s);
         }
         if self.intel.servers.is_empty() || std::mem::replace(&mut self.intel.looping, true) {
             return;

@@ -1,8 +1,11 @@
-//! Colour themes from Open VSX (open-vsx.org), the open registry of VS Code extensions.
-//! KI only takes a theme's colours: it downloads the .vsix, reads the theme files, turns each
-//! into a KI palette and keeps that as JSON in `themes/`. No extension code runs.
+//! Colour and file-icon themes from Open VSX (open-vsx.org), the open registry of VS Code
+//! extensions. KI only takes a theme's colours or pictures: it downloads the .vsix, turns each
+//! colour theme into a KI palette (kept as JSON in `themes/`) and keeps an icon theme's
+//! mapping and pictures in `themes/<id>/`. No extension code runs.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use serde_json::{Value, json};
 
@@ -86,9 +89,8 @@ pub fn search(q: &str) -> Result<Vec<Item>, String> {
         .into_iter()
         .flatten()
         .filter(|e| !e["deprecated"].as_bool().unwrap_or(false))
-        // ponytail: the search can't ask for colour themes only; file-icon themes share the
-        // category and nearly all say "icon" in their name. Check package.json if that fails.
-        .filter(|e| !format!("{} {}", e["name"], e["displayName"]).to_lowercase().contains("icon"))
+        // Product-icon themes (VS Code's own UI icons) mean nothing in KI.
+        .filter(|e| !format!("{} {}", e["name"], e["displayName"]).to_lowercase().contains("product icon"))
         .filter_map(|e| Some((item(e)?, e.pointer("/files/icon").and_then(Value::as_str).map(String::from))))
         .collect();
     std::fs::create_dir_all(dir().join("icons")).ok();
@@ -205,10 +207,12 @@ fn plain(l: &str) -> String {
     text.replace("**", "").replace('`', "")
 }
 
-/// An installed theme extension: what it is and its palettes, each with its label.
+/// An installed theme extension: what it is, its palettes and its file-icon themes, each
+/// with its label (an icon theme by the path of its mapping file).
 pub struct Installed {
     pub item: Item,
     pub themes: Vec<(String, Palette)>,
+    pub icons: Vec<(String, PathBuf)>,
 }
 
 /// Every theme installed from Open VSX.
@@ -241,11 +245,19 @@ fn read_installed(path: &Path) -> Option<Installed> {
         id,
     };
     let themes = v["themes"]
-        .as_array()?
-        .iter()
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(|t| Some((t["label"].as_str()?.to_string(), Palette::from_json(&t["palette"])?)))
         .collect();
-    Some(Installed { item, themes })
+    let base = dir().join(&item.id);
+    let icons = v["icons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| Some((t["label"].as_str()?.to_string(), base.join(t["path"].as_str()?))))
+        .collect();
+    Some(Installed { item, themes, icons })
 }
 
 /// The palette chosen in settings: "namespace.name#label".
@@ -269,6 +281,11 @@ pub fn install(it: &Item) -> Result<String, String> {
         let pkg: Value = serde_json::from_str(&strip_jsonc(&std::fs::read_to_string(ext.join("package.json")).map_err(|e| e.to_string())?))
             .map_err(|e| format!("package.json: {e}"))?;
         let mut themes = vec![];
+        let mut icons = vec![];
+        for t in pkg.pointer("/contributes/iconThemes").and_then(Value::as_array).into_iter().flatten() {
+            let (Some(label), Some(path)) = (t["label"].as_str().or(t["id"].as_str()), t["path"].as_str()) else { continue };
+            icons.push(json!({ "label": label, "path": path.trim_start_matches("./") }));
+        }
         for t in pkg.pointer("/contributes/themes").and_then(Value::as_array).into_iter().flatten() {
             let (Some(label), Some(path)) = (t["label"].as_str().or(t["id"].as_str()), t["path"].as_str()) else { continue };
             let light = match t["uiTheme"].as_str() {
@@ -280,15 +297,22 @@ pub fn install(it: &Item) -> Result<String, String> {
                 themes.push(json!({ "label": label, "palette": Palette::from_vscode(&v, light).to_json() }));
             }
         }
-        if themes.is_empty() {
-            return Err("it has no colour theme KI can read".to_string());
+        if themes.is_empty() && icons.is_empty() {
+            return Err("it has no colour or file-icon theme KI can use".to_string());
         }
-        let first = themes[0]["label"].as_str().unwrap_or("").to_string();
+        let first = themes.first().or(icons.first()).and_then(|t| t["label"].as_str()).unwrap_or("").to_string();
         let doc = json!({
             "id": it.id, "name": it.name, "publisher": it.publisher, "about": it.about, "version": it.version,
-            "downloads": it.downloads, "rating": it.rating, "verified": it.verified, "download": it.download, "themes": themes,
+            "downloads": it.downloads, "rating": it.rating, "verified": it.verified, "download": it.download,
+            "themes": themes, "icons": icons,
         });
         std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+        if !icons.is_empty() {
+            // An icon theme's pictures stay where its mapping points.
+            let keep = dir().join(&it.id);
+            let _ = std::fs::remove_dir_all(&keep);
+            std::fs::rename(&ext, &keep).map_err(|e| format!("could not keep its icons: {e}"))?;
+        }
         std::fs::write(dir().join(format!("{}.json", it.id)), serde_json::to_string_pretty(&doc).unwrap()).map_err(|e| e.to_string())?;
         Ok(first)
     })();
@@ -319,7 +343,98 @@ fn load_theme(path: &Path, depth: u32) -> Option<Value> {
 
 pub fn uninstall(id: &str) -> Result<(), String> {
     let _ = std::fs::remove_file(icon_path(id));
+    let _ = std::fs::remove_dir_all(dir().join(id));
     std::fs::remove_file(dir().join(format!("{id}.json"))).map_err(|e| e.to_string())
+}
+
+// ---------- file-icon themes ----------
+
+/// A VS Code file-icon theme, read: pictures by file name, extension, language and folder.
+#[derive(Default)]
+pub struct IconTheme {
+    file: Option<PathBuf>,
+    folder: Option<PathBuf>,
+    folder_open: Option<PathBuf>,
+    names: HashMap<String, PathBuf>,
+    exts: HashMap<String, PathBuf>,
+    langs: HashMap<String, PathBuf>,
+    folders: HashMap<String, PathBuf>,
+    folders_open: HashMap<String, PathBuf>,
+}
+
+static ICONS: RwLock<Option<IconTheme>> = RwLock::new(None);
+
+impl IconTheme {
+    /// Reads the mapping at `path`; dark themes use it as is (light variants are not read).
+    pub fn load(path: &Path) -> Option<IconTheme> {
+        let v: Value = serde_json::from_str(&strip_jsonc(&std::fs::read_to_string(path).ok()?)).ok()?;
+        let base = path.parent()?;
+        let defs = v["iconDefinitions"].as_object()?;
+        let pic = |id: &Value| -> Option<PathBuf> {
+            let p = defs.get(id.as_str()?)?["iconPath"].as_str()?;
+            let f = base.join(p);
+            f.is_file().then_some(f)
+        };
+        let map = |k: &str| -> HashMap<String, PathBuf> {
+            v[k].as_object().into_iter().flatten().filter_map(|(n, id)| Some((n.to_lowercase(), pic(id)?))).collect()
+        };
+        Some(IconTheme {
+            file: pic(&v["file"]),
+            folder: pic(&v["folder"]),
+            folder_open: pic(&v["folderExpanded"]).or_else(|| pic(&v["folder"])),
+            names: map("fileNames"),
+            exts: map("fileExtensions"),
+            langs: map("languageIds"),
+            folders: map("folderNames"),
+            folders_open: map("folderNamesExpanded"),
+        })
+    }
+
+    /// The picture for a file: its whole name, then its longest extension ("d.ts" before
+    /// "ts"), then its language, then the theme's plain file.
+    pub fn file(&self, name: &str) -> Option<PathBuf> {
+        let lower = name.to_lowercase();
+        if let Some(p) = self.names.get(&lower) {
+            return Some(p.clone());
+        }
+        let mut rest = lower.as_str();
+        while let Some(i) = rest.find('.') {
+            rest = &rest[i + 1..];
+            if let Some(p) = self.exts.get(rest) {
+                return Some(p.clone());
+            }
+        }
+        let lang = crate::servers::language_id(Path::new(&lower));
+        self.langs.get(&lang).cloned().or_else(|| self.file.clone())
+    }
+
+    pub fn folder(&self, name: &str, open: bool) -> Option<PathBuf> {
+        let lower = name.to_lowercase();
+        if open {
+            self.folders_open.get(&lower).or(self.folders.get(&lower)).or(self.folder_open.as_ref()).cloned()
+        } else {
+            self.folders.get(&lower).or(self.folder.as_ref()).cloned()
+        }
+    }
+}
+
+/// Puts the icon theme chosen in settings ("namespace.name#label") on; "" for KI's own.
+pub fn set_icon_theme(choice: &str) {
+    let theme = choice.split_once('#').and_then(|(id, label)| {
+        let ins = read_installed(&dir().join(format!("{id}.json")))?;
+        let path = ins.icons.into_iter().find(|t| t.0 == label)?.1;
+        IconTheme::load(&path)
+    });
+    *ICONS.write().unwrap() = theme;
+}
+
+/// The icon theme's picture for a file, if one is on.
+pub fn file_icon(name: &str) -> Option<PathBuf> {
+    ICONS.read().unwrap().as_ref()?.file(name)
+}
+
+pub fn folder_icon(name: &str, open: bool) -> Option<PathBuf> {
+    ICONS.read().unwrap().as_ref()?.folder(name, open)
 }
 
 /// 484347 as "484K".
@@ -334,6 +449,38 @@ pub fn count(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_themes_map_names() {
+        let d = std::env::temp_dir().join(format!("ki-icons-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("icons")).unwrap();
+        for f in ["file", "rust", "ts", "dts", "cargo", "src", "src-open", "folder"] {
+            std::fs::write(d.join("icons").join(format!("{f}.svg")), "<svg/>").unwrap();
+        }
+        let map = r#"{
+            // comments are allowed
+            "iconDefinitions": {
+                "_file": {"iconPath": "./icons/file.svg"}, "_rust": {"iconPath": "./icons/rust.svg"},
+                "_ts": {"iconPath": "./icons/ts.svg"}, "_dts": {"iconPath": "./icons/dts.svg"},
+                "_cargo": {"iconPath": "./icons/cargo.svg"}, "_src": {"iconPath": "./icons/src.svg"},
+                "_src_open": {"iconPath": "./icons/src-open.svg"}, "_folder": {"iconPath": "./icons/folder.svg"},
+            },
+            "file": "_file", "folder": "_folder",
+            "fileExtensions": {"ts": "_ts", "d.ts": "_dts"}, "fileNames": {"cargo.toml": "_cargo"},
+            "languageIds": {"rust": "_rust"}, "folderNames": {"src": "_src"}, "folderNamesExpanded": {"src": "_src_open"},
+        }"#;
+        std::fs::write(d.join("theme.json"), map).unwrap();
+        let t = IconTheme::load(&d.join("theme.json")).unwrap();
+        let name = |p: Option<PathBuf>| p.unwrap().file_stem().unwrap().to_string_lossy().into_owned();
+        assert_eq!(name(t.file("Cargo.toml")), "cargo");
+        assert_eq!(name(t.file("index.d.ts")), "dts");
+        assert_eq!(name(t.file("a.ts")), "ts");
+        assert_eq!(name(t.file("main.rs")), "rust");
+        assert_eq!(name(t.file("notes.txt")), "file");
+        assert_eq!(name(t.folder("src", true)), "src-open");
+        assert_eq!(name(t.folder("docs", false)), "folder");
+        std::fs::remove_dir_all(&d).ok();
+    }
 
     #[test]
     fn readme_turns_plain() {
@@ -353,14 +500,21 @@ mod net {
         let tmp = std::env::temp_dir().join(format!("ki-vsx-test-{}", std::process::id()));
         // SAFETY: the only test touching the environment, run on its own.
         unsafe { std::env::set_var("APPDATA", &tmp) };
-        for q in ["dracula", "one dark pro", "github theme", "catppuccin"] {
+        for q in ["dracula", "one dark pro", "nord", "catppuccin"] {
             let hits = super::search(q).unwrap();
             let it = &hits[0];
             let label = super::install(it).unwrap_or_else(|e| panic!("{}: {e}", it.id));
             let p = super::palette_for(&format!("{}#{label}", it.id)).unwrap();
             println!("{q}: {} '{label}' icon={} {:?}", it.id, it.icon.is_some(), p.swatch());
         }
-        assert_eq!(super::installed().len(), 4);
+        let hits = super::search("material icon theme").unwrap();
+        let it = hits.iter().find(|h| h.id == "PKief.material-icon-theme").expect("material icon theme found");
+        let label = super::install(it).unwrap();
+        super::set_icon_theme(&format!("{}#{label}", it.id));
+        let rs = super::file_icon("main.rs").expect("an icon for .rs");
+        println!("material '{label}': main.rs -> {}", rs.display());
+        assert!(super::folder_icon("src", true).is_some());
+        assert_eq!(super::installed().len(), 5);
         let d = super::details(&super::installed()[0].item.id).unwrap();
         println!("{:?}", d);
         std::fs::remove_dir_all(&tmp).ok();
