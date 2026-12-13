@@ -945,6 +945,8 @@ struct DragTab(usize, SharedString);
 
 /// One editor pane of a split.
 struct Pane {
+    /// The editor group: tabs whose `group` is this belong to the pane.
+    id: u32,
     tab: usize,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     wrap: Wrap,
@@ -1106,6 +1108,8 @@ fn is_image(p: &Path) -> bool {
 struct Tab {
     title: SharedString,
     doc: Doc,
+    /// The editor group (pane id) the tab lives in while the editor is split.
+    group: u32,
     scroll: UniformListScrollHandle,
     /// How far the code is scrolled sideways.
     hscroll: Pixels,
@@ -2621,9 +2625,11 @@ impl Ki {
     }
 
     fn push_tab(&mut self, title: SharedString, doc: Doc) {
+        let group = self.panes.get(self.focus_at).map_or(0, |p| p.id);
         self.tabs.push(Tab {
             title,
             doc,
+            group,
             scroll: UniformListScrollHandle::new(),
             hscroll: px(0.),
         });
@@ -2632,6 +2638,35 @@ impl Ki {
 
     fn close(&mut self, i: usize) {
         let was_active = self.active == Some(i);
+        // Split: the pane showing it moves to the nearest other tab of its own group.
+        let g = self.tabs[i].group;
+        let repl = (0..self.tabs.len())
+            .filter(|&k| k != i && self.tabs[k].group == g)
+            .min_by_key(|k| k.abs_diff(i));
+        if self.panes.len() > 1 && repl.is_some() {
+            let r = repl.unwrap_or(i);
+            if was_active {
+                self.active = Some(r);
+            } else {
+                let f = self.focus_at;
+                for (k, p) in self.panes.iter_mut().enumerate() {
+                    if k != f && p.tab == i {
+                        p.tab = r;
+                    }
+                }
+            }
+            self.tabs.remove(i);
+            for p in &mut self.panes {
+                if p.tab > i && p.tab != usize::MAX {
+                    p.tab -= 1;
+                }
+            }
+            if let Some(a) = self.active.filter(|&a| a > i) {
+                self.active = Some(a - 1);
+            }
+            self.panes_fix();
+            return;
+        }
         if was_active && self.panes.len() > 1 {
             // The pane goes with its file; the next pane takes the focus.
             let f = self.focus_at;
@@ -2687,28 +2722,36 @@ impl Ki {
     /// Opens tab `t` (or another open file) in a new pane right of the focused one.
     fn split_right(&mut self, t: Option<usize>) {
         let Some(a) = self.active else { return };
-        let shown: Vec<usize> = self.pane_tabs();
-        let unused = |skip: usize| (0..self.tabs.len()).filter(|i| !shown.contains(i) && *i != skip).min_by_key(|i| i.abs_diff(a));
-        let (stay, new) = match t {
-            Some(t) if t != a && !shown.contains(&t) => (a, t),
-            Some(t) if shown.contains(&t) && t != a => return self.focus_pane(t),
-            _ => match unused(a) {
-                // The focused file moves right; the nearest other file stays in its place.
-                Some(u) => (u, a),
-                None => {
-                    self.status = Some("Open another file to split the editor".into());
-                    return;
-                }
-            },
+        let new = t.unwrap_or(a);
+        if self.panes.is_empty() {
+            for tab in &mut self.tabs {
+                tab.group = 0;
+            }
+        }
+        let g = self.panes.get(self.focus_at).map_or(0, |p| p.id);
+        if self.tabs[new].group != g {
+            // Already in another pane: go there.
+            return self.show_tab(new);
+        }
+        // The file moves into the new pane; this pane keeps another of its tabs.
+        let stay = if new != a {
+            Some(a)
+        } else {
+            (0..self.tabs.len()).filter(|&k| k != new && self.tabs[k].group == g).min_by_key(|k| k.abs_diff(new))
+        };
+        let Some(stay) = stay else {
+            self.status = Some("Open another file to split the editor".into());
+            return;
         };
         if self.panes.is_empty() {
-            self.panes.push(Pane { tab: a, bounds: Rc::default(), wrap: Wrap::default() });
+            self.panes.push(Pane { id: 0, tab: a, bounds: Rc::default(), wrap: Wrap::default() });
             self.focus_at = 0;
         }
-        // The focused pane shows `stay`, the new one (focused next) shows `new`.
+        let id = self.panes.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+        self.tabs[new].group = id;
         self.active = Some(stay);
         let at = self.focus_at + 1;
-        self.panes.insert(at, Pane { tab: new, bounds: Rc::default(), wrap: Wrap::default() });
+        self.panes.insert(at, Pane { id, tab: new, bounds: Rc::default(), wrap: Wrap::default() });
         self.focus_pane(new);
     }
 
@@ -2825,8 +2868,18 @@ impl Ki {
 
     /// Moves the focus to the editor pane showing `ti`, if one does.
     fn focus_pane(&mut self, ti: usize) {
-        let Some(j) = self.other_pane(ti) else { return };
+        if let Some(j) = self.other_pane(ti) {
+            self.focus_pane_at(j);
+        }
+    }
+
+    /// Moves the focus to pane `j`.
+    fn focus_pane_at(&mut self, j: usize) {
         let f = self.focus_at;
+        if j == f || j >= self.panes.len() {
+            return;
+        }
+        let ti = self.panes[j].tab;
         // The focused pane's state goes back to its slot; the new one's comes out.
         self.panes[f].tab = self.active.unwrap_or(usize::MAX);
         self.panes[f].bounds.set(self.code_bounds.get());
@@ -2841,11 +2894,12 @@ impl Ki {
 
     /// Shows tab `i` in the focused pane (or focuses the pane already showing it).
     fn show_tab(&mut self, i: usize) {
-        if self.other_pane(i).is_some() {
-            self.focus_pane(i);
-        } else {
-            self.active = Some(i);
+        // A tab shows in its own group's pane.
+        let g = self.tabs[i].group;
+        if let Some(j) = self.panes.iter().position(|p| p.id == g) {
+            self.focus_pane_at(j);
         }
+        self.active = Some(i);
     }
 
     /// Opens (or refreshes) the side-by-side changes of `rel` since the last commit.
@@ -5976,11 +6030,7 @@ impl Ki {
         if let Popover::Menu { menu, sel } = self.popover {
             let n = MENUS.len();
             let to = |menu, sel| Popover::Menu { menu, sel };
-            let wide = self.menubar_wide();
             match (key, sel) {
-                ("right", _) if wide => self.open_menu((menu + 1) % n),
-                ("left", _) if wide => self.open_menu((menu + n - 1) % n),
-                ("down", None) if wide => self.open_menu(menu),
                 ("down", None) => self.popover = to((menu + 1) % n, None),
                 ("up", None) => self.popover = to((menu + n - 1) % n, None),
                 ("right" | "enter" | "space", None) => self.open_menu(menu),
@@ -6597,6 +6647,7 @@ impl Ki {
                     .flex_none()
                     .items_center()
                     .gap(u(2.))
+                    .child(self.menu_button(cx))
                     .child(
                         bar_button("toggle-sidebar", "panel-left")
                             .tooltip(tip("Hide sidebar", self.keys(Cmd::ToggleSidebar)))
@@ -6643,6 +6694,31 @@ impl Ki {
     }
 
     /// Under the dock: the branch and what git has to say about it.
+    /// The remote button: lists the Remote commands; inside a remote it names it.
+    fn remote_chip(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let label = remote::label(&self.root);
+        let on = label.is_some();
+        div()
+            .id("status-remote")
+            .h(u(STATUS_H - 6.))
+            .px(u(6.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(u(5.))
+            .rounded(u(R_ROW))
+            .cursor_pointer()
+            .when(on, |d| d.bg(rgba(ACCENT_SOFT)).text_color(rgba(FOCUS)))
+            .hover(|s| s.bg(rgba(ACCENT_LINE)).text_color(rgba(TEXT_STRONG)))
+            .child(icon_sized("remote", if on { FOCUS } else { TEXT_2 }, 13.))
+            .children(label)
+            .tooltip(tip("Open a remote: WSL, SSH, dev container, codespace, or clone a repository", None))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_quick_open(">Remote: ");
+                cx.notify();
+            }))
+    }
+
     fn git_footer(&self, cx: &mut Context<Self>) -> Div {
         let changes = self.git.changes.len();
         div()
@@ -6654,6 +6730,7 @@ impl Ki {
             .px(u(6.))
             .text_size(u(TINY_SIZE))
             .text_color(rgba(TEXT_3))
+            .child(self.remote_chip(cx))
             .when_some(self.branch.clone(), |d, b| {
                 d.child(
                     div()
@@ -7453,13 +7530,8 @@ impl Ki {
             .gap(u(6.))
             .pl(u(8.))
             .pr(u(6.))
-            .child(if self.menubar_wide() {
-                self.menu_bar(cx)
-            } else {
-                self.menu_button(cx)
-            })
             .when(!self.show_sidebar, |d| {
-                d.child(
+                d.child(self.menu_button(cx)).child(
                     bar_button("show-sidebar", "panel-left")
                         .tooltip(tip("Show sidebar", self.keys(Cmd::ToggleSidebar)))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -8570,7 +8642,7 @@ impl Ki {
     /// Opens an extension's page in a tab (or goes to it).
     fn open_ext(&mut self, ext: Ext) {
         if let Some(i) = self.tabs.iter().position(|t| matches!(t.doc, Doc::Extension(e) if e == ext)) {
-            self.active = Some(i);
+            self.show_tab(i);
             return;
         }
         let name = self.ext_row_of(ext).map_or_else(String::new, |r| r.name);
@@ -8992,85 +9064,6 @@ impl Ki {
         self.win_w * 100. / zoom() as f32 - side - agent - 16.
     }
 
-    /// Room for the menu names in the top bar; narrower windows get ☰ instead.
-    fn menubar_wide(&self) -> bool {
-        self.column_w() >= 760.
-    }
-
-    /// File Edit Selection View Go Run Terminal Help, like VS Code: click a name to
-    /// open its menu, then hover the others to switch.
-    fn menu_bar(&self, cx: &mut Context<Self>) -> Div {
-        let open = match self.popover {
-            Popover::Menu { menu, sel } => Some((menu, sel)),
-            _ => None,
-        };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .mr(u(6.))
-            .children(MENUS.iter().enumerate().map(|(i, (name, items))| {
-                let on = open.is_some_and(|(m, _)| m == i);
-                let sel = open.and_then(|(_, s)| s);
-                div()
-                    .relative()
-                    .flex_none()
-                    .child(
-                        div()
-                            .id(ElementId::NamedInteger("menubar".into(), i as u64))
-                            .h(u(BAR_BUTTON))
-                            .px(u(8.))
-                            .flex()
-                            .items_center()
-                            .rounded(u(R_ROW))
-                            .text_size(u(SMALL_SIZE))
-                            .whitespace_nowrap()
-                            .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
-                            .hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT_STRONG)))
-                            .when(on, |d| d.bg(rgba(SELECT)))
-                            .child(*name)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    if on {
-                                        this.popover = Popover::None;
-                                    } else {
-                                        this.open_menu(i);
-                                    }
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            )
-                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                if *hovered
-                                    && matches!(this.popover, Popover::Menu { menu, .. } if menu != i)
-                                {
-                                    this.open_menu(i);
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .when(on, |d| {
-                        d.child(
-                            div().absolute().top(u(BAR_BUTTON + 4.)).left_0().child(deferred(
-                                anchored().snap_to_window().child(
-                                    div()
-                                        .id("menubar-card")
-                                        .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
-                                            // A click on another name is handled by that name.
-                                            if matches!(this.popover, Popover::Menu { menu, .. } if menu == i) {
-                                                this.popover = Popover::None;
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(self.menu_card(items, sel, cx)),
-                                ),
-                            )),
-                        )
-                    })
-            }))
-    }
-
     /// ☰: the menus, opened below the button.
     fn menu_button(&self, cx: &mut Context<Self>) -> Div {
         let menu = match self.popover {
@@ -9314,17 +9307,26 @@ impl Ki {
             }))
     }
 
-    fn tabs_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The tabs of pane `k` (all tabs when the editor is not split).
+    fn tabs_row(&self, k: Option<usize>, cx: &mut Context<Self>) -> impl IntoElement {
         let close_keys = self.keys(Cmd::CloseTab);
-        let handle = self.sh("tabs");
-        if self.tabs_seen.replace(self.active) != self.active {
-            if let Some(i) = self.active {
-                handle.scroll_to_item(i);
+        const KEYS: [&str; 6] = ["tabs", "tabs1", "tabs2", "tabs3", "tabs4", "tabs5"];
+        let handle = self.sh(KEYS[k.unwrap_or(0).min(5)]);
+        let group = k.and_then(|k| self.panes.get(k)).map(|p| p.id);
+        let focused = k.is_none_or(|k| k == self.focus_at);
+        let shown = match k {
+            Some(k) if !focused => Some(self.panes[k].tab),
+            _ => self.active,
+        };
+        let list: Vec<usize> = (0..self.tabs.len()).filter(|&i| group.is_none_or(|g| self.tabs[i].group == g)).collect();
+        if k.is_none() && self.tabs_seen.replace(self.active) != self.active {
+            if let Some(pos) = self.active.and_then(|a| list.iter().position(|&i| i == a)) {
+                handle.scroll_to_item(pos);
             }
         }
         let wheel = handle.clone();
         div()
-            .id("tabs-row")
+            .id(("tabs-row", k.unwrap_or(99)))
             .flex()
             .w_full()
             .whitespace_nowrap()
@@ -9345,8 +9347,9 @@ impl Ki {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .children(self.tabs.iter().enumerate().map(|(i, t)| {
-                let on = self.active == Some(i);
+            .children(list.into_iter().map(|i| {
+                let t = &self.tabs[i];
+                let on = shown == Some(i);
                 let dirty = t.dirty();
                 div()
                     .id(ElementId::NamedInteger("tab".into(), i as u64))
@@ -9360,10 +9363,9 @@ impl Ki {
                     .pr(u(6.))
                     .rounded(u(R_ROW))
                     .cursor_pointer()
-                    .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
+                    .text_color(rgba(if on && focused { TEXT_STRONG } else { TEXT_2 }))
                     .hover(|s| s.bg(rgba(ACCENT_HOVER)))
-                    .when(on, |d| d.bg(rgba(RAISED)))
-                    .when(self.other_pane(i).is_some(), |d| d.bg(rgba(HOVER)))
+                    .when(on, |d| d.bg(rgba(if focused { RAISED } else { HOVER })))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -11712,8 +11714,12 @@ impl Ki {
             .children(states.into_iter().map(|(p, found, signed)| {
                 let key = format!("agents.{}.model", p.id());
                 let model = self.settings.text(&key).to_string();
+                // Codex can come from its desktop app rather than a CLI install: say so.
+                let app = p.find().is_some_and(|f| f.components().any(|c| c.as_os_str() == "OpenAI"));
                 let (state, color) = match (found, signed) {
+                    (true, true) if app => ("Signed in · through the Codex app", GIT_ADDED),
                     (true, true) => ("Signed in", GIT_ADDED),
+                    (true, false) if app => ("Found in the Codex app · not signed in", TEXT_3),
                     (true, false) => ("Installed · not signed in", TEXT_3),
                     _ => ("Not installed", TEXT_3),
                 };
@@ -11812,6 +11818,7 @@ impl Ki {
                         (true, true) => match p.logout() {
                             Some(out) => pill_button(("agent-get", p as usize), "Sign out", false)
                                 .h(u(28.))
+                                .when(app, |d| d.tooltip(tip("Signs out of Codex everywhere, the Codex app too", None)))
                                 .cursor_pointer()
                                 .text_color(rgba(TEXT_2))
                                 .hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT)))
@@ -11841,29 +11848,7 @@ impl Ki {
             .px(u(8.))
             .text_size(u(TINY_SIZE))
             .text_color(rgba(TEXT_3))
-            .child({
-                let label = remote::label(&self.root);
-                let on = label.is_some();
-                div()
-                    .id("status-remote")
-                    .h(u(STATUS_H - 4.))
-                    .px(u(6.))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(u(5.))
-                    .rounded(u(R_ROW))
-                    .cursor_pointer()
-                    .when(on, |d| d.bg(rgba(ACCENT_SOFT)).text_color(rgba(FOCUS)))
-                    .hover(|s| s.bg(rgba(ACCENT_LINE)).text_color(rgba(TEXT_STRONG)))
-                    .child(icon_sized("remote", if on { FOCUS } else { TEXT_3 }, 13.))
-                    .children(label)
-                    .tooltip(tip("Open a remote: WSL, SSH, dev container, codespace, or clone a repository", None))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_quick_open(">Remote: ");
-                        cx.notify();
-                    }))
-            })
+            .when(!self.show_sidebar, |d| d.child(self.remote_chip(cx)))
             .when_some(
                 self.branch.clone().filter(|_| !self.show_sidebar),
                 |d, b| d.child(item().child(icon_sized("git-branch", TEXT_3, 14.)).child(b)),
@@ -11919,7 +11904,15 @@ impl Ki {
                 .flex()
                 .children(tabs.into_iter().enumerate().flat_map(|(k, t)| {
                     let line = (k > 0).then(|| div().w(px(1.)).flex_none().bg(rgba(LINE)).into_any_element());
-                    line.into_iter().chain([self.pane(t, cx)])
+                    let col = div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(self.tabs_bar(Some(k), cx))
+                        .child(self.pane(t, cx))
+                        .into_any_element();
+                    line.into_iter().chain([col])
                 }))
                 .into_any_element(),
             Some(a) => self.pane(a, cx),
@@ -11984,14 +11977,19 @@ impl Ki {
             .bg(rgba(CARD))
             .border_1()
             .border_color(rgba(LINE))
-            .when(!self.tabs.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_start()
-                        .child(div().flex_1().min_w_0().child(self.tabs_row(cx)))
-                        .child(
+            .when(!self.tabs.is_empty() && self.panes.is_empty(), |d| d.child(self.tabs_bar(None, cx)))
+            .child(body)
+    }
+
+    /// A pane's tabs with the split and close-all buttons at the right.
+    fn tabs_bar(&self, k: Option<usize>, cx: &mut Context<Self>) -> Div {
+        let n = k.unwrap_or(0) as u64;
+        div()
+            .flex()
+            .flex_none()
+            .items_start()
+            .child(div().flex_1().min_w_0().child(self.tabs_row(k, cx)))
+            .child(
                             div()
                                 .flex()
                                 .flex_none()
@@ -12001,25 +11999,25 @@ impl Ki {
                                 .pr(u(8.))
                                 .h(u(TAB_H + 8.))
                                 .child(
-                                    icon_button("tabs-split", "split")
+                                    icon_button(ElementId::NamedInteger("tabs-split".into(), n), "split")
                                         .tooltip(tip("Split editor right", self.keys(Cmd::SplitEditor)))
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(k) = k {
+                                                this.focus_pane_at(k);
+                                            }
                                             this.run(Cmd::SplitEditor, window, cx);
                                             cx.notify();
                                         })),
                                 )
                                 .child(
-                                    icon_button("tabs-close-all", "close-all")
+                                    icon_button(ElementId::NamedInteger("tabs-close-all".into(), n), "close-all")
                                         .tooltip(tip("Close all tabs", self.keys(Cmd::CloseAll)))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.run(Cmd::CloseAll, window, cx);
                                             cx.notify();
                                         })),
                                 ),
-                        ),
-                )
-            })
-            .child(body)
+            )
     }
 
     // ---------- popover layers ----------
