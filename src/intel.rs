@@ -1112,17 +1112,12 @@ impl Ki {
         let Some(Tab { doc: Doc::File { buf, .. }, .. }) = self.tabs.iter_mut().find(|t| t.path().is_some_and(|q| lsp::same_file(q, path))) else {
             return;
         };
-        let before = buf.lines.len();
-        let above = edits.iter().all(|e| e.1.0 < buf.cur.row);
-        let text = lsp::apply_edits(&buf.text_lf(), edits);
+        let old = buf.text_lf();
+        let (cur, anchor) = (buf.cur, buf.anchor);
+        let text = lsp::apply_edits(&old, edits);
         buf.set_text(&text);
-        if above {
-            let d = buf.lines.len() as isize - before as isize;
-            let shift = |p: Pos| Pos::new((p.row as isize + d).max(0) as usize, p.col);
-            let (c, a) = (shift(buf.cur), shift(buf.anchor));
-            buf.cur = buf.clamp(c);
-            buf.anchor = buf.clamp(a);
-        }
+        buf.cur = buf.clamp(moved_by_edits(&old, &text, edits, cur));
+        buf.anchor = buf.clamp(moved_by_edits(&old, &text, edits, anchor));
         self.status = Some("Added the import".into());
     }
 
@@ -1199,8 +1194,12 @@ impl Ki {
                 ..
             }) = tab
             {
-                let text = lsp::apply_edits(&buf.text_lf(), edits);
+                let old = buf.text_lf();
+                let (cur, anchor) = (buf.cur, buf.anchor);
+                let text = lsp::apply_edits(&old, edits);
                 buf.set_text(&text);
+                buf.cur = buf.clamp(moved_by_edits(&old, &text, edits, cur));
+                buf.anchor = buf.clamp(moved_by_edits(&old, &text, edits, anchor));
             } else if let Ok(text) = std::fs::read_to_string(p) {
                 let _ = std::fs::write(p, lsp::apply_edits(&text, edits));
             }
@@ -1777,6 +1776,39 @@ impl Ki {
             .child("Rename symbol · Enter to rename everywhere, Esc to cancel")
             .child(self.text_field("rename", Field::Rename, "New name", cx))
     }
+}
+
+/// Where `p` (in `old`) ends up once `edits` made `new`: it moves by what the edits
+/// ending at or before it added or took away.
+fn moved_by_edits(old: &str, new: &str, edits: &lsp::Edits, p: Pos) -> Pos {
+    let lines: Vec<&str> = old.split('\n').collect();
+    let off = |row: usize, col: usize| -> usize {
+        lines.iter().take(row).map(|l| l.chars().count() + 1).sum::<usize>() + col
+    };
+    let off16 = |(l, c16): (usize, usize)| off(l, lines.get(l).map_or(0, |s| lsp::col_from16(s, c16)));
+    let at = off(p.row, p.col);
+    let d: isize = edits
+        .iter()
+        .filter(|e| off16(e.1) <= at)
+        .map(|e| e.2.chars().count() as isize - (off16(e.1) - off16(e.0)) as isize)
+        .sum();
+    let mut left = (at as isize + d).max(0) as usize;
+    for (row, l) in new.split('\n').enumerate() {
+        let n = l.chars().count();
+        if left <= n {
+            return Pos::new(row, left);
+        }
+        left -= n + 1;
+    }
+    p
+}
+
+#[test]
+fn cursor_follows_an_import_above_it() {
+    let old = "greetTheWorld\n";
+    let edits = vec![((0, 0), (0, 0), "import { g } from \"./u\";\n\n".to_string())];
+    let new = lsp::apply_edits(old, &edits);
+    assert_eq!(moved_by_edits(old, &new, &edits, Pos::new(0, 13)), Pos::new(2, 13));
 }
 
 /// The detail every tag suggestion carries; it also marks them.
