@@ -3534,6 +3534,10 @@ impl Ki {
 
     /// The first shortcut for a command, written out ("Ctrl Shift E").
     fn keys(&self, cmd: Cmd) -> Option<String> {
+        if let Cmd::Ext(i) = cmd {
+            let id = &self.exthost.commands.get(i as usize)?.0;
+            return self.exthost.keys.iter().rev().find(|k| &k.1 == id).map(|k| keymap::pretty(&k.0));
+        }
         self.keymap.get(cmd).first().map(|k| keymap::pretty(k))
     }
 
@@ -6407,6 +6411,14 @@ impl Ki {
                 .into(),
             );
             self.pending_chord = Some(seq);
+        } else if let Some(ran) = self.ext_key(&seq) {
+            // An extension's shortcut (KI's own win), or the first press of one of its chords.
+            if ran {
+                self.status = None;
+            } else {
+                self.status = Some(format!("{} pressed. Waiting for the next key…", keymap::pretty(&seq)).into());
+                self.pending_chord = Some(seq);
+            }
         } else if pending.is_some() {
             self.status = Some(format!("{} is not a shortcut", keymap::pretty(&seq)).into());
         } else {

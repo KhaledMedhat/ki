@@ -21,6 +21,12 @@ pub(crate) struct ExtHostUi {
     pub(crate) commands: Vec<(String, String)>,
     /// The extensions the host runs.
     exts: Vec<exthost::Ext>,
+    /// Their keyboard shortcuts: KI's stroke sequence ("ctrl-k ctrl-s"), command, `when`.
+    pub(crate) keys: Vec<(String, String, Option<String>)>,
+    /// Commands the extensions registered while running.
+    registered: HashSet<String>,
+    /// Context keys extensions set (`setContext`), read by `when` clauses.
+    context: HashMap<String, Value>,
     pub(crate) items: Vec<StatusItem>,
     pub(crate) notes: Vec<ExtNote>,
     /// Files the host has, as last sent.
@@ -130,6 +136,9 @@ impl Ki {
             };
             x.commands = exts.iter().flat_map(declared_commands).collect();
             x.exts = exts.clone();
+            x.keys = exts.iter().flat_map(declared_keys).collect();
+            x.registered.clear();
+            x.context.clear();
             if exts.is_empty() {
                 x.getting = None;
                 return true;
@@ -456,6 +465,19 @@ impl Ki {
                 }
                 self.ext_settings_changed(vec![key]);
             }
+            ("MainThreadCommands", "$registerCommand") => {
+                x.registered.insert(s(0));
+            }
+            ("MainThreadCommands", "$unregisterCommand") => {
+                x.registered.remove(&s(0));
+            }
+            ("MainThreadCommands", "$executeCommand") if matches!(s(0).as_str(), "setContext" | "_setContext") => {
+                let kv = args.get(1).and_then(Value::as_array);
+                if let Some(k) = kv.and_then(|a| a.first()).and_then(Value::as_str) {
+                    let v = kv.and_then(|a| a.get(1)).cloned().unwrap_or(Value::Null);
+                    x.context.insert(k.to_string(), v);
+                }
+            }
             ("MainThreadStatusBar", "$disposeEntry") => {
                 x.items.retain(|i| i.entry != s(0));
                 changed = true;
@@ -773,6 +795,85 @@ impl Ki {
         self.active_tab()
             .and_then(Tab::path)
             .is_some_and(|p| !self.ext_providers(f, p).is_empty())
+    }
+
+    /// An extension's shortcut for this press (or chord so far): Some(true) ran it,
+    /// Some(false) the press starts one of theirs; None: not theirs.
+    pub(crate) fn ext_key(&mut self, seq: &str) -> Option<bool> {
+        let x = &self.exthost;
+        x.host.as_ref()?;
+        let usable = |cmd: &str| {
+            x.registered.contains(cmd)
+                || x.exts.iter().any(|e| {
+                    e.manifest
+                        .pointer("/contributes/commands")
+                        .and_then(Value::as_array)
+                        .is_some_and(|c| c.iter().any(|c| c["command"] == cmd))
+                })
+        };
+        let hit = x
+            .keys
+            .iter()
+            .rev() // the last one declared wins, as in VS Code
+            .find(|(k, cmd, when)| k == seq && usable(cmd) && when.as_deref().is_none_or(|w| self.when_holds(w)))
+            .map(|k| k.1.clone());
+        if let Some(cmd) = hit {
+            self.ext_command(&cmd);
+            return Some(true);
+        }
+        let prefix = format!("{seq} ");
+        x.keys.iter().any(|k| k.0.starts_with(&prefix)).then_some(false)
+    }
+
+    /// A `when` clause (VS Code's context expression) against KI's state: `a && !b || c`,
+    /// `key == value`, `key != value`; keys KI does not know are false.
+    // ponytail: no parentheses, `=~`, `in` or `>`; such clauses come out false, so the
+    // shortcut stays off rather than taking a key it shouldn't.
+    fn when_holds(&self, when: &str) -> bool {
+        when.split("||").any(|any| {
+            any.split("&&").all(|t| {
+                let t = t.trim();
+                if t.contains('(') || t.contains("=~") || t.contains(" in ") || t.contains('>') || t.contains('<') {
+                    return false;
+                }
+                let truthy = |v: &Value| !matches!(v, Value::Null | Value::Bool(false)) && v != "" && v != 0;
+                let text = |v: &Value| match v {
+                    Value::String(s) => s.clone(),
+                    v => v.to_string(),
+                };
+                if let Some((k, v)) = t.split_once("!=") {
+                    return text(&self.when_value(k.trim())) != v.trim().trim_matches('\'');
+                }
+                if let Some((k, v)) = t.split_once("==") {
+                    return text(&self.when_value(k.trim())) == v.trim().trim_matches('\'');
+                }
+                match t.strip_prefix('!') {
+                    Some(k) => !truthy(&self.when_value(k.trim())),
+                    None => truthy(&self.when_value(t)),
+                }
+            })
+        })
+    }
+
+    /// One context key's value.
+    fn when_value(&self, key: &str) -> Value {
+        let path = self.active_tab().and_then(Tab::path);
+        let editor = self.popover == Popover::None && self.field.is_none() && !self.tree_focus && path.is_some();
+        match key {
+            "true" => json!(true),
+            "false" => json!(false),
+            "isWindows" => json!(cfg!(windows)),
+            "isLinux" => json!(cfg!(target_os = "linux")),
+            "isMac" => json!(cfg!(target_os = "macos")),
+            "editorTextFocus" | "editorFocus" | "textInputFocus" | "editorIsOpen" => json!(editor),
+            "editorReadonly" => json!(false),
+            "editorHasSelection" => json!(self.active_tab().and_then(Tab::buf).is_some_and(|b| b.cur != b.anchor)),
+            "editorLangId" | "resourceLangId" => json!(path.map(servers::language_id)),
+            "resourceExtname" => json!(path.and_then(|p| p.extension()).map(|e| format!(".{}", e.to_string_lossy()))),
+            "resourceFilename" => json!(path.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string())),
+            "resourceScheme" => json!(path.map(|_| "file")),
+            k => self.exthost.context.get(k).cloned().unwrap_or(Value::Null),
+        }
     }
 
     /// Tells the host the extensions' settings changed (`keys`; empty: all of them).
@@ -1151,6 +1252,52 @@ fn marker(m: &Value) -> lsp::Diag {
 }
 
 /// The commands an extension lists for the palette.
+/// An extension's keyboard shortcuts (the Windows one where it gives one) in KI's terms.
+fn declared_keys(e: &exthost::Ext) -> Vec<(String, String, Option<String>)> {
+    let os = if cfg!(windows) { "win" } else if cfg!(target_os = "macos") { "mac" } else { "linux" };
+    e.manifest
+        .pointer("/contributes/keybindings")
+        .and_then(|k| match k {
+            Value::Array(a) => Some(a.clone()),
+            v @ Value::Object(_) => Some(vec![v.clone()]),
+            _ => None,
+        })
+        .into_iter()
+        .flatten()
+        .filter_map(|k| {
+            let keys = k[os].as_str().or(k["key"].as_str())?;
+            let cmd = k["command"].as_str()?;
+            // "-cmd" takes a shortcut away in VS Code; nothing of KI's to take away.
+            (!cmd.starts_with('-')).then(|| (vs_keys(keys), cmd.to_string(), k["when"].as_str().map(String::from)))
+        })
+        .collect()
+}
+
+/// VS Code's "ctrl+shift+alt+k ctrl+s" as KI's "ctrl-alt-shift-k ctrl-s".
+fn vs_keys(s: &str) -> String {
+    s.to_lowercase()
+        .split_whitespace()
+        .map(|press| {
+            let parts: Vec<&str> = press.split('+').collect();
+            let (mods, key) = parts.split_at(parts.len() - 1);
+            let has = |m: &[&str]| mods.iter().any(|x| m.contains(x));
+            let mut out = String::new();
+            for (on, p) in [
+                (has(&["ctrl"]), "ctrl-"),
+                (has(&["alt"]), "alt-"),
+                (has(&["shift"]), "shift-"),
+                (has(&["cmd", "meta", "win"]), "win-"),
+            ] {
+                if on {
+                    out += p;
+                }
+            }
+            out + key[0]
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn declared_commands(e: &exthost::Ext) -> Vec<(String, String)> {
     let hidden: Vec<&str> = e
         .manifest
@@ -1202,5 +1349,7 @@ mod tests {
         assert!(selects(&sel, "css"));
         assert!(!selects(&sel, "markdown"));
         assert!(selects(&json!([{ "pattern": "**" }]), "markdown"));
+        assert_eq!(vs_keys("Ctrl+Shift+Alt+K Ctrl+S"), "ctrl-alt-shift-k ctrl-s");
+        assert_eq!(vs_keys("cmd+enter"), "win-enter");
     }
 }
