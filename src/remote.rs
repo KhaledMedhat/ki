@@ -15,6 +15,8 @@ pub enum Pick {
     /// An extension's quick pick and input box (`ExtHostUi::asking` has the rest).
     ExtPick,
     ExtInput,
+    /// Reopen editor with: KI's text editor or an extension's.
+    OpenWith,
 }
 
 impl Pick {
@@ -26,6 +28,7 @@ impl Pick {
             Pick::Codespace => "Pick a codespace",
             Pick::ExtPick => "Pick one",
             Pick::ExtInput => "Type a value, then press Enter",
+            Pick::OpenWith => "Reopen the file with",
         }
     }
 

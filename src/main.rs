@@ -2826,18 +2826,20 @@ impl Ki {
             return;
         }
         let s = session::Session {
-            tabs: self
-                .tabs
-                .iter()
-                .filter_map(|t| {
-                    let (p, b) = (t.path()?, t.buf()?);
-                    Some((p.to_path_buf(), b.cur.row, b.cur.col))
+            tabs: (0..self.tabs.len())
+                .filter_map(|i| {
+                    let t = &self.tabs[i];
+                    match (t.path(), t.buf()) {
+                        (Some(p), Some(b)) => Some((p.to_path_buf(), b.cur.row, b.cur.col)),
+                        // A file in an extension's editor that keeps its own document.
+                        _ => self.ext_custom_doc(i).map(|p| (p, 0, 0)),
+                    }
                 })
                 .collect(),
             active: self.active.and_then(|a| {
                 // index among file tabs only (Settings isn't saved)
-                (self.tabs.get(a)?.path().is_some())
-                    .then(|| self.tabs[..a].iter().filter(|t| t.path().is_some()).count())
+                let file = |i: usize| self.tabs[i].path().is_some() || self.ext_custom_doc(i).is_some();
+                (a < self.tabs.len() && file(a)).then(|| (0..a).filter(|&i| file(i)).count())
             }),
             sidebar: self.show_sidebar,
             folders: self.folders.clone(),
@@ -3425,7 +3427,7 @@ impl Ki {
     /// One editor pane: the code (or a stand-in for a tab only the focused pane draws).
     fn pane(&self, ti: usize, cx: &mut Context<Self>) -> AnyElement {
         let body = match &self.tabs[ti].doc {
-            Doc::File { .. } => self.code_view(ti, cx),
+            Doc::File { .. } => self.ext_custom_body(ti).unwrap_or_else(|| self.code_view(ti, cx)),
             Doc::Diff { .. } => self.diff_view(ti, cx),
             Doc::Extension(e) => self.ext_page(*e, cx),
             Doc::Web { url, .. } if url.starts_with("kiwv:") => self.ext_web_tab(&url["kiwv:".len()..]),
@@ -3565,6 +3567,9 @@ impl Ki {
 
     /// Saves tab `i`, then formats it (and saves again) if Format on save is on.
     fn save_tab(&mut self, i: usize) -> bool {
+        if self.ext_custom_save(i) {
+            return true;
+        }
         let ok = self.write_tab(i);
         if ok
             && self.settings.on(settings::Key::FormatOnSave)
@@ -3620,7 +3625,7 @@ impl Ki {
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let dirty: Vec<usize> = (0..self.tabs.len())
-            .filter(|&i| only.is_none_or(|o| o == i) && self.tabs[i].dirty())
+            .filter(|&i| only.is_none_or(|o| o == i) && (self.tabs[i].dirty() || self.ext_tab_dirty(i)))
             .collect();
         if dirty.is_empty() {
             return then(self, window, cx);
@@ -3968,9 +3973,14 @@ impl Ki {
             }
             Cmd::SaveAll => {
                 for i in 0..self.tabs.len() {
-                    if self.tabs[i].dirty() {
+                    if self.tabs[i].dirty() || self.ext_tab_dirty(i) {
                         self.save_tab(i);
                     }
+                }
+            }
+            Cmd::ReopenWith => {
+                if let Some(v) = self.ext_reopen_choices() {
+                    self.open_pick(remote::Pick::OpenWith, v);
                 }
             }
             Cmd::RevertFile => {
@@ -4147,6 +4157,7 @@ impl Ki {
             | Cmd::Paste
             | Cmd::SelectAll => file,
             Cmd::InstallKi => !update::is_installed(),
+            Cmd::ReopenWith => self.ext_reopen_choices().is_some_and(|v| v.len() > 1),
             Cmd::SaveAs
             | Cmd::RevertFile
             | Cmd::MoveLineUp
@@ -5326,6 +5337,7 @@ impl Ki {
                 }
             }
             remote::Pick::ExtPick | remote::Pick::ExtInput => self.ext_pick_done(Some(choice)),
+            remote::Pick::OpenWith => self.ext_reopen(&choice),
             remote::Pick::Codespace => {
                 self.term_new(cx);
                 self.term_run(&format!("gh codespace ssh -c {choice}"), cx);
@@ -7375,7 +7387,7 @@ impl Ki {
                                     })
                                     .child(clip(t.title.clone()))
                                     .child(div().flex_1())
-                                    .when(t.dirty(), |d| d.child(dot().group_hover("open-row", |s| s.invisible())))
+                                    .when(t.dirty() || self.ext_tab_dirty(i), |d| d.child(dot().group_hover("open-row", |s| s.invisible())))
                                     .child(
                                         div()
                                             .id(ElementId::NamedInteger("open-x".into(), i as u64))
@@ -7831,7 +7843,7 @@ impl Ki {
             if !pick(j, &self.tabs[j]) {
                 continue;
             }
-            if self.tabs[j].dirty() {
+            if self.tabs[j].dirty() || self.ext_tab_dirty(j) {
                 kept += 1;
             } else {
                 self.close(j);
@@ -10884,7 +10896,7 @@ impl Ki {
             .children(list.into_iter().map(|i| {
                 let t = &self.tabs[i];
                 let on = shown == Some(i);
-                let dirty = t.dirty();
+                let dirty = t.dirty() || self.ext_tab_dirty(i);
                 div()
                     .id(ElementId::NamedInteger("tab".into(), i as u64))
                     .group("tab")

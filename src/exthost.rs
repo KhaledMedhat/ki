@@ -17,6 +17,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::servers::EXTHOST_VERSION;
+
 /// The host's services in protocol order: service n is line n (from 1).
 const IDS: &str = include_str!("exthost_ids.txt");
 
@@ -112,13 +114,23 @@ impl Host {
         config: Value,
         log: &Path,
     ) -> Result<Host, String> {
-        let shim = host_dir.join("ki-host.cjs");
-        std::fs::write(&shim, SHIM).map_err(|e| e.to_string())?;
-        let node = host_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
-        let mut cmd = Command::new(&node);
-        cmd.arg(&shim)
-            .current_dir(root)
-            .stdin(Stdio::piped())
+        let remote = REMOTE.read().unwrap().clone();
+        let node = host_dir.join(if cfg!(windows) && remote.is_none() { "node.exe" } else { "node" });
+        let mut cmd = match &remote {
+            // The server and its shim are there already (`server_for`).
+            Some(r) => r.command(&format!(
+                "cd {} 2>/dev/null; d=\"$HOME/.ki/servers/exthost-{EXTHOST_VERSION}\"; exec \"$d/node\" \"$d/ki-host.cjs\"",
+                sh_quote(&r.there(&root.to_string_lossy()))
+            )),
+            None => {
+                let shim = host_dir.join("ki-host.cjs");
+                std::fs::write(&shim, SHIM).map_err(|e| e.to_string())?;
+                let mut c = Command::new(&node);
+                c.arg(&shim).current_dir(root);
+                c
+            }
+        };
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(
                 std::fs::File::create(log)
@@ -441,6 +453,9 @@ impl<'a> Reader<'a> {
 
 /// A file URI as VS Code sends it.
 pub fn uri(p: &Path) -> Value {
+    if let Some(r) = REMOTE.read().unwrap().as_ref() {
+        return json!({ "$mid": 1, "scheme": "file", "path": r.there(&p.to_string_lossy()) });
+    }
     let s = p.to_string_lossy().replace('\\', "/");
     let path = if s.starts_with('/') {
         s
@@ -477,6 +492,7 @@ fn activation_events(m: &Value) -> Vec<String> {
 }
 
 fn init_data(host_dir: &Path, root: &Path, exts: &[Ext]) -> Value {
+    let remote = REMOTE.read().unwrap().clone();
     let store = crate::settings::data_dir().join("exthost");
     let descs: Vec<Value> = exts
         .iter()
@@ -497,7 +513,7 @@ fn init_data(host_dir: &Path, root: &Path, exts: &[Ext]) -> Value {
         .map(|e| (e.id(), json!(activation_events(&e.manifest))))
         .collect();
     json!({
-        "version": "1.143.1", "quality": "stable", "parentPid": std::process::id(),
+        "version": "1.143.1", "quality": "stable", "parentPid": if remote.is_some() { 0 } else { std::process::id() },
         "environment": {
             "isExtensionDevelopmentDebug": false, "appName": "KI", "appHost": "desktop", "appRoot": uri(host_dir),
             "appLanguage": "en", "isExtensionTelemetryLoggingOnly": false, "appUriScheme": "ki",
@@ -510,7 +526,10 @@ fn init_data(host_dir: &Path, root: &Path, exts: &[Ext]) -> Value {
         },
         "telemetryInfo": { "sessionId": "ki", "machineId": "ki", "sqmId": "", "devDeviceId": "", "firstSessionDate": "2026-01-01" },
         "logLevel": 3, "loggers": [], "logsLocation": uri(&store.join("logs")), "autoStart": true,
-        "remote": { "isRemote": false, "connectionData": null },
+        "remote": match &remote {
+            Some(r) => json!({ "isRemote": true, "authority": r.authority(), "connectionData": null }),
+            None => json!({ "isRemote": false, "connectionData": null }),
+        },
         "consoleForward": { "includeStack": false, "logNative": false }, "uiKind": 1,
     })
 }
@@ -868,4 +887,256 @@ mod tests {
             [(Some("sync".into()), String::new()), (None, " Go".into())]
         );
     }
+}
+
+// ---------- the remote extension host ----------
+
+/// A folder in WSL or on an SSH host (over SSHFS) gets its extension host there, as VS Code's
+/// remote extension host: VS Code's Linux server with its own Node, seeing that machine's
+/// files at their own paths. KI maps paths both ways.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Place {
+    Wsl(String),
+    /// `user@host`, with `!port` as SSHFS-Win writes it.
+    Ssh(String),
+}
+
+impl Place {
+    pub fn of(root: &Path) -> Option<Place> {
+        crate::remote::wsl_distro(root)
+            .map(Place::Wsl)
+            .or_else(|| crate::remote::ssh_host(root).map(Place::Ssh))
+    }
+}
+
+/// The paths of a remote host: Windows prefix ↔ the same place's path there.
+#[derive(Clone, Debug)]
+pub struct Remote {
+    place: Place,
+    maps: Vec<(String, String)>,
+}
+
+static REMOTE: std::sync::RwLock<Option<Remote>> = std::sync::RwLock::new(None);
+
+/// `'…'` for sh.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+impl Remote {
+    /// For the folder `root` (a `\\wsl.localhost\Distro\…` or `\\sshfs…\user@host\…` path),
+    /// with `home` the user's home there. Over SSH the extensions and the host's data live
+    /// under `~/.ki`; WSL reaches Windows' drives at `/mnt/<letter>`.
+    pub fn new(root: &Path, place: Place, home: &str) -> Remote {
+        let s = root.to_string_lossy();
+        let mut maps = vec![];
+        match &place {
+            Place::Wsl(d) => {
+                let base = if s.to_lowercase().starts_with(r"\\wsl$") { r"\\wsl$" } else { r"\\wsl.localhost" };
+                maps.push((format!(r"{base}\{d}"), String::new()));
+            }
+            Place::Ssh(h) => {
+                // \\sshfs\h and \\sshfs.k\h are the home folder, \\sshfs.r\h and \\sshfs.kr\h the root.
+                let kind = s.trim_start_matches('\\').split('\\').next().unwrap_or("sshfs").to_lowercase();
+                let key = if kind.contains(".k") { "k" } else { "" };
+                maps.push((format!(r"\\sshfs.{key}r\{h}"), String::new()));
+                let home_unc = if key.is_empty() { format!(r"\\sshfs\{h}") } else { format!(r"\\sshfs.k\{h}") };
+                maps.push((home_unc, home.to_string()));
+                maps.push((
+                    crate::settings::config_dir().join("themes").to_string_lossy().into_owned(),
+                    format!("{home}/.ki/extensions"),
+                ));
+                maps.push((
+                    crate::settings::data_dir().join("exthost").to_string_lossy().into_owned(),
+                    format!("{home}/.ki/data"),
+                ));
+            }
+        }
+        Remote { place, maps }
+    }
+
+    /// VS Code's name for the connection (`vscode.env.remoteName` is the part before +).
+    fn authority(&self) -> String {
+        match &self.place {
+            Place::Wsl(d) => format!("wsl+{d}"),
+            Place::Ssh(h) => format!("ssh-remote+{h}"),
+        }
+    }
+
+    /// A Windows path as the remote machine sees it.
+    pub fn there(&self, p: &str) -> String {
+        let lower = p.to_lowercase();
+        let hit = self
+            .maps
+            .iter()
+            .filter(|(w, _)| {
+                let w = w.to_lowercase();
+                lower.starts_with(&w) && (lower.len() == w.len() || lower[w.len()..].starts_with('\\'))
+            })
+            .max_by_key(|(w, _)| w.len());
+        if let Some((w, x)) = hit {
+            let out = format!("{x}{}", p[w.len()..].replace('\\', "/"));
+            return if out.is_empty() { "/".into() } else { out };
+        }
+        let b = p.as_bytes();
+        if matches!(self.place, Place::Wsl(_)) && b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+            return format!("/mnt/{}{}", (b[0] as char).to_ascii_lowercase(), p[2..].replace('\\', "/"));
+        }
+        p.replace('\\', "/")
+    }
+
+    /// A path on the remote machine as Windows reaches it.
+    pub fn here(&self, x: &str) -> PathBuf {
+        if matches!(self.place, Place::Wsl(_))
+            && let Some(rest) = x.strip_prefix("/mnt/")
+            && let Some(l) = rest.chars().next().filter(char::is_ascii_alphabetic)
+            && (rest.len() == 1 || rest[1..].starts_with('/'))
+        {
+            return PathBuf::from(format!(r"{}:\{}", l.to_ascii_uppercase(), rest[1..].trim_start_matches('/').replace('/', "\\")));
+        }
+        let hit = self
+            .maps
+            .iter()
+            .filter(|(_, px)| px.is_empty() || x == px || x.starts_with(&format!("{px}/")))
+            .max_by_key(|(_, px)| px.len());
+        match hit {
+            Some((w, px)) => PathBuf::from(format!("{w}{}", x[px.len()..].replace('/', "\\"))),
+            None => PathBuf::from(x),
+        }
+    }
+
+    /// Runs `script` with sh on the remote machine.
+    fn command(&self, script: &str) -> Command {
+        let mut c = match &self.place {
+            Place::Wsl(d) => {
+                let mut c = Command::new("wsl");
+                c.args(["-d", d, "-e", "sh", "-c", script]);
+                c
+            }
+            Place::Ssh(h) => {
+                let mut c = Command::new("ssh");
+                c.args(["-T", "-o", "BatchMode=yes"]);
+                let host = match h.split_once('!') {
+                    Some((h, port)) => {
+                        c.args(["-p", port]);
+                        h
+                    }
+                    None => h.as_str(),
+                };
+                c.arg(host).arg(format!("sh -c {}", sh_quote(script)));
+                c
+            }
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000);
+        }
+        c
+    }
+}
+
+/// A host path the extension host sent, as KI reaches it (None: the host runs here).
+pub fn local_path(x: &str) -> Option<PathBuf> {
+    REMOTE.read().unwrap().as_ref().map(|r| r.here(x))
+}
+
+/// The extension host's folder for the folder `root`: VS Code's server here, or for a
+/// folder in WSL or on an SSH host, VS Code's Linux server there (fetched there once, with
+/// KI's shim; over SSH the extensions are copied to `~/.ki/extensions` too). Paths are
+/// mapped from then on.
+pub fn server_for(root: &Path, exts: &[Ext]) -> Result<PathBuf, String> {
+    *REMOTE.write().unwrap() = None;
+    let Some(place) = Place::of(root) else {
+        return crate::servers::exthost();
+    };
+    let v = EXTHOST_VERSION;
+    let script = format!(
+        r#"set -e
+d="$HOME/.ki/servers/exthost-{v}"
+if [ ! -f "$d/.ok" ]; then
+  rm -rf "$d"; mkdir -p "$d"
+  case "$(uname -m)" in x86_64) a=x64;; aarch64|arm64) a=arm64;; armv7l) a=armhf;; *) echo "KI can't run extensions on $(uname -m)" >&2; exit 1;; esac
+  u="https://github.com/VSCodium/vscodium/releases/download/{v}/vscodium-reh-linux-$a-{v}.tar.gz"
+  if command -v curl >/dev/null 2>&1; then curl -fsSL "$u"; else wget -qO- "$u"; fi | tar xz -C "$d"
+  touch "$d/.ok"
+fi
+cat > "$d/ki-host.cjs"
+mkdir -p "$HOME/.ki/extensions" "$HOME/.ki/data"
+echo "$HOME"
+for f in "$HOME"/.ki/extensions/*/.ki-ok; do [ -f "$f" ] && echo "have $(cat "$f")"; done; true"#
+    );
+    let probe = Remote::new(root, place.clone(), "");
+    let mut c = probe.command(&script);
+    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().map_err(|e| format!("could not reach {}: {e}", probe.authority()))?;
+    child.stdin.take().ok_or("no stdin")?.write_all(SHIM.as_bytes()).map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let home = lines.next().unwrap_or("").trim().to_string();
+    if !out.status.success() || !home.starts_with('/') {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("could not set up the extension host on {}: {}", probe.authority(), err.trim()));
+    }
+    let r = Remote::new(root, place, &home);
+    if matches!(r.place, Place::Ssh(_)) {
+        let have: Vec<&str> = lines.filter_map(|l| l.strip_prefix("have ")).collect();
+        copy_exts(&r, exts, &have)?;
+    }
+    let dir = r.here(&format!("{home}/.ki/servers/exthost-{v}"));
+    *REMOTE.write().unwrap() = Some(r);
+    Ok(dir)
+}
+
+/// Copies the extensions the SSH host lacks (by folder and version) into `~/.ki/extensions`.
+fn copy_exts(r: &Remote, exts: &[Ext], have: &[&str]) -> Result<(), String> {
+    let tag = |e: &Ext| {
+        let dir = e.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        (dir.clone(), format!("{dir}@{}", e.manifest["version"].as_str().unwrap_or("")))
+    };
+    let missing: Vec<(String, String)> = exts.iter().map(tag).filter(|(_, t)| !have.contains(&t.as_str())).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let themes = crate::settings::config_dir().join("themes");
+    let mut tar = Command::new("tar");
+    tar.arg("-cf").arg("-").arg("-C").arg(&themes).args(missing.iter().map(|m| &m.0)).stdout(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        tar.creation_flags(0x0800_0000);
+    }
+    let mut tar = tar.spawn().map_err(|e| format!("tar: {e}"))?;
+    let marks: String = missing
+        .iter()
+        .map(|(d, t)| format!("rm -f \"$e\"/{0}/.ki-ok; echo {1} > \"$e\"/{0}/.ki-ok; ", sh_quote(d), sh_quote(t)))
+        .collect();
+    let clear: String = missing.iter().map(|(d, _)| format!("rm -rf \"$e\"/{}; ", sh_quote(d))).collect();
+    let mut ssh = r.command(&format!("set -e; e=\"$HOME/.ki/extensions\"; {clear}tar xf - -C \"$e\"; {marks}"));
+    ssh.stdin(Stdio::from(tar.stdout.take().ok_or("no tar output")?)).stdout(Stdio::null()).stderr(Stdio::piped());
+    let out = ssh.output().map_err(|e| e.to_string())?;
+    let _ = tar.wait();
+    if !out.status.success() {
+        return Err(format!("could not copy the extensions: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
+#[test]
+fn maps_remote_paths_both_ways() {
+    let wsl = Remote::new(Path::new(r"\\wsl.localhost\Ubuntu\home\me\app"), Place::Wsl("Ubuntu".into()), "/home/me");
+    assert_eq!(wsl.there(r"\\wsl.localhost\Ubuntu\home\me\app\a.rs"), "/home/me/app/a.rs");
+    assert_eq!(wsl.there(r"\\WSL.localhost\Ubuntu"), "/");
+    assert_eq!(wsl.there(r"C:\Users\me\x"), "/mnt/c/Users/me/x");
+    assert_eq!(wsl.here("/home/me/app/a.rs"), PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\app\a.rs"));
+    assert_eq!(wsl.here("/mnt/c/Users/me/x"), PathBuf::from(r"C:\Users\me\x"));
+    let ssh = Remote::new(Path::new(r"\\sshfs\me@box\src"), Place::Ssh("me@box".into()), "/home/me");
+    assert_eq!(ssh.there(r"\\sshfs\me@box\src\a.rs"), "/home/me/src/a.rs");
+    assert_eq!(ssh.there(r"\\sshfs.r\me@box\etc\hosts"), "/etc/hosts");
+    assert_eq!(ssh.here("/home/me/src/a.rs"), PathBuf::from(r"\\sshfs\me@box\src\a.rs"));
+    assert_eq!(ssh.here("/etc/hosts"), PathBuf::from(r"\\sshfs.r\me@box\etc\hosts"));
+    let ext = crate::settings::config_dir().join("themes").join("a.b");
+    assert_eq!(ssh.there(&ext.to_string_lossy()), "/home/me/.ki/extensions/a.b");
+    assert_eq!(ssh.here("/home/me/.ki/extensions/a.b"), ext);
 }

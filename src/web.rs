@@ -382,6 +382,16 @@ const EXT_INIT: &str = r#"(() => {
     taken = true;
     return api;
   };
+  // Save, undo and redo go to KI (a text field keeps its own undo), as VS Code forwards them.
+  window.addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const k = e.key.toLowerCase(), t = e.target;
+    const field = t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+    const what = k === 's' ? 'save' : field ? null : k === 'z' ? (e.shiftKey ? 'redo' : 'undo') : k === 'y' ? 'redo' : null;
+    if (!what) return;
+    e.preventDefault();
+    ipc({ t: 'key', k: what });
+  }, true);
   window.__kiPost = (data) => window.dispatchEvent(new MessageEvent('message', { data }));
   let [vars, kind, bg] = __LOOK__;
   const sheet = new CSSStyleSheet();

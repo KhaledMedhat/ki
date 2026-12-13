@@ -74,6 +74,24 @@ pub(crate) struct ExtHostUi {
     restore_started: bool,
     /// The theme pages were last given, for the editor and for the sidebar.
     looks: (String, String),
+    /// Files shown by an extension's editor (`contributes.customEditors`) instead of KI's.
+    custom: HashMap<PathBuf, Custom>,
+    /// Open files already offered to those editors (once each, so "Reopen with" sticks).
+    pub(crate) custom_seen: HashSet<PathBuf>,
+    /// Editors the extensions registered: view type → (text-based, the extension, options).
+    custom_providers: HashMap<String, (bool, Value, Value)>,
+}
+
+/// A file in an extension's editor. A text-based one (`CustomTextEditorProvider`) keeps
+/// its tab and buffer, which the page edits and KI saves; otherwise the extension keeps the
+/// document, the tab is the page's, and KI keeps its undo list (edit ids) and saved point.
+struct Custom {
+    view_type: String,
+    handle: Option<String>,
+    text: bool,
+    edits: Vec<u64>,
+    at: usize,
+    saved_at: usize,
 }
 
 /// An extension's webview.
@@ -230,6 +248,10 @@ enum Pending {
     Format(PathBuf, u64, bool),
     /// Children of these items (handles; "" for the top) of a tree view.
     Tree(String, Vec<String>, u32),
+    /// An extension opened its document for this file: now its editor (with these details).
+    CustomDoc(PathBuf, Value),
+    /// It saved this file's document, as of this point in its undo list.
+    CustomSaved(PathBuf, usize),
 }
 
 impl ExtHostUi {
@@ -301,6 +323,9 @@ impl Ki {
             x.webs.clear();
             x.web_providers.clear();
             x.restore_started = false;
+            x.custom.clear();
+            x.custom_seen.clear();
+            x.custom_providers.clear();
             for e in &exts {
                 let (c, v) = declared_views(e);
                 x.containers.extend(c);
@@ -311,7 +336,9 @@ impl Ki {
                 return true;
             }
             let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || tx.send(servers::exthost()));
+            // In WSL or on an SSH host, it runs there (`exthost::server_for`).
+            let (root, list) = (self.root.clone(), exts.clone());
+            std::thread::spawn(move || tx.send(exthost::server_for(&root, &list)));
             x.getting = Some(rx);
             self.status = Some(
                 "Starting extensions (the first time, KI gets the extension host, about 80 MB)…"
@@ -404,7 +431,7 @@ impl Ki {
         // Quick picks (`$show`, then `$setItems`), input boxes (`$input`) and the extensions'
         // own ones (`$createOrUpdate`, by session): KI's picker.
         // ponytail: item buttons, title buttons and live validation messages are not shown.
-        if service.starts_with("MainThreadWebview") {
+        if service.starts_with("MainThreadWebview") || service == "MainThreadCustomEditors" {
             return self.ext_webview_call(req, service, method, args);
         }
         if service == "MainThreadQuickOpen" {
@@ -610,6 +637,8 @@ impl Ki {
             ("MainThreadTextEditors", "$tryShowTextDocument") => {
                 // Open it, tell the host about its editor, then answer with that editor.
                 if let Some(p) = args.first().and_then(path_of) {
+                    // A text document: KI's editor, not an extension's.
+                    self.exthost.custom_seen.insert(p.clone());
                     self.open(p);
                     self.exthost_sync();
                     answer = self.exthost.editor.as_ref().map(|e| json!(e.0));
@@ -1777,9 +1806,32 @@ impl Ki {
     // (it opens as a tab in the focused pane); state is kept only while KI runs.
     fn ext_webview_call(&mut self, req: u32, service: &str, method: &str, args: &[Value]) -> bool {
         let s = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or("").to_string();
-        let tab = |this: &Self, h: &str| this.tabs.iter().position(|t| matches!(&t.doc, Doc::Web { url, .. } if url.strip_prefix("kiwv:") == Some(h)));
+        let tab = |this: &Self, h: &str| this.tabs.iter().position(|t| this.tab_web(t) == Some(h));
         let mut answer = None;
         match (service, method) {
+            ("MainThreadCustomEditors", "$registerTextEditorProvider" | "$registerCustomEditorProvider") => {
+                let text = method == "$registerTextEditorProvider";
+                let a = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
+                self.exthost.custom_providers.insert(s(1), (text, a(0), a(2)));
+            }
+            ("MainThreadCustomEditors", "$unregisterEditorProvider") => {
+                self.exthost.custom_providers.remove(&s(0));
+            }
+            ("MainThreadCustomEditors", "$onDidEdit" | "$onContentChange") => {
+                if let Some(c) = args.first().and_then(path_of).and_then(|p| self.exthost.custom.get_mut(&p)) {
+                    match args.get(2).and_then(Value::as_u64).filter(|_| method == "$onDidEdit") {
+                        Some(id) => {
+                            c.edits.truncate(c.at);
+                            c.edits.push(id);
+                            c.at += 1;
+                            if c.saved_at >= c.at {
+                                c.saved_at = usize::MAX; // the saved point was undone and is gone
+                            }
+                        }
+                        None => c.saved_at = usize::MAX,
+                    }
+                }
+            }
             ("MainThreadWebviewPanels", "$createWebviewPanel") => {
                 let (handle, o) = (s(1), args.get(3).cloned().unwrap_or(Value::Null));
                 self.ext_web_new(&handle, args.first().unwrap_or(&Value::Null), &o["webviewOptions"], None);
@@ -1835,7 +1887,10 @@ impl Ki {
                 }
             }
             ("MainThreadWebviewPanels", "$setTitle") => {
-                if let Some(i) = tab(self, &s(0)) {
+                // A file in an extension's editor keeps its name.
+                if let Some(i) = tab(self, &s(0))
+                    && matches!(self.tabs[i].doc, Doc::Web { .. })
+                {
                     self.tabs[i].title = s(1).into();
                 }
             }
@@ -1962,6 +2017,195 @@ impl Ki {
         }
     }
 
+    /// The extension page a tab shows: a panel's, or that of the extension's editor a file
+    /// is open in.
+    pub(crate) fn tab_web<'a>(&'a self, t: &'a Tab) -> Option<&'a str> {
+        match &t.doc {
+            Doc::Web { url, .. } => url.strip_prefix("kiwv:"),
+            Doc::File { path, .. } => self.exthost.custom.get(path).and_then(|c| c.handle.as_deref()),
+            _ => None,
+        }
+    }
+
+    /// The extensions' editors for this file (`contributes.customEditors`, matched by file
+    /// name): view type, name, and whether it opens such files by default.
+    fn ext_custom_editors(&self, path: &Path) -> Vec<(String, String, bool)> {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.exthost
+            .exts
+            .iter()
+            .flat_map(|e| e.manifest["contributes"]["customEditors"].as_array().cloned().unwrap_or_default())
+            .filter(|c| {
+                c["selector"].as_array().into_iter().flatten().any(|s| s["filenamePattern"].as_str().is_some_and(|p| editor_glob(p, &name)))
+            })
+            .filter_map(|c| {
+                let vt = c["viewType"].as_str()?.to_string();
+                let name = c["displayName"].as_str().unwrap_or(&vt).to_string();
+                Some((vt, name, c["priority"] != "option"))
+            })
+            .collect()
+    }
+
+    /// Opens `path` in editor `vt` once the extension (started now) registers it.
+    fn ext_custom_use(&mut self, path: &Path, vt: String) {
+        if let Some(h) = &mut self.exthost.host {
+            h.call("ExtHostExtensionService", "$activateByEvent", json!([format!("onCustomEditor:{vt}"), 0]));
+        }
+        let c = Custom { view_type: vt, handle: None, text: true, edits: vec![], at: 0, saved_at: 0 };
+        self.exthost.custom.insert(path.to_path_buf(), c);
+    }
+
+    /// Makes the page of `path`'s editor and asks the extension to fill it (for a document of
+    /// its own, after opening that).
+    fn ext_custom_resolve(&mut self, path: &Path) {
+        let Some(vt) = self.exthost.custom.get(path).map(|c| c.view_type.clone()) else { return };
+        let Some((text, ext, opts)) = self.exthost.custom_providers.get(&vt).cloned() else { return };
+        self.exthost.web_next += 1;
+        let handle = format!("kiwv-editor-{}", self.exthost.web_next);
+        self.ext_web_new(&handle, &ext, &Value::Null, None);
+        if let Some(c) = self.exthost.custom.get_mut(path) {
+            c.handle = Some(handle.clone());
+            c.text = text;
+        }
+        if !text && let Some(i) = self.tabs.iter().position(|t| t.path() == Some(path)) {
+            self.web_next += 1;
+            self.tabs[i].doc = Doc::Web { id: self.web_next, url: format!("kiwv:{handle}") };
+        }
+        let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let init = json!({ "title": title, "contentOptions": {}, "options": opts, "active": true });
+        let Some(h) = &mut self.exthost.host else { return };
+        if text {
+            h.ask("ExtHostCustomEditors", "$resolveCustomEditor", json!([exthost::uri(path), handle, vt, init, 0]));
+        } else {
+            let req = h.ask("ExtHostCustomEditors", "$createCustomDocument", json!([exthost::uri(path), vt, null, null]));
+            self.exthost.pending.insert(req, Pending::CustomDoc(path.to_path_buf(), init));
+        }
+    }
+
+    /// Tab `i`'s body when its file is in an extension's editor: the page, or a line while
+    /// the extension starts.
+    pub(crate) fn ext_custom_body(&self, i: usize) -> Option<AnyElement> {
+        let c = self.exthost.custom.get(self.tabs.get(i)?.path()?)?;
+        if let Some(h) = &c.handle {
+            return Some(self.ext_web_tab(h));
+        }
+        let name = self.tabs[i].path().and_then(|p| self.ext_custom_editors(p).into_iter().find(|e| e.0 == c.view_type)).map(|e| e.1).unwrap_or_default();
+        Some(
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(u(13.))
+                .text_color(rgba(TEXT_2))
+                .child(format!("Opening in {name}… (Reopen editor with picks another)"))
+                .into_any_element(),
+        )
+    }
+
+    /// The file whose extension-kept document tab `i` shows.
+    pub(crate) fn ext_custom_doc(&self, i: usize) -> Option<PathBuf> {
+        let h = match &self.tabs.get(i)?.doc {
+            Doc::Web { url, .. } => url.strip_prefix("kiwv:")?,
+            _ => return None,
+        };
+        self.exthost.custom.iter().find(|(_, c)| !c.text && c.handle.as_deref() == Some(h)).map(|(p, _)| p.clone())
+    }
+
+    /// Tab `i` holds an extension's document with unsaved changes.
+    pub(crate) fn ext_tab_dirty(&self, i: usize) -> bool {
+        self.ext_custom_doc(i).and_then(|p| self.exthost.custom.get(&p)).is_some_and(|c| c.at != c.saved_at)
+    }
+
+    /// Saves tab `i` if it holds an extension's document (true), by asking the extension.
+    pub(crate) fn ext_custom_save(&mut self, i: usize) -> bool {
+        let Some(p) = self.ext_custom_doc(i) else { return false };
+        self.ext_custom_act(&p, "save");
+        true
+    }
+
+    /// Save, undo or redo in an extension's document.
+    fn ext_custom_act(&mut self, path: &Path, what: &str) {
+        let Some(c) = self.exthost.custom.get_mut(path) else { return };
+        let Some(h) = &mut self.exthost.host else { return };
+        let uri = exthost::uri(path);
+        match what {
+            "save" => {
+                let req = h.ask("ExtHostCustomEditors", "$onSave", json!([uri, c.view_type]));
+                self.exthost.pending.insert(req, Pending::CustomSaved(path.to_path_buf(), c.at));
+            }
+            "undo" if c.at > 0 => {
+                c.at -= 1;
+                h.call("ExtHostCustomEditors", "$undo", json!([uri, c.view_type, c.edits[c.at], c.at != c.saved_at]));
+            }
+            "redo" if c.at < c.edits.len() => {
+                c.at += 1;
+                h.call("ExtHostCustomEditors", "$redo", json!([uri, c.view_type, c.edits[c.at - 1], c.at != c.saved_at]));
+            }
+            _ => {}
+        }
+    }
+
+    /// A key pressed in a page that KI handles (Ctrl S / Z / Y; the page's own text fields
+    /// keep undo): for a file in an extension's editor, its save, undo and redo.
+    fn ext_page_key(&mut self, handle: &str, what: &str) {
+        let Some(i) = self.tabs.iter().position(|t| self.tab_web(t) == Some(handle)) else { return };
+        if let Some(p) = self.ext_custom_doc(i) {
+            self.ext_custom_act(&p, what);
+            return;
+        }
+        if !matches!(self.tabs[i].doc, Doc::File { .. }) {
+            return;
+        }
+        match what {
+            "save" => {
+                self.save_tab(i);
+            }
+            "undo" | "redo" => {
+                if let Doc::File { buf, .. } = &mut self.tabs[i].doc {
+                    if what == "undo" { buf.undo() } else { buf.redo() }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The choices for Reopen editor with: KI's text editor and the extensions' editors for
+    /// the active file.
+    pub(crate) fn ext_reopen_choices(&self) -> Option<Vec<(String, String)>> {
+        let i = self.active?;
+        let p = self.tabs[i].path().map(Path::to_path_buf).or_else(|| self.ext_custom_doc(i))?;
+        let now = self.exthost.custom.get(&p).map(|c| c.view_type.as_str());
+        let mark = |on: bool| if on { "In use" } else { "" }.to_string();
+        let mut v = vec![("Text editor".to_string(), mark(now.is_none()))];
+        v.extend(self.ext_custom_editors(&p).into_iter().map(|(vt, name, _)| (name, mark(now == Some(vt.as_str())))));
+        Some(v)
+    }
+
+    /// Reopens the active file in the editor picked (by name).
+    pub(crate) fn ext_reopen(&mut self, choice: &str) {
+        let Some(i) = self.active else { return };
+        let Some(p) = self.tabs[i].path().map(Path::to_path_buf).or_else(|| self.ext_custom_doc(i)) else { return };
+        let vt = self.ext_custom_editors(&p).into_iter().find(|e| e.1 == choice).map(|e| e.0);
+        if vt.is_some() && self.exthost.custom.get(&p).map(|c| &c.view_type) == vt.as_ref() {
+            return;
+        }
+        // Back to text first: the page goes when its tab no longer shows it.
+        if let Some(c) = self.exthost.custom.remove(&p)
+            && !c.text
+        {
+            let buf = Buffer::load(&p);
+            self.tabs[i].doc = Doc::File { path: p.clone(), buf };
+            if let Some(h) = &mut self.exthost.host {
+                h.call("ExtHostCustomEditors", "$disposeCustomDocument", json!([exthost::uri(&p), c.view_type]));
+            }
+        }
+        self.exthost.custom_seen.insert(p.clone());
+        if let Some(vt) = vt {
+            self.ext_custom_use(&p, vt);
+        }
+    }
+
     /// Takes what to bring back from the session (see `ext_session`).
     pub(crate) fn ext_restore(&mut self, v: Value) {
         self.exthost.restore = if v.is_object() { v } else { json!({ "panels": [], "views": {} }) };
@@ -2084,23 +2328,62 @@ impl Ki {
                 h.call("ExtHostExtensionService", "$activateByEvent", json!([format!("onWebviewPanel:{t}"), 0]));
             }
         }
+        // Open files go to an extension's editor that takes them by default (once each).
+        if self.exthost.host.is_some() {
+            let open: HashSet<&Path> = self.tabs.iter().filter_map(|t| t.path()).collect();
+            let x = &mut self.exthost;
+            x.custom.retain(|p, c| c.handle.is_some() || open.contains(p.as_path()));
+            x.custom_seen.retain(|p| open.contains(p.as_path()) || x.custom.contains_key(p));
+            let fresh: Vec<PathBuf> = self
+                .tabs
+                .iter()
+                .filter_map(|t| t.path())
+                .filter(|p| !self.exthost.custom_seen.contains(*p))
+                .map(Path::to_path_buf)
+                .collect();
+            for p in fresh {
+                self.exthost.custom_seen.insert(p.clone());
+                if let Some((vt, _, _)) = self.ext_custom_editors(&p).into_iter().find(|e| e.2) {
+                    self.ext_custom_use(&p, vt);
+                }
+            }
+            // Those whose editor is registered get their page (a text one once the host has
+            // the file, since the extension reads it at once).
+            let x = &self.exthost;
+            let ready: Vec<PathBuf> = x
+                .custom
+                .iter()
+                .filter(|(p, c)| {
+                    c.handle.is_none()
+                        && x.custom_providers.get(&c.view_type).is_some_and(|pr| !pr.0 || x.docs.contains_key(*p))
+                })
+                .map(|(p, _)| p.clone())
+                .collect();
+            for p in ready {
+                self.ext_custom_resolve(&p);
+            }
+        }
         let in_view = if self.panes.is_empty() { self.active.into_iter().collect() } else { self.pane_tabs() };
         let panels: Vec<String> = in_view
             .into_iter()
-            .filter_map(|t| match self.tabs.get(t).map(|t| &t.doc) {
-                Some(Doc::Web { url, .. }) => url.strip_prefix("kiwv:").map(String::from),
-                _ => None,
-            })
+            .filter_map(|t| self.tabs.get(t).and_then(|t| self.tab_web(t)).map(String::from))
             .collect();
-        let live: HashSet<&str> = self.tabs.iter().filter_map(|t| match &t.doc {
-            Doc::Web { url, .. } => url.strip_prefix("kiwv:"),
-            _ => None,
-        }).collect();
+        let live: HashSet<&str> = self.tabs.iter().filter_map(|t| self.tab_web(t)).collect();
         let gone: Vec<String> = self.exthost.webs.iter().filter(|(h, w)| w.view.is_none() && !live.contains(h.as_str())).map(|(h, _)| h.clone()).collect();
         let mut tell = vec![];
         for h in gone {
             self.exthost.webs.remove(&h);
             tell.push(("ExtHostWebviewPanels", "$onDidDisposeWebviewPanel", json!([h])));
+            // Its file's editor closed: next time the file opens, the editor takes it again.
+            let file = self.exthost.custom.iter().find(|(_, c)| c.handle.as_deref() == Some(h.as_str())).map(|(p, _)| p.clone());
+            if let Some(p) = file
+                && let Some(c) = self.exthost.custom.remove(&p)
+            {
+                self.exthost.custom_seen.remove(&p);
+                if !c.text {
+                    tell.push(("ExtHostCustomEditors", "$disposeCustomDocument", json!([exthost::uri(&p), c.view_type])));
+                }
+            }
         }
         let win = web::handle(window);
         for (h, w) in self.exthost.webs.iter_mut() {
@@ -2153,7 +2436,7 @@ impl Ki {
         if relook {
             self.exthost.looks = looks.clone();
         }
-        let (mut out, mut saved) = (vec![], false);
+        let (mut out, mut saved, mut keys) = (vec![], false, vec![]);
         for (h, w) in self.exthost.webs.iter_mut() {
             if relook {
                 let look = if w.view.is_some() { &looks.1 } else { &looks.0 };
@@ -2174,6 +2457,7 @@ impl Ki {
                 let Ok(v) = serde_json::from_str::<Value>(&m) else { continue };
                 match v["t"].as_str() {
                     Some("msg") => out.push(json!([h, v["m"].to_string(), { "value": [] }])),
+                    Some("key") => keys.push((h.clone(), v["k"].as_str().unwrap_or("").to_string())),
                     Some("state") => {
                         w.state = v["s"].clone();
                         saved = true;
@@ -2189,6 +2473,9 @@ impl Ki {
             for a in out {
                 host.call("ExtHostWebviews", "$onMessage", a);
             }
+        }
+        for (h, k) in keys {
+            self.ext_page_key(&h, &k);
         }
         // A click inside a page doesn't redraw KI, so its state is saved here.
         if saved {
@@ -2217,7 +2504,7 @@ impl Ki {
             Pending::Hover(_) => f == Feature::Hover,
             Pending::Actions(_) | Pending::Resolve(_) => f == Feature::Actions,
             Pending::Format(..) => f == Feature::Format,
-            Pending::Tree(..) => false,
+            Pending::Tree(..) | Pending::CustomDoc(..) | Pending::CustomSaved(..) => false,
         })
     }
 
@@ -2405,6 +2692,21 @@ impl Ki {
                     self.ext_run_action(&a);
                 }
             }
+            Pending::CustomDoc(path, init) => {
+                if let Some(c) = self.exthost.custom.get(&path)
+                    && let Some(handle) = &c.handle
+                    && let Some(h) = &mut self.exthost.host
+                {
+                    h.ask("ExtHostCustomEditors", "$resolveCustomEditor", json!([exthost::uri(&path), handle, c.view_type, init, 0]));
+                }
+            }
+            Pending::CustomSaved(path, at) => {
+                if let Some(c) = self.exthost.custom.get_mut(&path) {
+                    c.saved_at = at;
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    self.status = Some(format!("Saved {name}").into());
+                }
+            }
             Pending::Tree(id, handles, generation) => {
                 let Some(view) = self.exthost.views.iter_mut().find(|v| v.id == id && v.generation == generation) else {
                     return;
@@ -2561,6 +2863,10 @@ fn path_of(u: &Value) -> Option<PathBuf> {
     if u["scheme"].as_str() != Some("file") {
         return None;
     }
+    // A remote host's paths are that machine's.
+    if let Some(p) = u["path"].as_str().and_then(exthost::local_path) {
+        return Some(p);
+    }
     if let Some(f) = u["fsPath"].as_str() {
         return Some(PathBuf::from(f));
     }
@@ -2699,6 +3005,23 @@ fn ext_look(sidebar: bool) -> String {
 }
 
 /// An extension's icon ("$(codicon)" or an SVG's path) as an asset path.
+/// A file name matches a custom editor's `filenamePattern`: a leading `**/` is dropped and
+/// one `{a,b}` group tried each way.
+fn editor_glob(pat: &str, name: &str) -> bool {
+    let pat = pat.trim_start_matches("**/");
+    match (pat.find('{'), pat.find('}')) {
+        (Some(a), Some(b)) if a < b => pat[a + 1..b].split(',').any(|alt| glob(&format!("{}{alt}{}", &pat[..a], &pat[b + 1..]), name)),
+        _ => glob(pat, name),
+    }
+}
+
+#[test]
+fn editor_globs_match_file_names() {
+    assert!(editor_glob("*.excalidraw", "a.excalidraw"));
+    assert!(editor_glob("**/*.{drawio,dio}", "x.dio"));
+    assert!(!editor_glob("*.{drawio,dio}", "x.svg"));
+}
+
 fn icon_path(icon: Option<&str>) -> String {
     match icon {
         Some(i) if i.starts_with("$(") => format!("codicon/{}.svg", i.trim_start_matches("$(").trim_end_matches(')')),

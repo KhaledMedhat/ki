@@ -50,7 +50,10 @@ pub enum Fit {
 
 /// What KI takes from an extension today (its code runs in the extension host besides).
 /// Grows as KI answers more of what the host asks of the window.
-const SUPPORTED: &[&str] = &["themes", "iconThemes", "commands", "configuration"];
+const SUPPORTED: &[&str] = &[
+    "themes", "iconThemes", "commands", "configuration", "keybindings", "menus", "submenus", "views",
+    "viewsContainers", "customEditors",
+];
 
 /// Licensed by Microsoft for VS Code alone, so never usable elsewhere.
 const VS_CODE_ONLY: &[&str] = &[
@@ -86,10 +89,8 @@ pub fn fit(id: &str, m: &Value) -> Fit {
         "grammars" => "syntax colours",
         "languages" => "language settings",
         "snippets" => "snippets",
-        "menus" => "menus",
-        "keybindings" => "shortcuts",
         "configuration" => "settings",
-        "views" | "viewsContainers" => "panels",
+        "notebooks" | "notebookRenderer" => "notebooks",
         "debuggers" | "breakpoints" => "debugging",
         k => k,
     }).fold(vec![], |mut v, k| { if !v.contains(&k) { v.push(k); } v });
@@ -588,7 +589,7 @@ mod tests {
         assert_eq!(j("a.theme", r#"{"contributes":{"themes":[]}}"#), Fit::Works);
         assert_eq!(j("a.icons", r#"{"contributes":{"iconThemes":[],"themes":[]}}"#), Fit::Works);
         assert_eq!(j("a.t", r#"{"main":"x.js","contributes":{"themes":[],"commands":[]}}"#), Fit::Works);
-        assert!(matches!(j("eamodio.gitlens", r#"{"main":"x.js","contributes":{"commands":[],"views":[],"menus":[]}}"#), Fit::Partly(s) if s.contains("panels, menus")));
+        assert!(matches!(j("eamodio.gitlens", r#"{"main":"x.js","contributes":{"commands":[],"views":[],"menus":[],"notebooks":[],"snippets":[]}}"#), Fit::Partly(s) if s.contains("notebooks, snippets")));
         assert!(matches!(j("a.web", r#"{"browser":"x.js"}"#), Fit::No(s) if s.contains("browser only")));
         assert!(matches!(j("a.b", r#"{"enabledApiProposals":["x"],"contributes":{"themes":[]}}"#), Fit::No(s) if s.contains("preview")));
         assert!(matches!(j("a.b", r#"{"extensionDependencies":["ms-vscode-remote.remote-ssh"]}"#), Fit::No(s) if s.contains("remote-ssh")));
