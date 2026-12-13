@@ -1,6 +1,7 @@
 //! GitHub through the user's own GitHub CLI (`gh`): KI keeps no token of its own.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
@@ -21,6 +22,20 @@ pub struct Item {
     pub draft: bool,
 }
 
+/// A repository the account can reach (its own, a collaborator's, an organisation's).
+pub struct Repo {
+    /// owner/name.
+    pub full: String,
+    pub about: String,
+    pub private: bool,
+    pub url: String,
+    pub clone: String,
+    /// When it was last pushed to, as a day (2026-12-01).
+    pub pushed: String,
+    /// Where it is cloned on this computer, when KI could find it.
+    pub local: Option<PathBuf>,
+}
+
 #[derive(Default)]
 pub struct Hub {
     pub installed: bool,
@@ -33,6 +48,8 @@ pub struct Hub {
     pub reviews: Vec<Item>,
     /// The user's own open pull requests, anywhere.
     pub mine: Vec<Item>,
+    /// Every repository the account reaches, last pushed first.
+    pub repos: Vec<Repo>,
     pub error: Option<String>,
 }
 
@@ -56,8 +73,9 @@ pub fn installed() -> bool {
     gh(Path::new("."), &["--version"]).is_ok()
 }
 
-/// Everything the panel shows. Blocking: run it off the UI thread.
-pub fn load(root: &Path) -> Hub {
+/// Everything the panel shows; `dirs` are folders that may hold clones (looked for in
+/// them and one level down). Blocking: run it off the UI thread.
+pub fn load(root: &Path, dirs: &[PathBuf]) -> Hub {
     let mut hub = Hub { installed: installed(), ..Default::default() };
     if !hub.installed {
         return hub;
@@ -89,7 +107,66 @@ pub fn load(root: &Path) -> Hub {
     hub.mine = gh(root, &["search", "prs", "--author=@me", "--state=open", "--limit", "20", "--json", SEARCH])
         .map(|j| parse_items(&j))
         .unwrap_or_default();
+    let list = gh(root, &["api", "--paginate", "user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member"]).unwrap_or_default();
+    hub.repos = parse_repos(&list);
+    let clones = local_clones(dirs);
+    for r in &mut hub.repos {
+        r.local = clones.get(&r.full.to_lowercase()).cloned();
+    }
     hub
+}
+
+/// `gh api --paginate` prints one JSON array per page, back to back.
+fn parse_repos(text: &str) -> Vec<Repo> {
+    serde_json::Deserializer::from_str(text)
+        .into_iter::<Value>()
+        .map_while(Result::ok)
+        .flat_map(|page| page.as_array().cloned().unwrap_or_default())
+        .filter_map(|r| {
+            let s = |k: &str| r[k].as_str().unwrap_or("").to_string();
+            Some(Repo {
+                full: r["full_name"].as_str()?.to_string(),
+                about: s("description"),
+                private: r["private"].as_bool().unwrap_or(false),
+                url: s("html_url"),
+                clone: s("clone_url"),
+                pushed: s("pushed_at").chars().take(10).collect(),
+                local: None,
+            })
+        })
+        .collect()
+}
+
+/// owner/name of a GitHub remote URL (https or ssh), lowercased.
+fn repo_of(url: &str) -> Option<String> {
+    let rest = url.split_once("github.com")?.1.trim_start_matches([':', '/']);
+    let rest = rest.trim_end_matches('/').trim_end_matches(".git");
+    let mut p = rest.split('/');
+    Some(format!("{}/{}", p.next()?, p.next()?).to_lowercase())
+}
+
+/// The GitHub repositories cloned in `dirs` or their subfolders, by owner/name.
+pub fn local_clones(dirs: &[PathBuf]) -> HashMap<String, PathBuf> {
+    let mut out = HashMap::new();
+    let mut look = |d: &Path| {
+        let Ok(cfg) = std::fs::read_to_string(d.join(".git").join("config")) else { return };
+        for l in cfg.lines() {
+            if let Some(url) = l.trim().strip_prefix("url = ")
+                && let Some(r) = repo_of(url)
+            {
+                out.entry(r).or_insert_with(|| d.to_path_buf());
+            }
+        }
+    };
+    for d in dirs {
+        look(d);
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                look(&e.path());
+            }
+        }
+    }
+    out
 }
 
 /// Signed in at all (cheap, for polling while the user finishes signing in).
@@ -160,5 +237,9 @@ mod tests {
         let issues = parse_items(r#"[{"number":3,"title":"Bug","url":"u","author":{"login":"x"},"labels":[{"name":"bug"}]}]"#);
         assert_eq!(issues[0].detail, "x · bug");
         assert!(parse_items("not json").is_empty());
+        let repos = parse_repos(r#"[{"full_name":"a/b","private":true,"pushed_at":"2026-12-01T10:00:00Z"}][{"full_name":"c/d"}]"#);
+        assert_eq!((repos.len(), repos[0].pushed.as_str(), repos[0].private), (2, "2026-12-01", true));
+        assert_eq!(repo_of("git@github.com:Octo/Ki.git").as_deref(), Some("octo/ki"));
+        assert_eq!(repo_of("https://github.com/octo/ki").as_deref(), Some("octo/ki"));
     }
 }

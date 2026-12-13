@@ -405,7 +405,7 @@ fn panel_name(p: Panel) -> &'static str {
         Panel::Search => "Search",
         Panel::Git => "Source control",
         Panel::Extensions => "Extensions",
-        Panel::Profile => "Profile",
+        Panel::Profile => "GitHub",
         Panel::Problems => "Problems",
         Panel::Debug => "Run and debug",
         Panel::History => "History",
@@ -1303,6 +1303,7 @@ enum Field {
     TreeName,
     ExtQuery,
     WebUrl,
+    RepoQuery,
     /// A text setting being edited (its draft is `set_draft`).
     SetText(settings::Key),
 }
@@ -1497,6 +1498,9 @@ struct Ki {
     /// Dev servers found when the start page opened.
     web_ports: Vec<u16>,
     dock_menu: bool,
+    /// The GitHub panel's repository filter, and whether it lists them all.
+    repo_query: String,
+    repos_all: bool,
     history: Vec<git::Commit>,
     /// The commit opened in History, with its files.
     history_open: Option<(String, Vec<(char, String)>)>,
@@ -2090,6 +2094,8 @@ impl Ki {
             web_url: String::new(),
             web_ports: vec![],
             dock_menu: false,
+            repo_query: String::new(),
+            repos_all: false,
             history: vec![],
             history_open: None,
             account_shut: None,
@@ -5189,6 +5195,44 @@ impl Ki {
         rows
     }
 
+    /// Asks where to put a clone of `choice` (a repository URL), clones it there and opens it.
+    fn clone_prompt(&mut self, choice: String, window: &mut Window, cx: &mut Context<Self>) {
+            let Some(name) = remote::repo_dir(&choice) else {
+                self.status = Some("That doesn't look like a repository URL".into());
+                return;
+            };
+            self.guard_unsaved(None, window, cx, move |_, _, cx| {
+                let rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("Clone here".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    let Ok(Ok(Some(mut paths))) = rx.await else { return };
+                    let Some(parent) = paths.pop() else { return };
+                    let dest = parent.join(&name);
+                    let _ = this.update(cx, |this, cx| {
+                        this.status = Some(format!("Cloning {choice}…").into());
+                        cx.notify();
+                    });
+                    let (url, d) = (choice.clone(), dest.clone());
+                    let r = cx.background_executor().spawn(async move { remote::clone(&url, &d) }).await;
+                    let _ = this.update(cx, |this, cx| {
+                        match r {
+                            Ok(()) => {
+                                this.status = Some(format!("Cloned into {}", dest.display()).into());
+                                this.set_root(dest);
+                            }
+                            Err(e) => this.status = Some(format!("Clone failed: {e}").into()),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            });
+    }
+
     fn pick_commit(&mut self, what: remote::Pick, choice: String, window: &mut Window, cx: &mut Context<Self>) {
         self.popover = Popover::None;
         match what {
@@ -5196,42 +5240,7 @@ impl Ki {
                 Some(home) => self.guard_unsaved(None, window, cx, move |this, _, _| this.set_root(home)),
                 None => self.status = Some(format!("Could not find the home folder of {choice}").into()),
             },
-            remote::Pick::Clone => {
-                let Some(name) = remote::repo_dir(&choice) else {
-                    self.status = Some("That doesn't look like a repository URL".into());
-                    return;
-                };
-                self.guard_unsaved(None, window, cx, move |_, _, cx| {
-                    let rx = cx.prompt_for_paths(PathPromptOptions {
-                        files: false,
-                        directories: true,
-                        multiple: false,
-                        prompt: Some("Clone here".into()),
-                    });
-                    cx.spawn(async move |this, cx| {
-                        let Ok(Ok(Some(mut paths))) = rx.await else { return };
-                        let Some(parent) = paths.pop() else { return };
-                        let dest = parent.join(&name);
-                        let _ = this.update(cx, |this, cx| {
-                            this.status = Some(format!("Cloning {choice}…").into());
-                            cx.notify();
-                        });
-                        let (url, d) = (choice.clone(), dest.clone());
-                        let r = cx.background_executor().spawn(async move { remote::clone(&url, &d) }).await;
-                        let _ = this.update(cx, |this, cx| {
-                            match r {
-                                Ok(()) => {
-                                    this.status = Some(format!("Cloned into {}", dest.display()).into());
-                                    this.set_root(dest);
-                                }
-                                Err(e) => this.status = Some(format!("Clone failed: {e}").into()),
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                });
-            }
+            remote::Pick::Clone => self.clone_prompt(choice, window, cx),
             remote::Pick::Ssh => {
                 let host = choice.trim().to_string();
                 if remote::sshfs_installed() {
@@ -5866,6 +5875,7 @@ impl Ki {
             Field::TreeName => &mut self.tree_name,
             Field::ExtQuery => &mut self.ext_query,
             Field::WebUrl => &mut self.web_url,
+            Field::RepoQuery => &mut self.repo_query,
             Field::SetText(_) => &mut self.set_draft,
         }
     }
@@ -5882,6 +5892,7 @@ impl Ki {
             Field::TreeName => &self.tree_name,
             Field::ExtQuery => &self.ext_query,
             Field::WebUrl => &self.web_url,
+            Field::RepoQuery => &self.repo_query,
             Field::SetText(_) => &self.set_draft,
         }
     }
@@ -6060,7 +6071,7 @@ impl Ki {
             Field::Find => self.find_step(1, false),
             Field::Replace => self.replace_one(),
             Field::Rename => self.do_rename(),
-            Field::Settings | Field::ExtQuery => self.field = None,
+            Field::Settings | Field::ExtQuery | Field::RepoQuery => self.field = None,
             Field::WebUrl => self.web_submit(),
             Field::TreeName => self.tree_commit(),
             Field::SetText(k) => {
@@ -9396,60 +9407,101 @@ impl Ki {
         }
     }
 
+    /// GitHub: the account's repositories (switch to one, or clone it), this project's
+    /// pull requests and issues, and reviews. The account itself lives in the avatar menu.
     fn profile_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
-        let p = &self.profile;
-        let line = |ic: &'static str, text: Option<String>, missing: &'static str| {
-            div()
-                .min_h(u(ROW_H))
-                .flex()
-                .items_center()
-                .gap(u(8.))
-                .px(u(10.))
-                .child(icon(ic, TEXT_2))
-                .child(match text {
-                    Some(t) => clip(t),
-                    None => clip(missing).text_color(rgba(TEXT_3)),
-                })
+        d.child(div().id("hub-scroll").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().pb(u(8.)).child(self.github_section(cx)))
+    }
+
+    /// Opens a repository from the GitHub panel: the project itself does nothing, a clone
+    /// on this computer opens in this window, anything else is cloned first.
+    fn repo_open(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = self.hub.as_ref().and_then(|h| h.repos.get(i)) else { return };
+        match r.local.clone() {
+            Some(p) if p == self.root => {}
+            Some(p) => self.guard_unsaved(None, window, cx, move |this, _, _| this.set_root(p)),
+            None => {
+                let url = r.clone.clone();
+                self.clone_prompt(url, window, cx);
+            }
+        }
+    }
+
+    /// One repository row: its state on the left (open here, on this computer, or only on
+    /// GitHub), name and owner, and what it is about.
+    fn repo_row(&self, i: usize, r: &github::Repo, cx: &mut Context<Self>) -> AnyElement {
+        let here = r.local.as_deref() == Some(self.root.as_path());
+        let (owner, name) = r.full.split_once('/').unwrap_or(("", &r.full));
+        let (ic, color, hint) = match (&r.local, here) {
+            (_, true) => ("circle-check", FOCUS, "Open in this window".to_string()),
+            (Some(p), _) => ("folder", TEXT_2, format!("Open {}", p.display())),
+            (None, _) => ("cloud", TEXT_3, "Clone it, then open it".to_string()),
         };
-        let unset = p.name.is_none() || p.email.is_none();
-        d.child(self.github_section(cx))
-            .child(section_head("Git identity".to_string()))
-            .child(line("circle-user", p.name.clone(), "No name set"))
-            .child(line("at-sign", p.email.clone(), "No email set"))
-            .when(unset, |d| {
-                d.child(
-                    div()
-                        .px(u(10.))
-                        .text_size(u(TINY_SIZE))
-                        .text_color(rgba(TEXT_3))
-                        .child("Set them with git config --global user.name and user.email."),
-                )
-            })
-            .child(section_head("Repository".to_string()))
-            .child(match p.web.clone() {
-                Some(url) => div()
-                    .id("open-remote")
-                    .min_h(u(ROW_H))
+        let url = r.url.clone();
+        let detail = if r.about.is_empty() { format!("{owner} · {}", r.pushed) } else { format!("{owner} · {}", r.about) };
+        div()
+            .id(("repo", i))
+            .group("repo-row")
+            .h(u(44.))
+            .px(u(10.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(u(10.))
+            .rounded(u(R_ROW))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+            .when(here, |d| d.bg(rgba(SELECT)))
+            .child(icon_sized(ic, color, ICON_SM))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
-                    .gap(u(8.))
-                    .px(u(10.))
-                    .rounded(u(R_ROW))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
-                    .child(icon("external-link", TEXT_2))
-                    .child(clip_path(url.trim_start_matches("https://").to_string()))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
-                    .into_any_element(),
-                None => line("git-branch", None, "No remote named origin").into_any_element(),
-            })
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(u(6.))
+                            .min_w_0()
+                            .child(clip(name.to_string()).text_color(rgba(TEXT_STRONG)))
+                            .when(r.private, |d| d.child(icon_sized("lock", TEXT_3, 12.))),
+                    )
+                    .child(clip(detail).text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3))),
+            )
+            .child(
+                icon_button(("repo-web", i), "external-link")
+                    .size(u(24.))
+                    .flex_none()
+                    .invisible()
+                    .group_hover("repo-row", |s| s.visible())
+                    .tooltip(tip("Open on GitHub", None))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.open_url(&url);
+                    })),
+            )
+            .tooltip(tip(hint, None))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.repo_open(i, window, cx);
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     fn hub_refresh(&mut self, cx: &mut Context<Self>) {
         self.hub_busy = true;
         let root = self.root.clone();
+        // Clones are looked for in recent folders, beside them, and beside this one.
+        let mut dirs = recent_folders();
+        dirs.push(root.clone());
+        let near: Vec<PathBuf> = dirs.iter().filter_map(|d| d.parent().map(Path::to_path_buf)).collect();
+        dirs.extend(near);
+        dirs.sort();
+        dirs.dedup();
         cx.spawn(async move |this, cx| {
-            let hub = cx.background_executor().spawn(async move { github::load(&root) }).await;
+            let hub = cx.background_executor().spawn(async move { github::load(&root, &dirs) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.hub = Some(hub);
                 this.hub_busy = false;
@@ -9541,14 +9593,17 @@ impl Ki {
             None => "Not signed in to GitHub".into(),
         };
         let mut rows: Vec<Option<(&'static str, &'static str, Act)>> = vec![Some((
-            "account",
-            "Account and GitHub",
+            "github",
+            "Repositories and pull requests",
             std::rc::Rc::new(|this: &mut Ki, _: &mut Window, _: &mut Context<Ki>| this.show_panel(Panel::Profile)),
         ))];
         match acc {
             Some(a) => {
                 let url = a.url.clone();
-                rows.push(Some(("github", "Open your GitHub profile", std::rc::Rc::new(move |_: &mut Ki, _: &mut Window, cx: &mut Context<Ki>| cx.open_url(&url)))));
+                rows.push(Some(("external-link", "Your profile on GitHub", std::rc::Rc::new(move |_: &mut Ki, _: &mut Window, cx: &mut Context<Ki>| cx.open_url(&url)))));
+                rows.push(Some(("repo-clone", "Clone a repository…", std::rc::Rc::new(|this: &mut Ki, w: &mut Window, cx: &mut Context<Ki>| this.run(Cmd::RemoteClone, w, cx)))));
+                rows.push(Some(("refresh", "Refresh GitHub", std::rc::Rc::new(|this: &mut Ki, _: &mut Window, _: &mut Context<Ki>| this.hub_want = true))));
+                rows.push(None);
                 rows.push(Some(("sign-out", "Sign out of GitHub", std::rc::Rc::new(|this: &mut Ki, _: &mut Window, cx: &mut Context<Ki>| this.hub_sign_out(cx)))));
             }
             None => rows.push(Some(("sign-in", "Sign in with GitHub…", std::rc::Rc::new(|this: &mut Ki, _: &mut Window, cx: &mut Context<Ki>| this.hub_sign_in(cx))))),
@@ -9663,58 +9718,7 @@ impl Ki {
                     ),
                 );
         };
-        let url = a.url.clone();
-        let account = div()
-            .mx(u(6.))
-            .mt(u(8.))
-            .mb(u(4.))
-            .p(u(10.))
-            .flex()
-            .flex_col()
-            .gap(u(8.))
-            .rounded(u(R_ROW))
-            .bg(rgba(RAISED))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(10.))
-                    .child(avatar(&a.login, 36.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(clip(a.name.clone()).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)))
-                            .child(clip(format!("@{}", a.login)).text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3))),
-                    ),
-            )
-            // Its actions on their own row, so a narrow sidebar never squeezes the name.
-            .child(div().flex().items_center().gap(u(4.)).pl(u(46.)).child(
-                icon_button("gh-refresh", "refresh")
-                    .size(u(26.))
-                    .tooltip(tip(if self.hub_busy { "Refreshing…" } else { "Refresh" }, None))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.hub_want = true;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                icon_button("gh-profile", "external-link")
-                    .size(u(26.))
-                    .tooltip(tip("Open your GitHub profile", None))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
-            )
-            .child(
-                icon_button("gh-sign-out", "sign-out")
-                    .size(u(26.))
-                    .tooltip(tip("Sign out of GitHub (the GitHub CLI on this computer)", None))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.hub_sign_out(cx);
-                        cx.notify();
-                    })),
-            ));
+        let _ = a;
         let head = |title: &str, n: usize, new: Option<(&'static str, &'static str)>, cx: &mut Context<Self>| {
             section_head(title.to_string())
                 .child(div().text_size(u(TINY_SIZE)).font_weight(FontWeight::NORMAL).text_color(rgba(TEXT_3)).child(n.to_string()))
@@ -9730,7 +9734,52 @@ impl Ki {
                     )
                 })
         };
-        let mut col = col.child(account);
+        let q = self.repo_query.trim().to_lowercase();
+        let found: Vec<(usize, &github::Repo)> = h
+            .repos
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| q.is_empty() || r.full.to_lowercase().contains(&q) || r.about.to_lowercase().contains(&q))
+            .collect();
+        const FEW: usize = 6;
+        let shown = if self.repos_all || !q.is_empty() { found.len() } else { found.len().min(FEW) };
+        let mut col = col
+            .child(head("Repositories", h.repos.len(), None, cx).child(
+                icon_button("gh-refresh", "refresh")
+                    .size(u(22.))
+                    .tooltip(tip(if self.hub_busy { "Refreshing…" } else { "Refresh" }, None))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hub_want = true;
+                        cx.notify();
+                    })),
+            ))
+            .child(div().px(u(2.)).pb(u(4.)).child(self.text_field("repo-search", Field::RepoQuery, "Find a repository", cx)));
+        for (i, r) in found.iter().take(shown) {
+            col = col.child(self.repo_row(*i, r, cx));
+        }
+        if found.is_empty() {
+            col = col.child(note(if h.repos.is_empty() { "No repositories on this account yet." } else { "No repository matches." }));
+        } else if found.len() > shown || (self.repos_all && q.is_empty() && found.len() > FEW) {
+            let all = self.repos_all;
+            col = col.child(
+                div()
+                    .id("repos-more")
+                    .h(u(30.))
+                    .px(u(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(u(R_ROW))
+                    .cursor_pointer()
+                    .text_size(u(SMALL_SIZE))
+                    .text_color(rgba(TEXT_2))
+                    .hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT)))
+                    .child(if all { "Show fewer".to_string() } else { format!("Show all {}", found.len()) })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.repos_all = !all;
+                        cx.notify();
+                    })),
+            );
+        }
         if let Some(e) = &h.error {
             col = col.child(div().px(u(10.)).pb(u(6.)).text_size(u(TINY_SIZE)).text_color(rgba(DIAG_WARN)).whitespace_normal().child(e.clone()));
         }

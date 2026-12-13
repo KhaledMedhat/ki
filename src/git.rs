@@ -114,28 +114,15 @@ fn config(root: &Path, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Who commits are made as, and where the project lives online.
+/// Who commits are made as.
 #[derive(Clone, Debug, Default)]
 pub struct Profile {
     pub name: Option<String>,
-    pub email: Option<String>,
-    pub web: Option<String>,
 }
 
 pub fn profile(root: &Path) -> Profile {
     Profile {
         name: config(root, "user.name"),
-        email: config(root, "user.email"),
-        web: config(root, "remote.origin.url").map(|u| web_url(&u)),
-    }
-}
-
-/// git@github.com:me/ki.git or https://github.com/me/ki.git -> https://github.com/me/ki
-fn web_url(remote: &str) -> String {
-    let r = remote.trim_end_matches(".git");
-    match r.strip_prefix("git@") {
-        Some(rest) => format!("https://{}", rest.replacen(':', "/", 1)),
-        None => r.to_string(),
     }
 }
 
@@ -358,18 +345,6 @@ mod tests {
         );
         assert_eq!(parse("## main\0").ahead, None);
         assert_eq!(parse("## main...origin/main\0").ahead, Some(0));
-    }
-
-    #[test]
-    fn remote_to_web() {
-        assert_eq!(
-            web_url("git@github.com:me/ki.git"),
-            "https://github.com/me/ki"
-        );
-        assert_eq!(
-            web_url("https://github.com/me/ki.git"),
-            "https://github.com/me/ki"
-        );
     }
 
     #[test]
