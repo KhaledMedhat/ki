@@ -43,13 +43,78 @@ use gpui::{
     ElementId, ExternalPaths, ElementInputHandler, EntityInputHandler, FocusHandle, Font, FontWeight,
     HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions,
     Pixels, Point, PromptLevel, ScrollEvent, ScrollHandle, ScrollStrategy, ShapedLine,
-    SharedString, Stateful, StyledText, Svg, TextRun, TitlebarOptions, UTF16Selection,
+    SharedString, Stateful, StyledText, Svg, TextLayout, TextRun, TitlebarOptions, UTF16Selection,
     UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, anchored,
     canvas, deferred, div, font, img, point, prelude::*, px, size, svg, uniform_list,
 };
 use gpui_platform::application;
 use keymap::{COMMANDS, Cmd, Keymap};
 use theme::*;
+
+// ---------- text box caret movement (byte offsets) ----------
+
+fn prev_char(s: &str, i: usize) -> usize {
+    s[..i].char_indices().next_back().map_or(0, |(j, _)| j)
+}
+
+fn next_char(s: &str, i: usize) -> usize {
+    s[i..].chars().next().map_or(i, |c| i + c.len_utf8())
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The start of the word before `i` (Ctrl Left, Ctrl Backspace).
+fn prev_word(s: &str, i: usize) -> usize {
+    let mut j = i;
+    while j > 0 && !s[prev_char(s, j)..].starts_with(is_word) {
+        j = prev_char(s, j);
+    }
+    while j > 0 && s[prev_char(s, j)..].starts_with(is_word) {
+        j = prev_char(s, j);
+    }
+    j
+}
+
+/// The end of the word after `i` (Ctrl Right, Ctrl Delete).
+fn next_word(s: &str, i: usize) -> usize {
+    let mut j = i;
+    while j < s.len() && !s[j..].starts_with(is_word) {
+        j = next_char(s, j);
+    }
+    while j < s.len() && s[j..].starts_with(is_word) {
+        j = next_char(s, j);
+    }
+    j
+}
+
+/// The word (or run of other characters) around `i`, for a double-click.
+fn word_at(s: &str, i: usize) -> (usize, usize) {
+    let w = s[i..].chars().next().or_else(|| s[..i].chars().next_back()).is_some_and(is_word);
+    let same = |c: char| is_word(c) == w && !c.is_whitespace() || w && is_word(c);
+    let mut a = i;
+    while a > 0 && s[prev_char(s, a)..].chars().next().is_some_and(same) {
+        a = prev_char(s, a);
+    }
+    let mut b = i;
+    while b < s.len() && s[b..].chars().next().is_some_and(same) {
+        b = next_char(s, b);
+    }
+    (a, b)
+}
+
+#[test]
+fn caret_moves_by_words() {
+    let s = "let foo_bar = 1;";
+    assert_eq!(prev_word(s, s.len()), 14);
+    assert_eq!(prev_word(s, 11), 4);
+    assert_eq!(next_word(s, 0), 3);
+    assert_eq!(next_word(s, 3), 11);
+    assert_eq!(word_at(s, 6), (4, 11));
+    assert_eq!(prev_char("aé", 3), 1);
+    assert_eq!(next_char("éa", 0), 2);
+}
 
 /// Names the file tree, Go to file and Search leave out (Settings, Hide files and folders).
 static EXCLUDE: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
@@ -98,52 +163,94 @@ fn globs_match_names() {
 const MAX_FILES: usize = 20_000;
 const MAX_RESULTS: usize = 12;
 
-// ---------- assets (icons are Phosphor, regular weight, MIT licence: assets/icons/LICENSE;
+// ---------- assets (icons are VS Code's Codicons, CC BY 4.0: assets/icons/LICENSE;
 // language logos are devicon, MIT licence: assets/logos/LICENSE) ----------
 
 macro_rules! embed {
     ($($p:literal),* $(,)?) => { &[$(($p, include_bytes!(concat!("../assets/", $p)) as &[u8])),*] };
 }
 const ASSETS: &[(&str, &[u8])] = embed!(
-    "brand/ki.svg",
-    "icons/search.svg",
-    "icons/git-branch.svg",
-    "icons/play.svg",
-    "icons/chevron-right.svg",
-    "icons/chevron-down.svg",
-    "icons/x.svg",
-    "icons/minus.svg",
-    "icons/square.svg",
-    "icons/panel-left.svg",
+    "icons/account.svg",
+    "icons/arrow-down.svg",
+    "icons/arrow-up-from-line.svg",
     "icons/arrow-up.svg",
     "icons/at-sign.svg",
-    "icons/sparkles.svg",
-    "icons/terminal.svg",
-    "icons/file-plus.svg",
-    "icons/folder-plus.svg",
-    "icons/refresh.svg",
+    "icons/attach.svg",
+    "icons/bell.svg",
+    "icons/blocks.svg",
+    "icons/case-sensitive.svg",
+    "icons/check.svg",
+    "icons/chevron-down.svg",
+    "icons/chevron-right.svg",
+    "icons/circle-check.svg",
+    "icons/circle-user.svg",
+    "icons/close-all.svg",
+    "icons/cloud.svg",
     "icons/collapse.svg",
     "icons/columns.svg",
-    "icons/palette.svg",
-    "icons/folder.svg",
-    "icons/folder-search.svg",
-    "icons/folder-open.svg",
-    "icons/file-code.svg",
-    "icons/file.svg",
-    "icons/keyboard.svg",
-    "icons/rotate-ccw.svg",
     "icons/command.svg",
-    "icons/menu.svg",
-    "icons/circle-user.svg",
-    "icons/git-compare.svg",
+    "icons/copy.svg",
+    "icons/corner-down-left.svg",
+    "icons/debug-alt.svg",
+    "icons/edit.svg",
+    "icons/ellipsis.svg",
+    "icons/error.svg",
+    "icons/extensions.svg",
     "icons/external-link.svg",
-    "icons/arrow-up-from-line.svg",
+    "icons/file-code.svg",
+    "icons/file-media.svg",
+    "icons/file-plus.svg",
+    "icons/file.svg",
     "icons/files.svg",
-    "icons/blocks.svg",
+    "icons/folder-open.svg",
+    "icons/folder-plus.svg",
+    "icons/folder-search.svg",
+    "icons/folder.svg",
+    "icons/git-branch.svg",
+    "icons/git-compare.svg",
+    "icons/github.svg",
+    "icons/globe.svg",
+    "icons/go-to-file.svg",
+    "icons/history.svg",
+    "icons/info.svg",
+    "icons/keyboard.svg",
+    "icons/link.svg",
+    "icons/lock.svg",
+    "icons/menu.svg",
+    "icons/message-square.svg",
+    "icons/minus.svg",
+    "icons/palette.svg",
+    "icons/panel-bottom.svg",
+    "icons/panel-left.svg",
+    "icons/panel-right.svg",
+    "icons/play.svg",
+    "icons/plug.svg",
+    "icons/plus.svg",
+    "icons/refresh.svg",
+    "icons/remote.svg",
+    "icons/repo-clone.svg",
+    "icons/rotate-ccw.svg",
+    "icons/search.svg",
+    "icons/server.svg",
     "icons/settings.svg",
-    "icons/plus.svg", "icons/check.svg",
-    "icons/arrow-down.svg",
-    "icons/case-sensitive.svg",
+    "icons/sign-in.svg",
+    "icons/sign-out.svg",
+    "icons/source-control.svg",
+    "icons/sparkles.svg",
+    "icons/split.svg",
+    "icons/square.svg",
+    "icons/star.svg",
+    "icons/terminal-linux.svg",
+    "icons/terminal.svg",
+    "icons/text-cursor-input.svg",
+    "icons/trash.svg",
+    "icons/triangle-alert.svg",
+    "icons/type.svg",
+    "icons/unlock.svg",
+    "icons/verified.svg",
+    "icons/vm.svg",
+    "icons/warning.svg",
+    "icons/x.svg",
     "logos/bash.svg",
     "logos/c.svg",
     "logos/cplusplus.svg",
@@ -1103,6 +1210,13 @@ struct Ki {
     tree_name: String,
     set_draft: String,
     ext_query: String,
+    /// The focused text box's caret and the other end of its selection (byte offsets),
+    /// and which box they belong to (another box starts with the caret at its end).
+    fc: (usize, usize),
+    fc_of: Option<Field>,
+    /// Each text box's laid-out text from the last frame, for mouse clicks; the flag says
+    /// it has been painted (so it can be asked for positions).
+    field_layouts: RefCell<Vec<(Field, TextLayout, Rc<Cell<bool>>)>>,
     /// Open VSX themes seen this session (found or installed); `Ext::Vsx` indexes it.
     vsx: Vec<openvsx::Item>,
     vsx_installed: Vec<openvsx::Installed>,
@@ -1629,6 +1743,9 @@ impl Ki {
             tree_name: String::new(),
             set_draft: String::new(),
             ext_query: String::new(),
+            fc: (0, 0),
+            fc_of: None,
+            field_layouts: RefCell::default(),
             vsx: vec![],
             vsx_installed: vec![],
             vsx_hits: vec![],
@@ -4511,6 +4628,175 @@ impl Ki {
         }
     }
 
+    fn field_str(&self, f: Field) -> &str {
+        match f {
+            Field::Agent => &self.agent.input,
+            Field::Search => &self.query,
+            Field::Commit => &self.commit_msg,
+            Field::Find => &self.find_query,
+            Field::Replace => &self.find_with,
+            Field::Rename => &self.intel.rename_to,
+            Field::Settings => &self.set_query,
+            Field::TreeName => &self.tree_name,
+            Field::ExtQuery => &self.ext_query,
+            Field::SetText(_) => &self.set_draft,
+        }
+    }
+
+    /// The focused box's (caret, selection end), kept inside its text.
+    fn fc_get(&self) -> (usize, usize) {
+        let Some(f) = self.field else { return (0, 0) };
+        let s = self.field_str(f);
+        if self.fc_of != Some(f) {
+            return (s.len(), s.len());
+        }
+        let fix = |i: usize| {
+            let mut i = i.min(s.len());
+            while !s.is_char_boundary(i) {
+                i -= 1;
+            }
+            i
+        };
+        (fix(self.fc.0), fix(self.fc.1))
+    }
+
+    fn fc_set(&mut self, caret: usize, anchor: usize) {
+        self.fc = (caret, anchor);
+        self.fc_of = self.field;
+    }
+
+    /// Types `t` over the selection of the focused box `f`.
+    fn field_insert(&mut self, f: Field, t: &str) {
+        let (c, a) = self.fc_get();
+        let (lo, hi) = (c.min(a), c.max(a));
+        self.field_text(f).replace_range(lo..hi, t);
+        self.fc_set(lo + t.len(), lo + t.len());
+        self.field_changed(f);
+    }
+
+    fn field_selection(&self) -> Option<String> {
+        let f = self.field?;
+        let (c, a) = self.fc_get();
+        (c != a).then(|| self.field_str(f)[c.min(a)..c.max(a)].to_string())
+    }
+
+    /// Moves the caret of `f` to `to`, carrying the selection along with Shift.
+    fn field_move(&mut self, to: usize, shift: bool) {
+        let (_, a) = self.fc_get();
+        self.fc_set(to, if shift { a } else { to });
+    }
+
+    /// The byte offset under a mouse position in box `f`, from its last painted layout.
+    fn field_hit(&self, f: Field, p: Point<Pixels>) -> Option<usize> {
+        let layouts = self.field_layouts.borrow();
+        let (_, l, ready) = layouts.iter().find(|x| x.0 == f)?;
+        if !ready.get() {
+            return None;
+        }
+        let i = match l.index_for_position(p) {
+            Ok(i) | Err(i) => i,
+        };
+        let s = self.field_str(f);
+        let mut i = i.min(s.len());
+        while !s.is_char_boundary(i) {
+            i -= 1;
+        }
+        Some(i)
+    }
+
+    /// Mouse down in box `f`: focus it and put the caret where it was clicked; a double
+    /// click takes the word, a triple click everything, Shift extends the selection.
+    fn field_click(&mut self, f: Field, ev: &MouseDownEvent) {
+        let was = self.field == Some(f);
+        self.field = Some(f);
+        let len = self.field_str(f).len();
+        let i = self.field_hit(f, ev.position).unwrap_or(len);
+        let (_, a) = if was { self.fc_get() } else { (i, i) };
+        match ev.click_count {
+            2 => {
+                let (x, y) = word_at(self.field_str(f), i);
+                self.fc_set(y, x);
+            }
+            n if n >= 3 => self.fc_set(len, 0),
+            _ => self.fc_set(i, if ev.modifiers.shift { a } else { i }),
+        }
+    }
+
+    /// Mouse drag in box `f`: stretches the selection.
+    fn field_drag(&mut self, f: Field, ev: &MouseMoveEvent) -> bool {
+        if self.field != Some(f) || ev.pressed_button != Some(MouseButton::Left) {
+            return false;
+        }
+        let Some(i) = self.field_hit(f, ev.position) else { return false };
+        let (c, a) = self.fc_get();
+        if c == i {
+            return false;
+        }
+        self.fc_set(i, a);
+        true
+    }
+
+    /// The text of box `f` as it is drawn: the selection tinted and the caret painted where
+    /// it is, laid out so mouse clicks find their character. `key` names its scroll.
+    fn field_view(&self, f: Field, key: &'static str, placeholder: SharedString, multi: bool) -> AnyElement {
+        let focused = self.field == Some(f);
+        let value = self.field_str(f).to_string();
+        if value.is_empty() {
+            self.field_layouts.borrow_mut().retain(|x| x.0 != f);
+            return div()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .when(focused, |d| d.child(div().w(u(2.)).h(u(18.)).flex_none().bg(rgba(TEXT_STRONG))))
+                .child(clip(placeholder).text_color(rgba(TEXT_3)))
+                .into_any_element();
+        }
+        let (c, a) = if focused { self.fc_get() } else { (0, 0) };
+        let (lo, hi) = (c.min(a), c.max(a));
+        let sel = HighlightStyle { background_color: Some(rgba(CODE_SELECT).into()), ..Default::default() };
+        let text = StyledText::new(value.clone()).with_highlights((lo < hi).then_some((lo..hi, sel)));
+        let layout = text.layout().clone();
+        let ready = Rc::new(Cell::new(false));
+        {
+            let mut v = self.field_layouts.borrow_mut();
+            v.retain(|x| x.0 != f);
+            v.push((f, layout.clone(), ready.clone()));
+        }
+        let caret = rgba(TEXT_STRONG);
+        let painted = canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                ready.set(true);
+                if focused && let Some(p) = layout.position_for_index(c) {
+                    let h = layout.line_height();
+                    window.paint_quad(gpui::fill(Bounds::new(p, size(u(2.), h)), caret));
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+        let body = div().relative().text_color(rgba(TEXT_STRONG)).child(text).child(painted);
+        if multi {
+            return body.min_w_0().into_any_element();
+        }
+        // One line: it scrolls sideways; typing at the end keeps the end in view.
+        let h = self.sh(key);
+        if focused && c == value.len() {
+            h.set_offset(point(px(-100_000.), px(0.)));
+        } else if !focused {
+            h.set_offset(point(px(0.), px(0.)));
+        }
+        div()
+            .id(SharedString::from(format!("{key}-text")))
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
+            .track_scroll(&h)
+            .whitespace_nowrap()
+            .child(body.flex_none())
+            .into_any_element()
+    }
+
     fn submit_field(&mut self, f: Field) {
         match f {
             Field::Search => {
@@ -4551,19 +4837,69 @@ impl Ki {
         let f = self.field?;
         let ks = &ev.keystroke;
         let key = ks.key.as_str();
+        let shift = ks.modifiers.shift;
+        let (c, a) = self.fc_get();
         if ks.modifiers.control {
+            let s = self.field_str(f);
             return match key {
                 "v" => {
                     let t = cx.read_from_clipboard().and_then(|c| c.text())?;
                     let t = if f == Field::Agent { t.as_str() } else { t.lines().next().unwrap_or("") };
-                    self.field_text(f).push_str(t);
-                    self.field_changed(f);
+                    self.field_insert(f, t);
+                    Some(true)
+                }
+                "a" => {
+                    let len = s.len();
+                    self.fc_set(len, 0);
+                    Some(true)
+                }
+                "c" | "x" => {
+                    if let Some(t) = self.field_selection() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(t));
+                        if key == "x" {
+                            self.field_insert(f, "");
+                        }
+                    }
+                    Some(true)
+                }
+                "left" => {
+                    let to = prev_word(s, c);
+                    self.field_move(to, shift);
+                    Some(true)
+                }
+                "right" => {
+                    let to = next_word(s, c);
+                    self.field_move(to, shift);
+                    Some(true)
+                }
+                "backspace" | "delete" => {
+                    if c == a {
+                        let to = if key == "delete" { next_word(s, c) } else { prev_word(s, c) };
+                        self.fc_set(to, c);
+                    }
+                    self.field_insert(f, "");
                     Some(true)
                 }
                 // Editing keys would act on the hidden file: keep them here.
-                "a" | "c" | "x" | "z" | "y" | "backspace" => Some(true),
+                "z" | "y" => Some(true),
                 _ => None,
             };
+        }
+        {
+            let s = self.field_str(f);
+            let moved = match key {
+                "left" if c != a && !shift => Some(c.min(a)),
+                "right" if c != a && !shift => Some(c.max(a)),
+                "left" => Some(prev_char(s, c)),
+                "right" => Some(next_char(s, c)),
+                "home" => Some(if f == Field::Agent { s[..c].rfind('\n').map_or(0, |i| i + 1) } else { 0 }),
+                "end" => Some(if f == Field::Agent { s[c..].find('\n').map_or(s.len(), |i| c + i) } else { s.len() }),
+                _ => None,
+            };
+            if let Some(to) = moved {
+                self.field_move(to, shift);
+                return Some(true);
+            }
         }
         let finding = matches!(f, Field::Find | Field::Replace);
         match key {
@@ -4582,10 +4918,15 @@ impl Ki {
                 self.tree_focus = true;
             }
             "escape" => self.field = None,
-            "backspace" => {
-                self.field_text(f).pop();
-                self.field_changed(f);
+            "backspace" | "delete" => {
+                if c == a {
+                    let s = self.field_str(f);
+                    let to = if key == "delete" { next_char(s, c) } else { prev_char(s, c) };
+                    self.fc_set(to, c);
+                }
+                self.field_insert(f, "");
             }
+            "enter" if f == Field::Agent && shift => self.field_insert(f, "\n"),
             "enter" if f == Field::Find && ks.modifiers.shift => self.find_step(-1, false),
             "enter" => self.submit_field(f),
             "tab" if finding && self.find_replace => {
@@ -4604,8 +4945,7 @@ impl Ki {
                 if self.active_tab().is_some_and(|t| t.buf().is_some()) {
                     return Some(false);
                 }
-                self.field_text(f).push_str(ch);
-                self.field_changed(f);
+                self.field_insert(f, ch);
             }
         }
         Some(true)
@@ -6389,19 +6729,6 @@ impl Ki {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let focused = self.field == Some(f);
-        let value = match f {
-            Field::Agent => self.agent.input.clone(),
-            Field::Search => self.query.clone(),
-            Field::Commit => self.commit_msg.clone(),
-            Field::Find => self.find_query.clone(),
-            Field::Replace => self.find_with.clone(),
-            Field::Rename => self.intel.rename_to.clone(),
-            Field::Settings => self.set_query.clone(),
-            Field::TreeName => self.tree_name.clone(),
-            Field::ExtQuery => self.ext_query.clone(),
-            Field::SetText(_) => self.set_draft.clone(),
-        };
-        let empty = value.is_empty();
         div()
             .id(id)
             .h(u(34.))
@@ -6413,23 +6740,21 @@ impl Ki {
             .bg(rgba(OVERLAY))
             .border_1()
             .border_color(rgba(if focused { FOCUS } else { LINE_STRONG }))
+            .when(!focused, |d| d.hover(|s| s.border_color(rgba(ACCENT_LINE))))
             .cursor_text()
-            .when(!empty, |d| {
-                d.child(clip_path(value).text_color(rgba(TEXT_STRONG)))
-            })
-            .when(focused, |d| {
-                d.child(div().w(u(2.)).h(u(18.)).flex_none().bg(rgba(TEXT_STRONG)))
-            })
-            .when(empty, |d| {
-                d.child(clip(placeholder).text_color(rgba(TEXT_3)))
-            })
+            .child(self.field_view(f, id, placeholder.into(), false))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.field = Some(f);
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.field_click(f, ev);
                     cx.notify();
                 }),
             )
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if this.field_drag(f, ev) {
+                    cx.notify();
+                }
+            }))
     }
 
     fn search_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
@@ -10881,8 +11206,7 @@ impl EntityInputHandler for Ki {
                 }
                 if let Some(f) = self.field {
                     if select.is_none() {
-                        self.field_text(f).push_str(text);
-                        self.field_changed(f);
+                        self.field_insert(f, text);
                     }
                     cx.notify();
                     return;

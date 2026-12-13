@@ -29,9 +29,10 @@ Segoe UI 14px (13 secondary, 12 hints). Cascadia Mono 14px on 22px lines. Semibo
 
 ## Shape and spacing
 
-Rows 30px, popover items 36px, tabs 32px, top bar and status bar 32px. Radius: rows 8, cards 12, popovers 14, composer 16. Sidebar 280px, agent panel 380px. Buttons 32px (28px in the top bar). Icons: Phosphor, regular weight, 18px (15px in the top bar), so KI does not look like the Lucide-based editors.
+Rows 30px, popover items 36px, tabs 32px, top bar and status bar 32px. Radius: rows 8, cards 12, popovers 14, composer 16. Sidebar 280px, agent panel 380px. Buttons 32px (28px in the top bar). Icons: VS Code's own **Codicons** (CC BY 4.0, `assets/icons`, kept under KI's names so `icon("x")` stays), 18px (15px in the top bar): VS Code users read them without thinking.
 
 ## Components
+- **Text boxes** (every search, find, rename, commit, settings and agent box): real editing. A click puts the caret where it lands, dragging selects, a double-click takes the word, a triple-click everything, Shift-click extends. Left / Right / Home / End (Shift selects, Ctrl moves by word), Backspace / Delete (Ctrl by word), Ctrl A / C / X / V. The selection is the accent at 25%, the caret a 2 px TEXT_STRONG bar; a long one-line value scrolls sideways and keeps the end in view while typing. The border warms to the accent on hover. The agent box wraps; Shift Enter starts a new line.
 
 - **Project card** (sidebar top): opens the project popover (terminal, cargo run, reveal, open folder). Arrow keys + Enter, Esc closes, focus ring on the keyboard item.
 - **Quick open** (Ctrl P): centred popover over a scrim, typed query, fuzzy matches highlighted in FOCUS, ↑ ↓ Enter Esc.
