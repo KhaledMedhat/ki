@@ -524,6 +524,12 @@ impl Shell {
                     cmd.env("PROMPT_COMMAND", BASH_PROMPT);
                 }
                 Kind::Wsl => {
+                    // A project inside WSL: its own distribution, in its folder.
+                    if let Some(d) = crate::remote::wsl_distro(dir) {
+                        let s = dir.to_string_lossy();
+                        let linux: String = s.splitn(5, '\\').nth(4).unwrap_or("").replace('\\', "/");
+                        cmd.args(["-d", &d, "--cd", &format!("/{linux}")]);
+                    }
                     cmd.args(["-e", "bash", "-i"]);
                     cmd.env("PROMPT_COMMAND", BASH_PROMPT);
                     cmd.env("WSLENV", "PROMPT_COMMAND/u");

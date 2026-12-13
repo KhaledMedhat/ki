@@ -100,6 +100,11 @@ pub enum Cmd {
     About,
     SaveWorkspace,
     OpenWorkspace,
+    RemoteWsl,
+    RemoteClone,
+    RemoteSsh,
+    RemoteContainer,
+    RemoteCodespace,
 }
 
 /// (command, id in the file, label, default bindings, description).
@@ -194,6 +199,11 @@ pub const COMMANDS: &[(Cmd, &str, &str, &[&str], &str)] = &[
     (Cmd::PrevProblem, "previous_problem", "Previous problem", &["shift-f8"], "Jump to the previous error or warning"),
     (Cmd::About, "about", "About KI", &[], "Which KI version this is"),
     (Cmd::SaveWorkspace, "save_workspace", "Save workspace as…", &[], "Write the project and its added folders to a .code-workspace file (VS Code reads it too)"),
+    (Cmd::RemoteWsl, "remote_wsl", "Remote: Open folder in WSL…", &[], "Work in a WSL distribution's files, with its shell in the terminal"),
+    (Cmd::RemoteClone, "remote_clone", "Remote: Clone repository…", &[], "git clone a repository from a URL and open it"),
+    (Cmd::RemoteSsh, "remote_ssh", "Remote: Connect to host via SSH…", &[], "Open an SSH session to a host; with SSHFS-Win installed, its files too"),
+    (Cmd::RemoteContainer, "remote_container", "Remote: Reopen in dev container", &[], "Start this project's .devcontainer and open a shell inside it"),
+    (Cmd::RemoteCodespace, "remote_codespace", "Remote: Connect to codespace…", &[], "Open a shell in one of your GitHub codespaces (needs the gh CLI)"),
     (Cmd::OpenWorkspace, "open_workspace", "Open workspace from file…", &[], "Open a .code-workspace file: its first folder as the project, the rest added beside it"),
 ];
 

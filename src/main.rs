@@ -20,6 +20,7 @@ mod syntax;
 mod terminal;
 mod theme;
 mod openvsx;
+mod remote;
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -1144,6 +1145,13 @@ enum Popover {
         menu: usize,
         sel: Option<usize>,
     },
+    /// A remote choice: (label, detail) rows filtered by what is typed.
+    Pick {
+        what: remote::Pick,
+        query: String,
+        sel: usize,
+        items: Vec<(String, String)>,
+    },
 }
 
 /// What the sidebar shows, picked on the rail.
@@ -1180,7 +1188,7 @@ type Hits = Vec<(String, Vec<(usize, usize, String)>)>;
 /// The menu bar. `None` draws a separator.
 #[rustfmt::skip]
 const MENUS: &[(&str, &[Option<Cmd>])] = &[
-    ("File", &[Some(Cmd::NewFile), Some(Cmd::NewWindow), None, Some(Cmd::OpenFile), Some(Cmd::OpenFolder), Some(Cmd::OpenRecent), None, Some(Cmd::AddFolder), Some(Cmd::OpenWorkspace), Some(Cmd::SaveWorkspace), None, Some(Cmd::Save), Some(Cmd::SaveAs), Some(Cmd::SaveAll), None, Some(Cmd::Settings), Some(Cmd::Shortcuts), None, Some(Cmd::RevertFile), Some(Cmd::CloseTab), Some(Cmd::CloseAll), Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
+    ("File", &[Some(Cmd::NewFile), Some(Cmd::NewWindow), None, Some(Cmd::OpenFile), Some(Cmd::OpenFolder), Some(Cmd::OpenRecent), None, Some(Cmd::AddFolder), Some(Cmd::OpenWorkspace), Some(Cmd::SaveWorkspace), None, Some(Cmd::RemoteClone), Some(Cmd::RemoteWsl), Some(Cmd::RemoteSsh), Some(Cmd::RemoteContainer), Some(Cmd::RemoteCodespace), None, Some(Cmd::Save), Some(Cmd::SaveAs), Some(Cmd::SaveAll), None, Some(Cmd::Settings), Some(Cmd::Shortcuts), None, Some(Cmd::RevertFile), Some(Cmd::CloseTab), Some(Cmd::CloseAll), Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
     ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::ShowSearch), None, Some(Cmd::ToggleComment), Some(Cmd::Format), Some(Cmd::Rename), None, Some(Cmd::Fold), Some(Cmd::Unfold), Some(Cmd::FoldAll), Some(Cmd::UnfoldAll)]),
     ("Selection", &[Some(Cmd::SelectAll), None, Some(Cmd::CopyLineUp), Some(Cmd::CopyLineDown), Some(Cmd::MoveLineUp), Some(Cmd::MoveLineDown), Some(Cmd::Duplicate), None, Some(Cmd::CaretAbove), Some(Cmd::CaretBelow), Some(Cmd::AddNextOccurrence), Some(Cmd::SelectAllOccurrences)]),
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::SplitEditor), Some(Cmd::SingleEditor), None, Some(Cmd::ShowFiles), Some(Cmd::ShowSearch), Some(Cmd::ShowGit), Some(Cmd::ShowDebug), Some(Cmd::ShowExtensions), None, Some(Cmd::Problems), Some(Cmd::Terminal), None, Some(Cmd::ToggleWordWrap), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
@@ -3718,6 +3726,50 @@ impl Ki {
                 })
                 .detach();
             }),
+            Cmd::RemoteWsl => {
+                let items: Vec<(String, String)> =
+                    remote::distros().into_iter().map(|d| (d, "Open its home folder".into())).collect();
+                if items.is_empty() {
+                    self.status = Some("No WSL distribution found. Install one with: wsl --install".into());
+                } else {
+                    self.open_pick(remote::Pick::Wsl, items);
+                }
+            }
+            Cmd::RemoteClone => self.open_pick(remote::Pick::Clone, vec![]),
+            Cmd::RemoteSsh => {
+                let what = if remote::sshfs_installed() { "Open its files and a terminal" } else { "Open a terminal on it" };
+                let items = remote::ssh_hosts().into_iter().map(|h| (h, what.to_string())).collect();
+                self.open_pick(remote::Pick::Ssh, items);
+            }
+            Cmd::RemoteCodespace => {
+                self.status = Some("Looking for your codespaces…".into());
+                let task = cx.background_executor().spawn(async { remote::codespaces() });
+                cx.spawn(async move |this, cx| {
+                    let r = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        match r {
+                            Ok(v) if v.is_empty() => this.status = Some("You have no codespaces. Make one on github.com/codespaces".into()),
+                            Ok(v) => {
+                                this.status = None;
+                                this.open_pick(remote::Pick::Codespace, v);
+                            }
+                            Err(e) => this.status = Some(e.into()),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Cmd::RemoteContainer => {
+                if remote::devcontainer(&self.root).is_none() {
+                    self.status = Some("This project has no .devcontainer/devcontainer.json".into());
+                } else if !remote::has_cli("devcontainer") {
+                    self.status = Some("Needs the Dev Containers CLI and Docker: npm install -g @devcontainers/cli".into());
+                } else {
+                    self.term_new(cx);
+                    self.term_run("devcontainer up --workspace-folder . ; devcontainer exec --workspace-folder . bash", cx);
+                }
+            }
             Cmd::About => {
                 self.status = Some(format!("KI {} · a Rust code editor · github.com/KhaledMedhat/ki", env!("CARGO_PKG_VERSION")).into())
             }
@@ -4209,6 +4261,9 @@ impl Ki {
 
     /// The shell picked in Settings.
     fn default_shell(&self) -> terminal::Kind {
+        if remote::wsl_distro(&self.root).is_some() && self.shells.contains(&terminal::Kind::Wsl) {
+            return terminal::Kind::Wsl;
+        }
         let i = self.settings.get(settings::Key::Shell) as usize;
         let want = terminal::KINDS.get(i).map_or(terminal::Kind::Pwsh, |k| k.0);
         // Not installed: the first shell that is, as the menu shows it.
@@ -4749,6 +4804,210 @@ impl Ki {
         let col = (f32::from((x - left) / self.term_cw)).round().max(0.) as usize;
         self.term_cur = self.term_input.char_indices().nth(col).map_or(self.term_input.len(), |(i, _)| i);
         self.term_focus = true;
+    }
+
+    // ---------- remote ----------
+
+    fn open_pick(&mut self, what: remote::Pick, items: Vec<(String, String)>) {
+        self.popover = Popover::Pick { what, query: String::new(), sel: 0, items };
+    }
+
+    /// The rows a picker shows: typed text first when it may be the answer, then matches.
+    fn pick_rows(what: remote::Pick, query: &str, items: &[(String, String)]) -> Vec<(String, String)> {
+        let q = query.trim().to_lowercase();
+        let mut rows = vec![];
+        if what.free() && !q.is_empty() && !items.iter().any(|i| i.0.to_lowercase() == q) {
+            let detail = match what {
+                remote::Pick::Clone => "Clone this repository",
+                _ => "Connect to this host",
+            };
+            rows.push((query.trim().to_string(), detail.to_string()));
+        }
+        rows.extend(items.iter().filter(|i| q.is_empty() || i.0.to_lowercase().contains(&q) || i.1.to_lowercase().contains(&q)).cloned());
+        rows
+    }
+
+    fn pick_commit(&mut self, what: remote::Pick, choice: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.popover = Popover::None;
+        match what {
+            remote::Pick::Wsl => match remote::wsl_home(&choice) {
+                Some(home) => self.guard_unsaved(None, window, cx, move |this, _, _| this.set_root(home)),
+                None => self.status = Some(format!("Could not find the home folder of {choice}").into()),
+            },
+            remote::Pick::Clone => {
+                let Some(name) = remote::repo_dir(&choice) else {
+                    self.status = Some("That doesn't look like a repository URL".into());
+                    return;
+                };
+                self.guard_unsaved(None, window, cx, move |_, _, cx| {
+                    let rx = cx.prompt_for_paths(PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: Some("Clone here".into()),
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let Ok(Ok(Some(mut paths))) = rx.await else { return };
+                        let Some(parent) = paths.pop() else { return };
+                        let dest = parent.join(&name);
+                        let _ = this.update(cx, |this, cx| {
+                            this.status = Some(format!("Cloning {choice}…").into());
+                            cx.notify();
+                        });
+                        let (url, d) = (choice.clone(), dest.clone());
+                        let r = cx.background_executor().spawn(async move { remote::clone(&url, &d) }).await;
+                        let _ = this.update(cx, |this, cx| {
+                            match r {
+                                Ok(()) => {
+                                    this.status = Some(format!("Cloned into {}", dest.display()).into());
+                                    this.set_root(dest);
+                                }
+                                Err(e) => this.status = Some(format!("Clone failed: {e}").into()),
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                });
+            }
+            remote::Pick::Ssh => {
+                let host = choice.trim().to_string();
+                if remote::sshfs_installed() {
+                    let path = PathBuf::from(format!(r"\\sshfs\{host}"));
+                    self.guard_unsaved(None, window, cx, move |this, _, cx| {
+                        this.set_root(path);
+                        this.term_new(cx);
+                        this.term_run(&format!("ssh {host}"), cx);
+                    });
+                } else {
+                    self.term_new(cx);
+                    self.term_run(&format!("ssh {host}"), cx);
+                    self.status = Some("To edit this host's files in KI too, install SSHFS-Win: winget install SSHFS-Win.SSHFS-Win".into());
+                }
+            }
+            remote::Pick::Codespace => {
+                self.term_new(cx);
+                self.term_run(&format!("gh codespace ssh -c {choice}"), cx);
+            }
+        }
+    }
+
+    /// Keys while a picker is open.
+    fn pick_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Popover::Pick { what, query, sel, items } = &mut self.popover else { return false };
+        let key = ev.keystroke.key.as_str();
+        let n = Self::pick_rows(*what, query, items).len();
+        match key {
+            "down" => *sel = (*sel + 1).min(n.saturating_sub(1)),
+            "up" => *sel = sel.saturating_sub(1),
+            "backspace" => {
+                query.pop();
+                *sel = 0;
+            }
+            "enter" => {
+                let what = *what;
+                if let Some(row) = Self::pick_rows(what, query, items).into_iter().nth(*sel) {
+                    self.pick_commit(what, row.0, window, cx);
+                }
+            }
+            "v" if ev.keystroke.modifiers.control => {
+                if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    query.push_str(t.trim());
+                    *sel = 0;
+                }
+            }
+            _ => {
+                // Characters come through the input handler when an editor has it.
+                let has_input = self.active_tab().is_some_and(|t| t.buf().is_some());
+                let Popover::Pick { query, sel, .. } = &mut self.popover else { return false };
+                match ev.keystroke.key_char.as_deref() {
+                    Some(ch) if !has_input && !ev.keystroke.modifiers.control => {
+                        query.push_str(ch);
+                        *sel = 0;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    fn pick_card(&self, what: remote::Pick, query: &str, sel: usize, items: &[(String, String)], cx: &mut Context<Self>) -> AnyElement {
+        let rows = Self::pick_rows(what, query, items);
+        div()
+            .absolute()
+            .top(u(56.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                Self::popover_card()
+                    .relative()
+                    .w(u(640.))
+                    .child(
+                        div()
+                            .h(u(52.))
+                            .flex()
+                            .items_center()
+                            .gap(u(12.))
+                            .px(u(16.))
+                            .border_b_1()
+                            .border_color(rgba(LINE))
+                            .text_size(u(15.))
+                            .child(icon("remote", FOCUS))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .min_w_0()
+                                    .text_color(rgba(if query.is_empty() { TEXT_3 } else { TEXT_STRONG }))
+                                    .when(!query.is_empty(), |d| d.child(clip(query.to_string())))
+                                    .child(div().w(u(2.)).h(u(20.)).flex_none().bg(rgba(TEXT_STRONG)))
+                                    .when(query.is_empty(), |d| d.child(clip(what.title()))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(u(6.))
+                            .when(rows.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .h(u(ITEM_H))
+                                        .px(u(10.))
+                                        .flex()
+                                        .items_center()
+                                        .text_color(rgba(TEXT_3))
+                                        .child(if what.free() { "Type or paste it, then press Enter" } else { "Nothing matches" }),
+                                )
+                            })
+                            .children(rows.into_iter().enumerate().take(MAX_RESULTS).map(|(i, (label, detail))| {
+                                let on = i == sel;
+                                let choice = label.clone();
+                                div()
+                                    .id(ElementId::NamedInteger("pick".into(), i as u64))
+                                    .h(u(ITEM_H))
+                                    .px(u(10.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(u(12.))
+                                    .rounded(u(R_ROW))
+                                    .cursor_pointer()
+                                    .whitespace_nowrap()
+                                    .text_color(rgba(if on { TEXT_STRONG } else { TEXT }))
+                                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+                                    .when(on, |d| d.bg(rgba(SELECT)))
+                                    .child(clip(label))
+                                    .child(div().flex_1().min_w_0().text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)).child(clip(detail)))
+                                    .when(on, |d| d.child(kbd("Enter")))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.pick_commit(what, choice.clone(), window, cx);
+                                        cx.notify();
+                                    }))
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn terminal_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5748,8 +6007,11 @@ impl Ki {
                 return true;
             }
         }
+        if matches!(self.popover, Popover::Pick { .. }) {
+            return self.pick_key(ev, window, cx);
+        }
         let len = match &self.popover {
-            Popover::None | Popover::Menu { .. } => return false,
+            Popover::None | Popover::Menu { .. } | Popover::Pick { .. } => return false,
             Popover::Project { .. } => self.project_items().len(),
             Popover::QuickOpen { query, .. } if is_symbol_query(query) => {
                 self.symbol_results(query).len()
@@ -5832,7 +6094,7 @@ impl Ki {
                         self.open(path);
                     }
                 }
-                Popover::None | Popover::Menu { .. } => {}
+                Popover::None | Popover::Menu { .. } | Popover::Pick { .. } => {}
             }
         }
         true
@@ -11578,6 +11840,29 @@ impl Ki {
             .px(u(8.))
             .text_size(u(TINY_SIZE))
             .text_color(rgba(TEXT_3))
+            .child({
+                let label = remote::label(&self.root);
+                let on = label.is_some();
+                div()
+                    .id("status-remote")
+                    .h(u(STATUS_H - 4.))
+                    .px(u(6.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(5.))
+                    .rounded(u(R_ROW))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(rgba(ACCENT_SOFT)).text_color(rgba(FOCUS)))
+                    .hover(|s| s.bg(rgba(ACCENT_LINE)).text_color(rgba(TEXT_STRONG)))
+                    .child(icon_sized("remote", if on { FOCUS } else { TEXT_3 }, 13.))
+                    .children(label)
+                    .tooltip(tip("Open a remote: WSL, SSH, dev container, codespace, or clone a repository", None))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_quick_open(">Remote: ");
+                        cx.notify();
+                    }))
+            })
             .when_some(
                 self.branch.clone().filter(|_| !self.show_sidebar),
                 |d, b| d.child(item().child(icon_sized("git-branch", TEXT_3, 14.)).child(b)),
@@ -11770,10 +12055,11 @@ impl Ki {
     }
 
     fn popover_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let dim = matches!(self.popover, Popover::QuickOpen { .. });
+        let dim = matches!(self.popover, Popover::QuickOpen { .. } | Popover::Pick { .. });
         let card: AnyElement = match &self.popover {
             // Menus draw under their title in the menu bar; they close on a click outside.
             Popover::None | Popover::Menu { .. } => return None,
+            Popover::Pick { what, query, sel, items } => self.pick_card(*what, query, *sel, items, cx),
             Popover::Project { sel } => {
                 let sel = *sel;
                 Self::popover_card()
@@ -12302,6 +12588,12 @@ impl EntityInputHandler for Ki {
         match &mut self.popover {
             Popover::QuickOpen { query, sel } => {
                 // ponytail: the query shows only committed text, not the composition.
+                if select.is_none() {
+                    query.push_str(text);
+                    *sel = 0;
+                }
+            }
+            Popover::Pick { query, sel, .. } => {
                 if select.is_none() {
                     query.push_str(text);
                     *sel = 0;
