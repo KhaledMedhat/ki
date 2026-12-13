@@ -137,6 +137,21 @@ fn glob(pat: &str, name: &str) -> bool {
 }
 
 #[test]
+fn workspace_files_round_trip() {
+    let dir = std::env::temp_dir().join(format!("ki-ws-{}", std::process::id()));
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let back = workspace_folders(&workspace_json(&[a.clone(), b.clone()]), &dir);
+    assert_eq!(back.len(), 2);
+    assert!(back[0].ends_with("a") && back[1].ends_with("b"));
+    let rel = workspace_folders("{ // VS Code style\n \"folders\": [{\"path\": \"b\"}, {\"path\": \"gone\"}] }", &dir);
+    assert_eq!(rel.len(), 1);
+    assert!(rel[0].ends_with("b") && !rel[0].to_string_lossy().starts_with(r"\\?"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn reads_line_targets_and_comment_tokens() {
     assert_eq!(line_target("12"), Some((11, 0)));
     assert_eq!(line_target(" 3:4"), Some((2, 3)));
@@ -1163,7 +1178,7 @@ type Hits = Vec<(String, Vec<(usize, usize, String)>)>;
 /// The menu bar. `None` draws a separator.
 #[rustfmt::skip]
 const MENUS: &[(&str, &[Option<Cmd>])] = &[
-    ("File", &[Some(Cmd::NewFile), Some(Cmd::NewWindow), None, Some(Cmd::OpenFile), Some(Cmd::OpenFolder), Some(Cmd::OpenRecent), None, Some(Cmd::AddFolder), None, Some(Cmd::Save), Some(Cmd::SaveAs), Some(Cmd::SaveAll), None, Some(Cmd::Settings), Some(Cmd::Shortcuts), None, Some(Cmd::RevertFile), Some(Cmd::CloseTab), Some(Cmd::CloseAll), Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
+    ("File", &[Some(Cmd::NewFile), Some(Cmd::NewWindow), None, Some(Cmd::OpenFile), Some(Cmd::OpenFolder), Some(Cmd::OpenRecent), None, Some(Cmd::AddFolder), Some(Cmd::OpenWorkspace), Some(Cmd::SaveWorkspace), None, Some(Cmd::Save), Some(Cmd::SaveAs), Some(Cmd::SaveAll), None, Some(Cmd::Settings), Some(Cmd::Shortcuts), None, Some(Cmd::RevertFile), Some(Cmd::CloseTab), Some(Cmd::CloseAll), Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
     ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::ShowSearch), None, Some(Cmd::ToggleComment), Some(Cmd::Format), Some(Cmd::Rename), None, Some(Cmd::Fold), Some(Cmd::Unfold), Some(Cmd::FoldAll), Some(Cmd::UnfoldAll)]),
     ("Selection", &[Some(Cmd::SelectAll), None, Some(Cmd::CopyLineUp), Some(Cmd::CopyLineDown), Some(Cmd::MoveLineUp), Some(Cmd::MoveLineDown), Some(Cmd::Duplicate), None, Some(Cmd::CaretAbove), Some(Cmd::CaretBelow), Some(Cmd::AddNextOccurrence), Some(Cmd::SelectAllOccurrences)]),
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::SplitEditor), Some(Cmd::SingleEditor), None, Some(Cmd::ShowFiles), Some(Cmd::ShowSearch), Some(Cmd::ShowGit), Some(Cmd::ShowDebug), Some(Cmd::ShowExtensions), None, Some(Cmd::Problems), Some(Cmd::Terminal), None, Some(Cmd::ToggleWordWrap), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
@@ -1641,6 +1656,31 @@ fn active_after_close(active: usize, closed: usize, len: usize) -> Option<usize>
 }
 
 /// Quick open's @ (symbols in the file) and # (symbols in the project).
+/// A .code-workspace file listing these folders.
+fn workspace_json(folders: &[PathBuf]) -> String {
+    let list: Vec<serde_json::Value> = folders
+        .iter()
+        .map(|f| serde_json::json!({ "path": f.to_string_lossy() }))
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({ "folders": list, "settings": {} })).unwrap_or_default()
+}
+
+/// The folders a .code-workspace file names that exist, relative ones read from `dir`.
+fn workspace_folders(text: &str, dir: &Path) -> Vec<PathBuf> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&theme::strip_jsonc(text)) else {
+        return vec![];
+    };
+    v["folders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f["path"].as_str())
+        .map(|p| dir.join(p))
+        .filter_map(|p| p.canonicalize().ok())
+        .map(|p| PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\").to_string()))
+        .collect()
+}
+
 /// "12" or "12:4" (one-based) as a zero-based (row, column).
 fn line_target(q: &str) -> Option<(usize, usize)> {
     let mut it = q.trim().splitn(2, [':', ',']);
@@ -1986,6 +2026,21 @@ impl Ki {
         self.folders.push(p);
         self.tree_refresh();
         self.files.clear();
+    }
+
+    /// Opens a .code-workspace file: the first folder becomes the project, the rest are added.
+    fn open_workspace(&mut self, file: &Path) {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        let folders = workspace_folders(&text, file.parent().unwrap_or(Path::new(".")));
+        let Some((first, rest)) = folders.split_first() else {
+            self.status = Some("That workspace file lists no folders that exist".into());
+            return;
+        };
+        self.set_root(first.clone());
+        for f in rest {
+            self.add_folder(f.clone());
+        }
+        self.show_sidebar = true;
     }
 
     fn remove_folder(&mut self, p: &Path) {
@@ -3618,6 +3673,43 @@ impl Ki {
             }
             Cmd::GoToLine => self.open_quick_open(":"),
             Cmd::NextProblem | Cmd::PrevProblem => self.jump_problem(cmd == Cmd::NextProblem),
+            Cmd::SaveWorkspace => {
+                let json = workspace_json(&self.roots().cloned().collect::<Vec<_>>());
+                let name = format!("{}.code-workspace", self.root_name());
+                let rx = cx.prompt_for_new_path(&self.root, Some(&name));
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(p))) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.status = Some(match std::fs::write(&p, json) {
+                                Ok(()) => format!("Saved workspace to {}", p.display()).into(),
+                                Err(e) => format!("Could not save the workspace: {e}").into(),
+                            });
+                            this.tree_refresh();
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+            Cmd::OpenWorkspace => self.guard_unsaved(None, window, cx, |_, _, cx| {
+                let rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Open workspace".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(mut paths))) = rx.await
+                        && let Some(p) = paths.pop()
+                    {
+                        let _ = this.update(cx, |this, cx| {
+                            this.open_workspace(&p);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }),
             Cmd::About => {
                 self.status = Some(format!("KI {} · a Rust code editor · github.com/KhaledMedhat/ki", env!("CARGO_PKG_VERSION")).into())
             }
@@ -3693,6 +3785,7 @@ impl Ki {
                 self.intel.diags.values().any(|(_, d)| d.iter().flatten().any(|d| d.severity <= 2))
             }
             Cmd::SingleEditor => !self.panes.is_empty(),
+            Cmd::SaveWorkspace => !self.no_folder,
             _ => true,
         }
     }
@@ -8728,7 +8821,7 @@ impl Ki {
         div()
             .id("tabs-row")
             .flex()
-            .flex_none()
+            .w_full()
             .gap(u(4.))
             .px(u(8.))
             .pt(u(8.))
@@ -11360,7 +11453,41 @@ impl Ki {
             .bg(rgba(CARD))
             .border_1()
             .border_color(rgba(LINE))
-            .when(!self.tabs.is_empty(), |d| d.child(self.tabs_row(cx)))
+            .when(!self.tabs.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_start()
+                        .child(div().flex_1().min_w_0().child(self.tabs_row(cx)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(u(2.))
+                                .pt(u(8.))
+                                .pr(u(8.))
+                                .h(u(TAB_H + 8.))
+                                .child(
+                                    icon_button("tabs-split", "split")
+                                        .tooltip(tip("Split editor right", self.keys(Cmd::SplitEditor)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.run(Cmd::SplitEditor, window, cx);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    icon_button("tabs-close-all", "close-all")
+                                        .tooltip(tip("Close all tabs", self.keys(Cmd::CloseAll)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.run(Cmd::CloseAll, window, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
             .child(body)
     }
 

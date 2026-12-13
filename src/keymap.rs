@@ -98,6 +98,8 @@ pub enum Cmd {
     NextProblem,
     PrevProblem,
     About,
+    SaveWorkspace,
+    OpenWorkspace,
 }
 
 /// (command, id in the file, label, default bindings, description).
@@ -191,6 +193,8 @@ pub const COMMANDS: &[(Cmd, &str, &str, &[&str], &str)] = &[
     (Cmd::NextProblem, "next_problem", "Next problem", &["f8"], "Jump to the next error or warning"),
     (Cmd::PrevProblem, "previous_problem", "Previous problem", &["shift-f8"], "Jump to the previous error or warning"),
     (Cmd::About, "about", "About KI", &[], "Which KI version this is"),
+    (Cmd::SaveWorkspace, "save_workspace", "Save workspace as…", &[], "Write the project and its added folders to a .code-workspace file (VS Code reads it too)"),
+    (Cmd::OpenWorkspace, "open_workspace", "Open workspace from file…", &[], "Open a .code-workspace file: its first folder as the project, the rest added beside it"),
 ];
 
 const MODS: &[(&str, &str)] = &[
