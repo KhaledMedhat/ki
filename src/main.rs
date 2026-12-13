@@ -567,6 +567,20 @@ fn avatar(name: &str, size: f32) -> Div {
         .child(letter.to_string())
 }
 
+/// The account's picture when there is one, else its initial.
+fn account_pic(name: &str, pic: Option<&PathBuf>, size: f32) -> AnyElement {
+    match pic {
+        Some(p) => img(p.clone())
+            .size(u(size))
+            .flex_none()
+            .rounded_full()
+            .border_1()
+            .border_color(rgba(LINE_STRONG))
+            .into_any_element(),
+        None => avatar(name, size).into_any_element(),
+    }
+}
+
 /// An icon, a title and a line of text, for panels with nothing to list yet.
 fn note(ic: &'static str, title: &'static str, body: &'static str) -> Div {
     div()
@@ -1197,7 +1211,6 @@ const DOCK_DEFAULT: &str = "files\nsearch\ngit\nextensions\ndebug";
 /// What the dock's + offers, besides pages pinned from the browser.
 const DOCK_CHOICES: &[&str] = &[
     "files", "search", "git", "history", "extensions", "debug", "problems", "github", "browser",
-    "web|Excalidraw|https://excalidraw.com",
 ];
 
 fn dock_item(s: &str) -> Option<DockItem> {
@@ -1500,6 +1513,8 @@ struct Ki {
     /// Dev servers found when the start page opened.
     web_ports: Vec<u16>,
     dock_menu: bool,
+    /// The dock's More menu (entries that did not fit).
+    dock_more: bool,
     /// The GitHub panel's repository filter, and whether it lists them all.
     repo_query: String,
     repos_all: bool,
@@ -2097,6 +2112,7 @@ impl Ki {
             web_url: String::new(),
             web_ports: vec![],
             dock_menu: false,
+            dock_more: false,
             repo_query: String::new(),
             repos_all: false,
             history: vec![],
@@ -8028,7 +8044,7 @@ impl Ki {
                     .relative()
                     .when(self.account_menu, |d| d.bg(rgba(SELECT)))
                     .child(match self.hub.as_ref().and_then(|h| h.account.as_ref()) {
-                        Some(a) => avatar(&a.login, 20.).into_any_element(),
+                        Some(a) => account_pic(&a.login, a.avatar.as_ref(), 20.),
                         None => div()
                             .size(u(20.))
                             .flex()
@@ -8811,7 +8827,7 @@ impl Ki {
                         (true, _) => "In use".into(),
                         (_, Some(x)) if x.themes.len() + x.icons.len() > 1 => format!("Installed · {} variants", x.themes.len() + x.icons.len()),
                         (_, Some(_)) => "Installed".into(),
-                        _ if !usable => "Runs in VS Code only".into(),
+                        _ if !usable => format!("v{}", it.version),
                         _ => format!("Theme · v{}", it.version),
                     },
                     ready: on,
@@ -9005,7 +9021,6 @@ impl Ki {
         match r.ext {
             Ext::Vsx(_) if r.ready => vec![("Uninstall", false)],
             Ext::Vsx(_) if r.removable => vec![("Use", true), ("Uninstall", false)],
-            Ext::Vsx(i) if !self.vsx[i].theme => vec![("View", false)],
             Ext::Vsx(_) => vec![("Install", true)],
             Ext::Server(i) if self.ext_off(servers::SERVERS[i].name) => vec![("Enable", true)],
             Ext::Server(_) if r.removable => vec![("Disable", false), ("Uninstall", false)],
@@ -9100,7 +9115,7 @@ impl Ki {
                 } else if rows.is_empty() {
                     Some("Nothing on Open VSX matches. Language support is listed above.".to_string())
                 } else if searching_q {
-                    Some("KI uses the themes found here. Other extensions run only inside VS Code; View opens their page.".to_string())
+                    Some("Install keeps what KI can use from an extension: its colour and file-icon themes. KI has no VS Code extension host, so other parts don't run.".to_string())
                 } else {
                     None
                 };
@@ -9641,7 +9656,7 @@ impl Ki {
                     .gap(u(10.))
                     .border_b_1()
                     .border_color(rgba(LINE))
-                    .child(avatar(&initial_of, 32.))
+                    .child(account_pic(&initial_of, acc.and_then(|a| a.avatar.as_ref()), 32.))
                     .child(
                         div()
                             .flex_1()
@@ -9968,7 +9983,13 @@ impl Ki {
             Doc::Web { url, .. } => Some(url.clone()),
             _ => None,
         });
-        let entries = self.dock_list().into_iter().enumerate().filter_map(|(i, k)| {
+        // As many 32 px buttons as the width holds (36 px each with spacing); past that the
+        // last slot is More, which lists the rest and leads to Change the dock.
+        let keys = self.dock_list();
+        let fit = (((self.sidebar_w - 16.) / 36.).floor() as usize).max(2);
+        let spill = keys.len() + 1 > fit;
+        let (keys, rest) = if spill { (keys[..fit - 1].to_vec(), keys[fit - 1..].to_vec()) } else { (keys, vec![]) };
+        let entries = keys.into_iter().enumerate().filter_map(|(i, k)| {
             let item = dock_item(&k)?;
             let (ic, label, cmd) = dock_look(&item);
             let on = match &item {
@@ -10009,18 +10030,36 @@ impl Ki {
                 _ => el,
             })
         }).collect::<Vec<_>>();
+        let last = if spill {
+            icon_button("dock-more", "ellipsis")
+                .size(u(32.))
+                .when(self.dock_more, |d| d.bg(rgba(SELECT)))
+                .tooltip(tip("More", None))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dock_more = !this.dock_more;
+                    cx.notify();
+                }))
+        } else {
+            icon_button("dock-more", "plus")
+                .size(u(32.))
+                .when(self.dock_menu, |d| d.bg(rgba(SELECT)))
+                .tooltip(tip("Change the dock", None))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dock_menu = !this.dock_menu;
+                    cx.notify();
+                }))
+        };
         let more = div()
             .relative()
-            .child(
-                icon_button("dock-more", "plus")
-                    .size(u(32.))
-                    .when(self.dock_menu, |d| d.bg(rgba(SELECT)))
-                    .tooltip(tip("Change the dock", None))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.dock_menu = !this.dock_menu;
-                        cx.notify();
-                    })),
-            )
+            .child(last)
+            .when(self.dock_more && spill, |d| {
+                d.child(
+                    div().absolute().top(u(-8.)).right_0().child(
+                        deferred(anchored().anchor(gpui::Anchor::BottomRight).snap_to_window_with_margin(u(8.)).child(self.dock_more_card(rest, cx)))
+                            .with_priority(2),
+                    ),
+                )
+            })
             .when(self.dock_menu, |d| {
                 d.child(
                     div().absolute().top(u(-8.)).right_0().child(
@@ -10031,13 +10070,10 @@ impl Ki {
             });
         div().flex_none().pt(u(8.)).px(u(2.)).child(
             div()
-                .min_h(u(44.))
-                .py(u(6.))
+                .h(u(44.))
                 .flex()
-                .flex_wrap()
                 .items_center()
                 .justify_around()
-                .gap(u(2.))
                 .px(u(4.))
                 .rounded(u(10.))
                 .bg(rgba(OVERLAY))
@@ -10129,7 +10165,7 @@ impl Ki {
         }
         let live: Vec<u32> = self.tabs.iter().filter_map(|t| if let Doc::Web { id, .. } = t.doc { Some(id) } else { None }).collect();
         self.webs.retain(|id, _| live.contains(id));
-        let over = self.popover != Popover::None || self.ctx_menu.is_some() || self.account_menu || self.dock_menu;
+        let over = self.popover != Popover::None || self.ctx_menu.is_some() || self.account_menu || self.dock_menu || self.dock_more;
         for (id, p) in &self.webs {
             if let Ok(p) = p {
                 p.show(!over && shown.contains(id));
@@ -10332,6 +10368,62 @@ impl Ki {
         let joined = v.join("\n");
         self.settings.set_text("dock.items", if v.is_empty() { "none" } else { &joined });
         self.save_settings();
+    }
+
+    /// The dock's More: the entries that did not fit, then Change the dock.
+    fn dock_more_card(&self, rest: Vec<String>, cx: &mut Context<Self>) -> impl IntoElement {
+        let row = |id: ElementId| {
+            div()
+                .id(id)
+                .h(u(32.))
+                .px(u(10.))
+                .flex()
+                .items_center()
+                .gap(u(10.))
+                .rounded(u(R_ROW))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+        };
+        Self::popover_card()
+            .w(u(220.))
+            .p(u(6.))
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.dock_more = false;
+                cx.notify();
+            }))
+            .children(rest.into_iter().enumerate().filter_map(|(i, k)| {
+                let item = dock_item(&k)?;
+                let (ic, label, _) = dock_look(&item);
+                Some(
+                    row(("dock-rest", i).into())
+                        .child(match &item {
+                            DockItem::Web(name, _) => avatar(name, 16.).into_any_element(),
+                            _ => icon(ic, TEXT_2).into_any_element(),
+                        })
+                        .child(clip(label))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dock_more = false;
+                            match &item {
+                                DockItem::Panel(p) => this.show_panel(*p),
+                                DockItem::Browser => this.open_browser(),
+                                DockItem::Web(_, url) => this.open_web(url.clone()),
+                            }
+                            cx.notify();
+                        })),
+                )
+            }))
+            .child(div().h_px().mx(u(4.)).my(u(4.)).bg(rgba(LINE)))
+            .child(
+                row("dock-change".into())
+                    .child(icon("plus", TEXT_2))
+                    .child(clip("Change the dock…"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dock_more = false;
+                        this.dock_menu = true;
+                        cx.notify();
+                    })),
+            )
     }
 
     /// The dock's +: every entry it can hold, ticked when it is there.

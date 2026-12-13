@@ -81,7 +81,8 @@ impl Client {
                     "window": { "workDoneProgress": true },
                     "textDocument": {
                         "synchronization": { "didSave": true },
-                        "completion": { "completionItem": { "snippetSupport": true } },
+                        "completion": { "completionItem": { "snippetSupport": true,
+                            "resolveSupport": { "properties": ["additionalTextEdits", "detail", "documentation"] } } },
                         "hover": { "contentFormat": ["markdown", "plaintext"] },
                         "definition": {},
                         "codeAction": {
@@ -435,6 +436,10 @@ pub struct Item {
     pub snippet: bool,
     /// Where the server's text edit starts (line, UTF-16 column), when it gave one.
     pub edit_start: Option<(usize, usize)>,
+    /// Edits elsewhere that come with it (an auto-import at the top of the file).
+    pub extra: Edits,
+    /// The item as the server sent it, for completionItem/resolve.
+    pub raw: Value,
 }
 
 /// Snippet text as plain text, and the char offset where the cursor goes: the first
@@ -539,6 +544,8 @@ pub fn completion_items(result: &Value) -> Vec<Item> {
                 kind: i["kind"].as_u64().unwrap_or(0) as u8,
                 snippet: i["insertTextFormat"].as_u64() == Some(2),
                 edit_start: start,
+                extra: text_edits(&i["additionalTextEdits"]),
+                raw: i.clone(),
             };
             (s("sortText").unwrap_or_else(|| item.label.clone()), item)
         })

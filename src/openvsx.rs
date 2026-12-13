@@ -321,7 +321,7 @@ pub fn install(it: &Item) -> Result<String, String> {
             }
         }
         if themes.is_empty() && icons.is_empty() {
-            return Err("it has no colour or file-icon theme KI can use".to_string());
+            return Err("it has no colour or file-icon theme, and the rest of it needs VS Code's extension host, which KI does not have".to_string());
         }
         let first = themes.first().or(icons.first()).and_then(|t| t["label"].as_str()).unwrap_or("").to_string();
         let doc = json!({

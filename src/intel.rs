@@ -25,6 +25,8 @@ enum Wait {
     /// Formatting of a file at this edit count; save after if true.
     Format(PathBuf, u64, bool),
     Completion(Pos),
+    /// A picked suggestion filled in by the server: its auto-import goes into this file.
+    CompletionExtra(PathBuf),
     Rename,
     /// Pulled problems of a file.
     Problems(PathBuf),
@@ -387,6 +389,7 @@ impl Ki {
                     });
                     self.follow_completion();
                 }
+                Some(Wait::CompletionExtra(p)) => self.apply_extra_edits(&p, &lsp::text_edits(&result["additionalTextEdits"])),
                 Some(Wait::Rename) => self.apply_workspace_edit(&result, Some("Renamed")),
                 Some(Wait::Problems(p)) => {
                     // "unchanged" replies have no items: keep what is there.
@@ -881,6 +884,8 @@ impl Ki {
                 kind: 15,
                 snippet: true,
                 edit_start: None,
+                extra: vec![],
+                raw: Value::Null,
             })
             .collect()
     }
@@ -1042,7 +1047,9 @@ impl Ki {
             return;
         };
         let it = c.items[i].clone();
-        let is_markup = self.active_tab().and_then(Tab::path).is_some_and(markup);
+        let path = self.active_tab().and_then(Tab::path).map(Path::to_path_buf);
+        let is_markup = path.as_deref().is_some_and(markup);
+        let (extra, raw) = (it.extra.clone(), it.raw.clone());
         let Some(b) = self.buf_mut() else {
             return;
         };
@@ -1081,7 +1088,42 @@ impl Ki {
             }
             b.move_to(p, false);
         }
+        // Its auto-import: sent with it, or (TypeScript and others) only when asked for.
+        if let Some(path) = path {
+            if !extra.is_empty() {
+                self.apply_extra_edits(&path, &extra);
+            } else if !raw["data"].is_null() {
+                self.lsp_sync();
+                if let Some(r) = self.running(&path) {
+                    let id = r.client.request("completionItem/resolve", raw);
+                    r.wait.insert(id, Wait::CompletionExtra(path));
+                }
+            }
+        }
         self.reveal_cursor();
+    }
+
+    /// Edits that come with a picked suggestion (imports at the top): applied to the
+    /// file's buffer, the cursor moved down by the lines they add above it.
+    fn apply_extra_edits(&mut self, path: &Path, edits: &lsp::Edits) {
+        if edits.is_empty() {
+            return;
+        }
+        let Some(Tab { doc: Doc::File { buf, .. }, .. }) = self.tabs.iter_mut().find(|t| t.path().is_some_and(|q| lsp::same_file(q, path))) else {
+            return;
+        };
+        let before = buf.lines.len();
+        let above = edits.iter().all(|e| e.1.0 < buf.cur.row);
+        let text = lsp::apply_edits(&buf.text_lf(), edits);
+        buf.set_text(&text);
+        if above {
+            let d = buf.lines.len() as isize - before as isize;
+            let shift = |p: Pos| Pos::new((p.row as isize + d).max(0) as usize, p.col);
+            let (c, a) = (shift(buf.cur), shift(buf.anchor));
+            buf.cur = buf.clamp(c);
+            buf.anchor = buf.clamp(a);
+        }
+        self.status = Some("Added the import".into());
     }
 
     pub(crate) fn intel_close_completion(&mut self) {
@@ -1670,6 +1712,30 @@ impl Ki {
                     )
                     .child(div().text_color(rgba(TEXT)).child(m.clone()))
             }))
+            .when(!h.diags.is_empty(), |d| {
+                let at = h.pos;
+                d.child(
+                    div()
+                        .id("hover-fix")
+                        .flex()
+                        .items_center()
+                        .gap(u(6.))
+                        .text_color(rgba(FOCUS))
+                        .cursor_pointer()
+                        .hover(|s| s.underline())
+                        .child("Quick fix…")
+                        .children(self.keys(Cmd::QuickFix).map(|k| div().text_color(rgba(TEXT_3)).child(k)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.intel.hover = None;
+                            if let Some(b) = this.buf_mut() {
+                                b.move_to(at, false);
+                            }
+                            this.request_actions();
+                            cx.notify();
+                        })),
+                )
+            })
             .children(h.blocks.iter().map(|(code, t)| {
                 let lang = self.active_tab().and_then(Tab::path).and_then(syntax::for_path);
                 let block = div()

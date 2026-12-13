@@ -495,7 +495,7 @@ impl Buffer {
         }
     }
 
-    fn clamp(&self, p: Pos) -> Pos {
+    pub fn clamp(&self, p: Pos) -> Pos {
         let row = p.row.min(self.lines.len() - 1);
         Pos::new(row, p.col.min(self.lines[row].len()))
     }

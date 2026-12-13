@@ -10,6 +10,9 @@ pub struct Account {
     pub login: String,
     pub name: String,
     pub url: String,
+    pub avatar_url: String,
+    /// The profile picture, saved in the settings folder.
+    pub avatar: Option<PathBuf>,
 }
 
 /// A pull request or issue.
@@ -84,6 +87,18 @@ pub fn load(root: &Path, dirs: &[PathBuf]) -> Hub {
         return hub; // not signed in
     };
     hub.account = parse_account(&user);
+    if let Some(a) = &mut hub.account
+        && !a.avatar_url.is_empty()
+    {
+        // Fetched again each refresh, so a new picture shows up.
+        let dir = crate::settings::config_dir().join("github");
+        let file = dir.join(format!("{}.png", a.login));
+        let sep = if a.avatar_url.contains('?') { '&' } else { '?' };
+        let _ = std::fs::create_dir_all(&dir);
+        if crate::servers::fetch(&format!("{}{sep}s=96", a.avatar_url), &file).is_ok() || file.is_file() {
+            a.avatar = Some(file);
+        }
+    }
     const PR: &str = "number,title,url,isDraft,author,headRefName";
     match gh(root, &["pr", "list", "--limit", "30", "--json", PR]) {
         Ok(j) => {
@@ -189,6 +204,8 @@ fn parse_account(json: &str) -> Option<Account> {
     Some(Account {
         name: v["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&login).to_string(),
         url: v["html_url"].as_str().unwrap_or("https://github.com").to_string(),
+        avatar_url: v["avatar_url"].as_str().unwrap_or("").to_string(),
+        avatar: None,
         login,
     })
 }
