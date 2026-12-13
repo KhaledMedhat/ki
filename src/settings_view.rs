@@ -215,7 +215,7 @@ impl Ki {
                     .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
                     .when(on, |d| d.bg(rgba(SELECT)))
                     .when(searching && n == 0, |d| d.opacity(0.45))
-                    .hover(|d| d.bg(rgba(HOVER)))
+                    .hover(|d| d.bg(rgba(ACCENT_HOVER)))
                     .child(icon_sized(
                         ic,
                         if on { TEXT_STRONG } else { TEXT_2 },
@@ -381,7 +381,7 @@ impl Ki {
             .border_2()
             .border_color(rgba(if selected { FOCUS } else { 0 }))
             .when(selected, |d| d.bg(rgba(SELECT)))
-            .hover(|d| d.bg(rgba(HOVER)))
+            .hover(|d| d.bg(rgba(ACCENT_HOVER)))
             .child(
                 div()
                     .flex_1()
@@ -436,7 +436,7 @@ impl Ki {
                             .when(!selected, |d| {
                                 d.invisible().group_hover("set-row", |s| s.visible())
                             })
-                            .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT_STRONG)))
+                            .hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT_STRONG)))
                             .child(icon_sized("rotate-ccw", TEXT_2, ICON_SM))
                             .child("Reset")
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -545,7 +545,7 @@ impl Ki {
                         .bg(rgba(if on { SELECT } else { OVERLAY }))
                         .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
                         .when(missing, |d| d.opacity(0.45))
-                        .hover(|d| d.bg(rgba(HOVER)))
+                        .hover(|d| d.bg(rgba(ACCENT_HOVER)))
                         .gap(u(6.))
                         .when(k == Key::Theme, |d| {
                             // The theme's background with its accent in the middle.

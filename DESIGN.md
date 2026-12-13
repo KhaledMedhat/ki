@@ -14,7 +14,8 @@ Tokens: `src/theme.rs`. Spec: `design/ki-ui-v2.src.html` (`node design/build-spe
 | OVERLAY | `#1e1e1e` | popovers, composer |
 | SCRIM | `#00000059` | behind modal popovers (quick open) |
 | LINE / LINE_STRONG | `#ffffff0f` / `#ffffff1a` | card / popover borders |
-| HOVER / SELECT | `#ffffff0d` / `#ffffff17` | hover / selected rows |
+| HOVER / SELECT | `#ffffff0d` / `#ffffff17` | quiet hover / selected rows |
+| ACCENT_HOVER / ACCENT_SOFT / ACCENT_LINE | accent at 8% / 12% / 30% | rows under the pointer (a breath of colour) / accent chips and icon buttons on hover, the user's chat bubble / their borders. Icon buttons also turn their icon to the accent on hover. |
 | TEXT / TEXT_STRONG | `#e4e4e7` / `#ffffff` | body / active, headings |
 | TEXT_2 / TEXT_3 | `#a1a1aa` / `#8b8b93` | secondary / hints (both ≥4.5:1 on CARD) |
 | GUTTER | `#6e6e6e` | line numbers, deliberately dim |

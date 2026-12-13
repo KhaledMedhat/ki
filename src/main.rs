@@ -323,8 +323,9 @@ fn icon_button(id: impl Into<ElementId>, name: &str) -> Stateful<Div> {
         .justify_center()
         .rounded(u(R_ROW))
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(HOVER)))
-        .child(icon(name, TEXT_2))
+        .group("ib")
+        .hover(|s| s.bg(rgba(ACCENT_SOFT)))
+        .child(icon(name, TEXT_2).group_hover("ib", |s| s.text_color(rgba(FOCUS))))
 }
 
 /// A top-bar button: smaller than the rest so the bar stays quiet.
@@ -341,8 +342,9 @@ fn bar_button(id: impl Into<ElementId>, name: &str) -> Stateful<Div> {
         .justify_center()
         .rounded(u(R_ROW))
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(HOVER)))
-        .child(icon_sized(name, TEXT_2, ICON_SM))
+        .group("ib")
+        .hover(|s| s.bg(rgba(ACCENT_SOFT)))
+        .child(icon_sized(name, TEXT_2, ICON_SM).group_hover("ib", |s| s.text_color(rgba(FOCUS))))
 }
 
 /// VS Code's colour for a git status letter.
@@ -3661,7 +3663,7 @@ impl Ki {
                 .cursor_pointer()
                 .text_size(u(SMALL_SIZE))
                 .text_color(rgba(TEXT_2))
-                .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT_STRONG)))
+                .hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT_STRONG)))
                 .child(label)
         };
         div()
@@ -3984,7 +3986,7 @@ impl Ki {
                     .cursor_pointer()
                     .text_size(u(SMALL_SIZE))
                     .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
-                    .hover(|s| s.bg(rgba(HOVER)))
+                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                     .when(on && many, |d| d.bg(rgba(RAISED)))
                     .child(if running {
                         div()
@@ -4426,7 +4428,7 @@ impl Ki {
                             .cursor_pointer()
                             .text_size(u(SMALL_SIZE))
                             .text_color(rgba(TEXT_2))
-                            .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT_STRONG)))
+                            .hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT_STRONG)))
                             .child("Clear")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(s) = &mut this.shell {
@@ -5897,7 +5899,7 @@ impl Ki {
                 .cursor_pointer()
                 .whitespace_nowrap()
                 .text_color(rgba(if selected { TEXT_STRONG } else { TEXT }))
-                .hover(|s| s.bg(rgba(HOVER)))
+                .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                 .when(selected, |d| d.bg(rgba(SELECT)))
         };
         let project_open = matches!(self.popover, Popover::Project { .. });
@@ -5978,7 +5980,7 @@ impl Ki {
                     .id("open-head")
                     .cursor_pointer()
                     .rounded(u(R_ROW))
-                    .hover(|s| s.bg(rgba(HOVER)))
+                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_eds = !this.open_eds;
                             cx.notify();
@@ -6015,7 +6017,7 @@ impl Ki {
                                             .rounded(u(6.))
                                             .invisible()
                                             .group_hover("open-row", |s| s.visible())
-                                            .hover(|s| s.bg(rgba(HOVER)))
+                                            .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                                             .child(icon_sized("x", TEXT_2, 13.))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
@@ -6114,7 +6116,7 @@ impl Ki {
                             cx.notify();
                         }),
                     )
-                    .drag_over::<DragEntry>(|s, _, _, _| s.bg(rgba(HOVER)))
+                    .drag_over::<DragEntry>(|s, _, _, _| s.bg(rgba(ACCENT_HOVER)))
                     .on_drop(cx.listener(|this, d: &DragEntry, _, cx| {
                         this.tree_drop(std::slice::from_ref(&d.0), None, false);
                         cx.notify();
@@ -6180,7 +6182,7 @@ impl Ki {
                                         None if marked.as_ref() == Some(&e.path) => TEXT_STRONG,
                                         None => TEXT,
                                     }))
-                                    .hover(|s| s.bg(rgba(HOVER)))
+                                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                                     .when(marked.as_ref() == Some(&e.path), |d| {
                                         d.bg(rgba(SELECT)).when(this.tree_focus, |d| d.border_1().border_color(rgba(FOCUS)))
                                     })
@@ -6369,7 +6371,7 @@ impl Ki {
                                 .rounded(u(6.))
                                 .text_color(rgba(if on { TEXT } else { TEXT_3 }))
                                 .when(on, |d| {
-                                    d.cursor_pointer().hover(|s| s.bg(rgba(HOVER))).on_click(cx.listener(
+                                    d.cursor_pointer().hover(|s| s.bg(rgba(ACCENT_HOVER))).on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             this.tree_act(act, target.clone(), cx);
                                             cx.notify();
@@ -6563,7 +6565,7 @@ impl Ki {
                             .rounded(u(6.))
                             .text_color(rgba(if on { TEXT } else { TEXT_3 }))
                             .when(on, |d| {
-                                d.cursor_pointer().hover(|s| s.bg(rgba(HOVER))).on_click(cx.listener(move |this, _, window, cx| {
+                                d.cursor_pointer().hover(|s| s.bg(rgba(ACCENT_HOVER))).on_click(cx.listener(move |this, _, window, cx| {
                                     this.ctx_menu = None;
                                     match item {
                                         MenuItem::Cmd(c) => this.run(c, window, cx),
@@ -6724,7 +6726,7 @@ impl Ki {
                     .justify_center()
                     .rounded(u(R_ROW))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgba(HOVER)))
+                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                     .when(me, |d| d.bg(rgba(SELECT)))
                     .child(
                         div()
@@ -6877,7 +6879,7 @@ impl Ki {
                         .rounded(u(R_ROW))
                         .cursor_pointer()
                         .text_size(u(SMALL_SIZE))
-                        .hover(|s| s.bg(rgba(HOVER)))
+                        .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                         .child(
                             div()
                                 .flex_none()
@@ -6981,7 +6983,7 @@ impl Ki {
                         .px(u(10.))
                         .rounded(u(R_ROW))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(HOVER)))
+                        .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                         .child(file_mark(&c.path[name_start..], TEXT_3))
                         .child(clip(c.path[name_start..].to_string()))
                         .child(
@@ -7177,7 +7179,7 @@ impl Ki {
                                     .rounded(u(6.))
                                     .cursor_pointer()
                                     .font_weight(FontWeight::NORMAL)
-                                    .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT_STRONG)))
+                                    .hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT_STRONG)))
                                     .child(icon_sized("plus", TEXT_2, 13.))
                                     .child("Stage all")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -7710,7 +7712,7 @@ impl Ki {
             .gap(u(10.))
             .rounded(u(R_ROW))
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(HOVER)))
+            .hover(|s| s.bg(rgba(ACCENT_HOVER)))
             .when(open, |d| d.bg(rgba(SELECT)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_ext(ext);
@@ -7751,7 +7753,7 @@ impl Ki {
                                         .h(u(20.))
                                         .px(u(8.))
                                         .text_size(u(TINY_SIZE))
-                                        .when(!primary, |d| d.cursor_pointer().text_color(rgba(TEXT_2)).hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT))))
+                                        .when(!primary, |d| d.cursor_pointer().text_color(rgba(TEXT_2)).hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT))))
                                         // Quiet actions wait for the pointer, so the list reads as names, not buttons.
                                         .when(!primary && !open, |d| d.invisible().group_hover("ext", |s| s.visible()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -7886,7 +7888,7 @@ impl Ki {
                                         |(j, (label, primary))| {
                                             pill_button(("ext-page-do", k * 8 + j), label, primary)
                                                 .h(u(30.))
-                                                .when(!primary, |d| d.cursor_pointer().text_color(rgba(TEXT)).hover(|s| s.bg(rgba(HOVER))))
+                                                .when(!primary, |d| d.cursor_pointer().text_color(rgba(TEXT)).hover(|s| s.bg(rgba(ACCENT_HOVER))))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.ext_do(ext, label);
                                                     cx.notify();
@@ -7917,7 +7919,7 @@ impl Ki {
                                         .text_size(u(SMALL_SIZE))
                                         .cursor_pointer()
                                         .when(on, |d| d.bg(rgba(ACCENT_SOFT)).border_color(rgba(ACCENT_LINE)).text_color(rgba(FOCUS)))
-                                        .when(!on, |d| d.border_color(rgba(LINE_STRONG)).text_color(rgba(TEXT)).hover(|s| s.bg(rgba(HOVER))))
+                                        .when(!on, |d| d.border_color(rgba(LINE_STRONG)).text_color(rgba(TEXT)).hover(|s| s.bg(rgba(ACCENT_HOVER))))
                                         .when(on, |d| d.child(icon_sized("check", FOCUS, 12.)))
                                         .child(label)
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -8002,7 +8004,7 @@ impl Ki {
                     .px(u(10.))
                     .rounded(u(R_ROW))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgba(HOVER)))
+                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                     .child(icon("external-link", TEXT_2))
                     .child(clip_path(url.trim_start_matches("https://").to_string()))
                     .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
@@ -8076,7 +8078,7 @@ impl Ki {
                 .justify_center()
                 .rounded(u(R_ROW))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgba(HOVER)))
+                .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                 .when(on, |d| d.bg(rgba(SELECT)))
                 .child(icon(ic, if on { TEXT_STRONG } else { TEXT_2 }))
                 .tooltip(tip(panel_name(p), cmd.and_then(|c| self.keys(c))))
@@ -8182,7 +8184,7 @@ impl Ki {
                         .rounded(u(R_ROW))
                         .cursor_pointer()
                         .text_color(rgba(if on { TEXT_STRONG } else { TEXT }))
-                        .hover(|s| s.bg(rgba(HOVER)))
+                        .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                         .when(on, |d| d.bg(rgba(SELECT)))
                         .when(on && sel.is_none(), |d| {
                             d.border_1().border_color(rgba(FOCUS))
@@ -8249,7 +8251,7 @@ impl Ki {
                             }))
                             .when(on, |d| {
                                 d.cursor_pointer()
-                                    .hover(|s| s.bg(rgba(HOVER)))
+                                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                                     .when(selected, |d| d.bg(rgba(SELECT)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.run(cmd, window, cx);
@@ -8310,7 +8312,7 @@ impl Ki {
                     .rounded(u(R_ROW))
                     .cursor_pointer()
                     .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
-                    .hover(|s| s.bg(rgba(HOVER)))
+                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                     .when(on, |d| d.bg(rgba(RAISED)))
                     .when(self.other_pane(i).is_some(), |d| d.bg(rgba(HOVER)))
                     .on_mouse_down(
@@ -8349,7 +8351,7 @@ impl Ki {
                             .justify_center()
                             .relative()
                             .rounded(u(6.))
-                            .hover(|s| s.bg(rgba(HOVER)))
+                            .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                             .when(dirty, |d| {
                                 d.child(dot().group_hover("tab", |s| s.invisible()))
                             })
@@ -8432,7 +8434,7 @@ impl Ki {
                                         .gap(u(10.))
                                         .rounded(u(R_ROW))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgba(HOVER)))
+                                        .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                                         .child(icon("folder", TEXT_2))
                                         .child(div().flex_none().text_color(rgba(FOCUS)).child(name))
                                         .child(clip_path(full).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)))
@@ -9052,7 +9054,7 @@ impl Ki {
                 .cursor_pointer()
                 .text_size(u(SMALL_SIZE))
                 .text_color(rgba(TEXT_2))
-                .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT_STRONG)))
+                .hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT_STRONG)))
                 .child(icon_sized(ic, TEXT_2, ICON_SM))
                 .child(label)
         };
@@ -9147,7 +9149,7 @@ impl Ki {
                                         .items_center()
                                         .justify_center()
                                         .rounded(u(6.))
-                                        .hover(|s| s.bg(rgba(HOVER)))
+                                        .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                                         .child(icon_sized("x", TEXT_2, 13.))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
@@ -9175,7 +9177,7 @@ impl Ki {
                     .border_2()
                     .border_color(rgba(if selected { FOCUS } else { 0 }))
                     .text_color(rgba(if selected { TEXT_STRONG } else { TEXT }))
-                    .hover(|s| s.bg(rgba(HOVER)))
+                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                     .when(selected, |d| d.bg(rgba(SELECT)))
                     .child(
                         div()
@@ -9583,7 +9585,7 @@ impl Ki {
                 .gap(u(6.))
                 .rounded(u(R_ROW))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgba(HOVER)))
+                .hover(|s| s.bg(rgba(ACCENT_HOVER)))
         };
         let d = d.child(
             div()
@@ -9987,7 +9989,7 @@ impl Ki {
                 .gap(u(5.))
                 .rounded(u(R_ROW))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT)))
+                .hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT)))
                 .when(on, |d| d.bg(rgba(SELECT)))
         };
         let placeholder: SharedString = match p {
@@ -10309,7 +10311,7 @@ impl Ki {
                             .text_size(u(SMALL_SIZE))
                             .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
                             .when(on, |d| d.bg(rgba(RAISED)))
-                            .hover(|s| s.bg(rgba(HOVER)))
+                            .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                             .tooltip(tip(&format!("{} · {}", c.provider.name(), Self::model_label(&c.model)), None))
                             .when(c.run.is_some(), |d| d.child(div().size(u(6.)).flex_none().rounded_full().bg(rgba(FOCUS))))
                             .child(clip(title).flex_1())
@@ -10325,7 +10327,7 @@ impl Ki {
                                     .invisible()
                                     .when(on, |d| d.visible())
                                     .group_hover("agent-tab", |s| s.visible())
-                                    .hover(|s| s.bg(rgba(HOVER)))
+                                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                                     .child(icon_sized("x", TEXT_3, 12.))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
@@ -10531,7 +10533,7 @@ impl Ki {
                         .gap(u(6.))
                         .rounded(u(R_ROW))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(HOVER)))
+                        .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                         .text_size(u(SMALL_SIZE))
                         .text_color(rgba(TEXT_2))
                         .child(icon_sized(if c.show_touched { "chevron-down" } else { "chevron-right" }, TEXT_3, 12.))
@@ -10557,7 +10559,7 @@ impl Ki {
                             .gap(u(6.))
                             .rounded(u(R_ROW))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgba(HOVER)))
+                            .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                             .tooltip(tip("See the changes", None))
                             .child(file_mark(&name, TEXT_3))
                             .child(clip_path(f.clone()))
@@ -10725,7 +10727,7 @@ impl Ki {
                                                 .px(u(4.))
                                                 .cursor_pointer()
                                                 .text_color(rgba(TEXT_2))
-                                                .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT)))
+                                                .hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT)))
                                                 .tooltip(tip("Model for new chats (click for the next)", None))
                                                 .child(Self::model_label(&model))
                                                 .child(icon_sized("chevron-down", TEXT_3, 10.))
@@ -10763,7 +10765,7 @@ impl Ki {
                                 .h(u(28.))
                                 .cursor_pointer()
                                 .text_color(rgba(TEXT_2))
-                                .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT)))
+                                .hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.settings.set_text(&format!("agents.{}.ok", p.id()), "");
                                     this.save_settings();
@@ -10927,7 +10929,7 @@ impl Ki {
             .border_2()
             .border_color(rgba(if selected { FOCUS } else { 0 }))
             .text_color(rgba(if selected { TEXT_STRONG } else { TEXT }))
-            .hover(|s| s.bg(rgba(HOVER)))
+            .hover(|s| s.bg(rgba(ACCENT_HOVER)))
             .when(selected, |d| d.bg(rgba(SELECT)))
             .child(icon(ic, TEXT_2))
             .child(clip(label).flex_1())
@@ -11165,7 +11167,7 @@ impl Ki {
                                                 } else {
                                                     TEXT
                                                 }))
-                                                .hover(|s| s.bg(rgba(HOVER)))
+                                                .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                                                 .when(i == sel, |d| d.bg(rgba(SELECT)))
                                                 .child(file_mark(&name, TEXT_2))
                                                 .child(clip(
@@ -11231,7 +11233,7 @@ impl Ki {
                                                     } else {
                                                         TEXT
                                                     }))
-                                                    .hover(|s| s.bg(rgba(HOVER)))
+                                                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                                                     .when(i == sel, |d| d.bg(rgba(SELECT)))
                                                     .child(
                                                         clip(
@@ -11307,7 +11309,7 @@ impl Ki {
                                                 } else {
                                                     TEXT
                                                 }))
-                                                .hover(|s| s.bg(rgba(HOVER)))
+                                                .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                                                 .when(i == sel, |d| d.bg(rgba(SELECT)))
                                                 .child(
                                                     clip(

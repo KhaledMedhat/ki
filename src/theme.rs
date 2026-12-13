@@ -127,6 +127,7 @@ fn map(t: usize, a: usize, c: u32) -> u32 {
         CODE_SELECT => alpha(accent, if p.light { 0x38 } else { 0x40 }),
         ACCENT_SOFT => alpha(accent, if p.light { 0x1a } else { 0x1f }),
         ACCENT_LINE => alpha(accent, if p.light { 0x40 } else { 0x4d }),
+        ACCENT_HOVER => alpha(accent, if p.light { 0x12 } else { 0x14 }),
         SYN_KEYWORD => p.syn[0],
         SYN_STRING => p.syn[1],
         SYN_FUNCTION => p.syn[2],
@@ -188,6 +189,8 @@ pub const FOCUS: u32 = 0x8fa3c4ff; // Steel: KI's accent // focus ring, fuzzy-ma
 /// The accent as a tint behind accent text, and as its border.
 pub const ACCENT_SOFT: u32 = 0x8fa3c41f;
 pub const ACCENT_LINE: u32 = 0x8fa3c44d;
+/// A row under the pointer: a breath of the accent, so hovering has some colour.
+pub const ACCENT_HOVER: u32 = 0x8fa3c414;
 pub const CLOSE_HOVER: u32 = 0xe81123ff;
 // Source control letters (VS Code's)
 pub const GIT_ADDED: u32 = 0x81b88bff;
