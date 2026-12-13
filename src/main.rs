@@ -3426,6 +3426,7 @@ impl Ki {
             Doc::File { .. } => self.code_view(ti, cx),
             Doc::Diff { .. } => self.diff_view(ti, cx),
             Doc::Extension(e) => self.ext_page(*e, cx),
+            Doc::Web { url, .. } if url.starts_with("kiwv:") => self.ext_web_tab(&url["kiwv:".len()..]),
             Doc::Web { id, url } => self.web_view(ti, *id, url.clone(), cx),
             Doc::Settings if self.active == Some(ti) => self.settings_view(cx),
             Doc::Settings => div()
@@ -5244,7 +5245,8 @@ impl Ki {
     fn pick_rows(what: remote::Pick, query: &str, items: &[(String, String)]) -> Vec<(String, String)> {
         let q = query.trim().to_lowercase();
         let mut rows = vec![];
-        if what.free() && !q.is_empty() && !items.iter().any(|i| i.0.to_lowercase() == q) {
+        // An input box takes empty text too.
+        if what.free() && (!q.is_empty() || what == remote::Pick::ExtInput) && !items.iter().any(|i| i.0.to_lowercase() == q) {
             let detail = match what {
                 remote::Pick::Clone => "Clone this repository",
                 remote::Pick::ExtInput => "Press Enter to confirm",
@@ -5295,6 +5297,10 @@ impl Ki {
     }
 
     fn pick_commit(&mut self, what: remote::Pick, choice: String, window: &mut Window, cx: &mut Context<Self>) {
+        // A click in an extension's pick-many list ticks the row; Enter answers.
+        if what == remote::Pick::ExtPick && self.ext_pick_toggle(&choice) {
+            return;
+        }
         self.popover = Popover::None;
         match what {
             remote::Pick::Wsl => match remote::wsl_home(&choice) {
@@ -5340,7 +5346,12 @@ impl Ki {
             "enter" => {
                 let what = *what;
                 if let Some(row) = Self::pick_rows(what, query, items).into_iter().nth(*sel) {
-                    self.pick_commit(what, row.0, window, cx);
+                    if what == remote::Pick::ExtPick && self.ext_pick_ticked(&row.0).is_some() {
+                        self.popover = Popover::None;
+                        self.ext_pick_done(Some(row.0));
+                    } else {
+                        self.pick_commit(what, row.0, window, cx);
+                    }
                 }
             }
             "v" if ev.keystroke.modifiers.control => {
@@ -5367,6 +5378,10 @@ impl Ki {
 
     fn pick_card(&self, what: remote::Pick, query: &str, sel: usize, items: &[(String, String)], cx: &mut Context<Self>) -> AnyElement {
         let rows = Self::pick_rows(what, query, items);
+        let secret = self.ext_pick_secret();
+        let dots = |t: &str| if secret { "•".repeat(t.chars().count()) } else { t.to_string() };
+        let query = dots(query);
+        let query = query.as_str();
         div()
             .absolute()
             .top(u(56.))
@@ -5417,6 +5432,8 @@ impl Ki {
                             .children(rows.into_iter().enumerate().take(MAX_RESULTS).map(|(i, (label, detail))| {
                                 let on = i == sel;
                                 let choice = label.clone();
+                                let ticked = self.ext_pick_ticked(&label);
+                                let label = if what == remote::Pick::ExtInput { dots(&label) } else { label };
                                 div()
                                     .id(ElementId::NamedInteger("pick".into(), i as u64))
                                     .h(u(ITEM_H))
@@ -5430,6 +5447,20 @@ impl Ki {
                                     .text_color(rgba(if on { TEXT_STRONG } else { TEXT }))
                                     .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                                     .when(on, |d| d.bg(rgba(SELECT)))
+                                    .when_some(ticked, |d, t| {
+                                        d.child(
+                                            div()
+                                                .size(u(16.))
+                                                .flex()
+                                                .flex_none()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(u(4.))
+                                                .border_1()
+                                                .border_color(rgba(if t { FOCUS } else { LINE_STRONG }))
+                                                .when(t, |d| d.bg(rgba(FOCUS)).child(icon_sized("check", ON_ACCENT, 12.))),
+                                        )
+                                    })
                                     .child(clip(label))
                                     .child(div().flex_1().min_w_0().text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)).child(clip(detail)))
                                     .when(on, |d| d.child(kbd("Enter")))
@@ -7739,9 +7770,12 @@ impl Ki {
 
     /// The editor's right-click menu: extensions' navigation rows, KI's own, then the
     /// extensions' other rows.
-    fn editor_menu_items(&self) -> Vec<MenuItem> {
+    fn editor_menu_items(&mut self) -> Vec<MenuItem> {
         use MenuItem::{Cmd as C, Sep};
-        let mut v = self.ext_menu("editor/context", Some(true));
+        // Their commands get the file, as in VS Code.
+        let file: Vec<serde_json::Value> = self.active_tab().and_then(Tab::path).map(exthost::uri).into_iter().collect();
+        self.ext_menu_target(&[], file);
+        let mut v = self.ext_menu("editor/context", &[], &|g| g == "navigation");
         if !v.is_empty() {
             v.push(Sep);
         }
@@ -7762,7 +7796,7 @@ impl Ki {
             C(Cmd::SplitEditor),
             C(Cmd::Palette),
         ]);
-        let rest = self.ext_menu("editor/context", Some(false));
+        let rest = self.ext_menu("editor/context", &[], &|g| g != "navigation");
         if !rest.is_empty() {
             v.push(Sep);
             v.extend(rest);
@@ -10261,7 +10295,8 @@ impl Ki {
             .tabs
             .iter()
             .filter_map(|t| match &t.doc {
-                Doc::Web { id, url } if shown.contains(id) && !self.webs.contains_key(id) && !self.web_making.contains(id) => Some((*id, url.clone())),
+                // An extension's page ("kiwv:") is made in `ext_web_sync`.
+                Doc::Web { id, url } if shown.contains(id) && !url.starts_with("kiwv:") && !self.webs.contains_key(id) && !self.web_making.contains(id) => Some((*id, url.clone())),
                 _ => None,
             })
             .collect();
@@ -14252,6 +14287,7 @@ impl Render for Ki {
             self.hub_refresh(cx);
         }
         self.web_sync(window, cx);
+        self.ext_web_sync(window, cx);
         let w = f32::from(window.viewport_size().width);
         if w < self.win_w {
             // Shrinking: give the editor room first by folding the agent panel, then the sidebar.
@@ -14325,6 +14361,9 @@ impl Render for Ki {
                 this.term_focus = false;
                 // A click outside a page gives the keyboard back to KI.
                 for p in this.webs.values().flatten() {
+                    p.unfocus();
+                }
+                for p in this.exthost.webs.values().filter_map(|w| w.page.as_ref()) {
                     p.unfocus();
                 }
             }))

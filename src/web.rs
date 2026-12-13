@@ -3,7 +3,9 @@
 //! here (wry needs GTK there), so its tab offers the system browser instead.
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 /// What the page reports back, read on the next tick.
 #[derive(Default)]
@@ -18,6 +20,8 @@ pub struct State {
 
 pub struct Page {
     pub state: Rc<RefCell<State>>,
+    /// What an extension's page posted (`acquireVsCodeApi().postMessage`), as JSON.
+    pub inbox: Rc<RefCell<Vec<String>>>,
     /// Wanted on screen, and on screen (it shows once it has a box).
     want: Cell<bool>,
     shown: Cell<bool>,
@@ -139,7 +143,36 @@ impl Page {
             })
             .build_as_child(window)
             .map_err(|e| format!("No web view: {e}"))?;
-        Ok(Page { state, want: Cell::new(false), shown: Cell::new(false), at: Cell::new([0.; 4]), view, _ctx: ctx })
+        Ok(Page { state, inbox: Rc::default(), want: Cell::new(false), shown: Cell::new(false), at: Cell::new([0.; 4]), view, _ctx: ctx })
+    }
+
+    /// An extension's webview: its HTML and files served from `EXT_BASE`, with VS Code's
+    /// `acquireVsCodeApi` and theme variables put in before the page's own scripts run.
+    pub fn new_ext(window: &Handle, web: Arc<ExtWeb>) -> Result<Page, String> {
+        let state = Rc::new(RefCell::new(State { loading: true, ..State::default() }));
+        let inbox: Rc<RefCell<Vec<String>>> = Rc::default();
+        let (s1, ib, w) = (state.clone(), inbox.clone(), web.clone());
+        let init = EXT_INIT.replace("__LOOK__", &web.look.lock().map(|l| l.clone()).unwrap_or_default());
+        let mut ctx = wry::WebContext::new(Some(crate::settings::config_dir().join("webviews")));
+        let view = wry::WebViewBuilder::new_with_web_context(&mut ctx)
+            .with_custom_protocol("kiwv".into(), move |_, req| serve(&w, req.uri().path()))
+            .with_ipc_handler(move |r| ib.borrow_mut().push(r.into_body()))
+            .with_on_page_load_handler(move |e, _| {
+                s1.borrow_mut().loading = matches!(e, wry::PageLoadEvent::Started);
+            })
+            .with_initialization_script(init)
+            .with_url(format!("{EXT_BASE}/index.html"))
+            .with_visible(false)
+            .with_focused(false)
+            .build_as_child(window)
+            .map_err(|e| format!("No web view: {e}"))?;
+        Ok(Page { state, inbox, want: Cell::new(false), shown: Cell::new(false), at: Cell::new([0.; 4]), view, _ctx: ctx })
+    }
+
+    /// Loads the extension's page again (its HTML changed).
+    pub fn reload(&self) {
+        self.state.borrow_mut().loading = true;
+        let _ = self.view.load_url(&format!("{EXT_BASE}/index.html"));
     }
 
     /// Lays the page over `b` (window coordinates, logical pixels).
@@ -199,4 +232,167 @@ impl Page {
     pub fn go(&self, _: &str) {}
     pub fn run(&self, _: &str) {}
     pub fn devtools(&self) {}
+    pub fn new_ext(_: &Handle, _: Arc<ExtWeb>) -> Result<Page, String> {
+        Err("This system has no built-in web view".into())
+    }
+    pub fn reload(&self) {}
 }
+
+/// Where extension pages are served from (wry's custom protocol `kiwv`).
+pub const EXT_BASE: &str = if cfg!(windows) { "http://kiwv.localhost" } else { "kiwv://localhost" };
+
+/// An extension's webview as its page's server sees it.
+#[derive(Default)]
+pub struct ExtWeb {
+    pub html: Mutex<String>,
+    /// Folders its page may load files from (`localResourceRoots`).
+    pub roots: Mutex<Vec<PathBuf>>,
+    /// `[[css variable, value]…, body class, background]` as JSON, from KI's theme.
+    pub look: Mutex<String>,
+}
+
+/// The extension's links to its files (`asWebviewUri`) as links to `EXT_BASE`.
+pub fn ext_links(s: &str) -> String {
+    let to = format!("{EXT_BASE}/res");
+    // The "+" comes encoded too, as the extension's URI printed it.
+    ["https://file+.", "https://file%2B.", "https://file%2b."]
+        .iter()
+        .fold(s.to_string(), |s, from| s.replace(&format!("{from}vscode-resource.vscode-cdn.net"), &to))
+}
+
+/// What an extension page asks for: its HTML, or a file under one of its roots.
+fn serve(web: &ExtWeb, path: &str) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+    let reply = |status: u16, mime: &str, body: Vec<u8>| {
+        wry::http::Response::builder()
+            .status(status)
+            .header("Content-Type", mime)
+            .header("Access-Control-Allow-Origin", "*")
+            .body(std::borrow::Cow::Owned(body))
+            .unwrap()
+    };
+    if path == "/index.html" {
+        return reply(200, "text/html; charset=utf-8", web.html.lock().map(|h| h.clone()).unwrap_or_default().into_bytes());
+    }
+    let Some(rel) = path.strip_prefix("/res/") else {
+        return reply(404, "text/plain", vec![]);
+    };
+    let file = decode(rel);
+    let file = PathBuf::from(if cfg!(windows) { file } else { format!("/{file}") });
+    let norm = |p: &std::path::Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    let inside = !file.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        && web.roots.lock().is_ok_and(|r| r.iter().any(|r| norm(&file).starts_with(&norm(r))));
+    match inside.then(|| std::fs::read(&file).ok()).flatten() {
+        Some(b) => reply(200, mime(&file), b),
+        None => reply(404, "text/plain", vec![]),
+    }
+}
+
+/// "%3A" and the like as the characters they stand for.
+fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn mime(p: &std::path::Path) -> &'static str {
+    match p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
+        "html" | "htm" => "text/html",
+        "js" | "mjs" | "cjs" => "text/javascript",
+        "css" => "text/css",
+        "json" | "map" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "wasm" => "application/wasm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+#[test]
+fn serves_extension_files() {
+    assert_eq!(decode("c%3A/Users/a%20b/x.js"), "c:/Users/a b/x.js");
+    assert_eq!(ext_links("https://file%2B.vscode-resource.vscode-cdn.net/x"), format!("{EXT_BASE}/res/x"));
+    assert_eq!(ext_links("src=\"https://file+.vscode-resource.vscode-cdn.net/c%3A/x.js\""), format!("src=\"{EXT_BASE}/res/c%3A/x.js\""));
+    let dir = std::env::temp_dir().join("ki-web-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.css"), "body{}").unwrap();
+    let web = ExtWeb { roots: Mutex::new(vec![dir.clone()]), ..ExtWeb::default() };
+    let url = |p: &std::path::Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        format!("/res/{}", s.trim_start_matches('/'))
+    };
+    assert_eq!(serve(&web, &url(&dir.join("a.css"))).status(), 200);
+    assert_eq!(serve(&web, &url(&dir.join("..").join("x.css"))).status(), 404);
+    assert_eq!(serve(&web, &url(&std::env::temp_dir().join("other.css"))).status(), 404);
+}
+
+/// Put in every extension page before its scripts: VS Code's webview API (messages go out
+/// through wry's IPC and come in as `message` events; state lives in sessionStorage), and
+/// the theme as VS Code's CSS variables, body class and default styles.
+const EXT_INIT: &str = r#"(() => {
+  const ipc = (o) => window.ipc.postMessage(JSON.stringify(o));
+  const key = 'ki-webview-state';
+  const api = Object.freeze({
+    postMessage: (m) => ipc({ t: 'msg', m }),
+    getState: () => { try { return JSON.parse(sessionStorage.getItem(key)) ?? undefined; } catch { return undefined; } },
+    setState: (s) => { try { sessionStorage.setItem(key, JSON.stringify(s)); } catch {} return s; },
+  });
+  let taken = false;
+  window.acquireVsCodeApi = () => {
+    if (taken) throw new Error('An instance of the VS Code API has already been acquired');
+    taken = true;
+    return api;
+  };
+  window.__kiPost = (data) => window.dispatchEvent(new MessageEvent('message', { data }));
+  const [vars, kind, bg] = __LOOK__;
+  const css = `html { background: ${bg}; scrollbar-color: var(--vscode-scrollbarSlider-background) transparent; }
+body { background-color: transparent; color: var(--vscode-foreground); font-family: var(--vscode-font-family); font-weight: var(--vscode-font-weight); font-size: var(--vscode-font-size); margin: 0; padding: 0 20px; }
+img, video { max-width: 100%; max-height: 100%; }
+a, a code { color: var(--vscode-textLink-foreground); }
+a:hover { color: var(--vscode-textLink-activeForeground); }
+a:focus, input:focus, select:focus, textarea:focus { outline: 1px solid -webkit-focus-ring-color; outline-offset: -1px; }
+code { font-family: var(--monaco-monospace-font); color: var(--vscode-textPreformat-foreground); background-color: var(--vscode-textPreformat-background); padding: 1px 3px; border-radius: 4px; }
+pre code { padding: 0; }
+blockquote { background: var(--vscode-textBlockQuote-background); border-color: var(--vscode-textBlockQuote-border); }`;
+  const paint = () => {
+    const h = document.documentElement;
+    if (!h) return;
+    for (const [k, v] of vars) h.style.setProperty(k, v);
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(css);
+      document.adoptedStyleSheets = [sheet, ...document.adoptedStyleSheets];
+    } catch {}
+  };
+  const body = () => {
+    document.body.classList.add(kind);
+    document.body.dataset.vscodeThemeKind = kind;
+  };
+  if (document.documentElement) paint(); else document.addEventListener('readystatechange', paint, { once: true });
+  if (document.body) body(); else document.addEventListener('DOMContentLoaded', body, { once: true });
+})();"#;

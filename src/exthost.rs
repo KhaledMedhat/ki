@@ -267,16 +267,15 @@ impl Host {
     }
 
     /// Runs an extension's command, starting the extension first if it waits for it.
-    pub fn run_command(&mut self, id: &str) {
+    pub fn run_command(&mut self, id: &str, args: Vec<Value>) {
         let req = self.call(
             "ExtHostExtensionService",
             "$activateByEvent",
             json!([format!("onCommand:{id}"), 0]),
         );
-        self.then.insert(
-            req,
-            ("ExtHostCommands", "$executeContributedCommand", json!([id])),
-        );
+        let mut all = vec![json!(id)];
+        all.extend(args);
+        self.then.insert(req, ("ExtHostCommands", "$executeContributedCommand", Value::Array(all)));
     }
 
     /// What the host said since last time.
@@ -762,7 +761,7 @@ mod tests {
                     h.reply(*req, answer);
                     if method == "$registerCommand" && args[0] == "demo.hello" && !ran {
                         ran = true;
-                        h.run_command("demo.hello");
+                        h.run_command("demo.hello", vec![]);
                     }
                 }
                 if let Event::Reply { value: Some(v), .. } = &ev

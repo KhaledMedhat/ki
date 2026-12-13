@@ -3,7 +3,8 @@
 //! bar items and commands.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc;
+use std::rc::Rc;
+use std::sync::{Arc, mpsc};
 
 use serde_json::{Value, json};
 
@@ -53,16 +54,85 @@ pub(crate) struct ExtHostUi {
     pending: HashMap<u32, Pending>,
     /// An extension's quick pick or input box, open in KI's picker until answered.
     asking: Option<Asking>,
+    /// The extensions' own quick picks and input boxes (`createQuickPick`), by session: all
+    /// they set so far.
+    quick: HashMap<u64, Value>,
+    /// What the open right-click menu's extension rows run with: `when` keys of the moment
+    /// (`view`, `viewItem`) and the command's arguments.
+    menu_ctx: Vec<(String, String)>,
+    menu_args: Vec<Value>,
+    /// Their webviews, by handle: panels (editor tabs) and sidebar views.
+    pub(crate) webs: HashMap<String, WebRec>,
+    /// Webview views the extensions provide (`registerWebviewViewProvider`): view id → the
+    /// extension (`{id, location}`).
+    web_providers: HashMap<String, Value>,
+    web_next: u32,
 }
 
-/// What `showQuickPick` / `showInputBox` asked: the request to answer and the items' handles.
+/// An extension's webview.
+pub(crate) struct WebRec {
+    web: Arc<web::ExtWeb>,
+    pub(crate) page: Option<Rc<web::Page>>,
+    making: bool,
+    /// The sidebar view it fills; None for a panel, an editor tab (`Doc::Web`, url "kiwv:<handle>").
+    view: Option<String>,
+    /// Messages for the page, held until it has loaded.
+    queue: Vec<String>,
+    /// Shown, as last told to the extension.
+    visible: bool,
+}
+
+/// What an extension's quick pick or input box asks.
 struct Asking {
-    req: u32,
+    /// `showQuickPick` / `showInputBox`: the request to answer.
+    req: Option<u32>,
+    /// `createQuickPick` / `createInputBox`: its session, told what happens.
+    session: Option<u64>,
     title: String,
     /// (handle, label) of each item.
     items: Vec<(u64, String)>,
+    /// Ticked items of a pick-many list.
+    picked: HashSet<u64>,
     many: bool,
     input: bool,
+    password: bool,
+    /// The typed text the extension last heard of.
+    value: String,
+}
+
+/// A picker's question from its options (`title`, `placeHolder` / `placeholder`, `prompt`).
+fn asking(req: Option<u32>, session: Option<u64>, o: &Value, input: bool) -> Asking {
+    let what = if input { remote::Pick::ExtInput } else { remote::Pick::ExtPick };
+    let title = ["title", "placeHolder", "placeholder", "prompt"]
+        .iter()
+        .filter_map(|k| o[*k].as_str())
+        .find(|t| !t.is_empty())
+        .map_or_else(|| what.title().to_string(), no_icons);
+    Asking {
+        req,
+        session,
+        title,
+        items: vec![],
+        picked: HashSet::new(),
+        many: o["canPickMany"] == true || o["canSelectMany"] == true,
+        input,
+        password: o["password"] == true,
+        value: o["value"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+/// A quick pick's items as (handle, label, description or detail, picked); separators left out.
+fn quick_items(v: &Value) -> Vec<(u64, String, String, bool)> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["kind"] != -1 && i["type"] != "separator")
+        .map(|i| {
+            let text = |k: &str| no_icons(i[k].as_str().unwrap_or(""));
+            let more = [text("description"), text("detail")].into_iter().find(|t| !t.is_empty()).unwrap_or_default();
+            (i["handle"].as_u64().unwrap_or(0), text("label"), more, i["picked"] == true)
+        })
+        .collect()
 }
 
 /// A row an extension adds to one of VS Code's menus, or to a submenu of its own.
@@ -73,6 +143,8 @@ pub(crate) struct MenuEntry {
     cmd: Option<String>,
     sub: Option<String>,
     title: String,
+    /// The command's icon: "$(codicon)" or an SVG's path.
+    icon: Option<String>,
     when: Option<String>,
     /// "name@order"; "navigation" goes first.
     group: String,
@@ -92,6 +164,8 @@ struct View {
     name: String,
     container: String,
     when: Option<String>,
+    /// A webview view (`"type": "webview"`), not a tree.
+    web: bool,
     /// The extension gave its data provider (else it is started with `onView:`).
     registered: bool,
     started: bool,
@@ -205,6 +279,8 @@ impl Ki {
             x.registered.clear();
             x.context.clear();
             (x.containers, x.views) = (vec![], vec![]);
+            x.webs.clear();
+            x.web_providers.clear();
             for e in &exts {
                 let (c, v) = declared_views(e);
                 x.containers.extend(c);
@@ -258,6 +334,18 @@ impl Ki {
             );
             return true;
         }
+        self.ext_web_tick();
+        // What is typed in an extension's own picker, for it to filter or check.
+        let typed = match (&mut self.exthost.asking, &self.popover) {
+            (Some(a), Popover::Pick { query, .. }) if a.session.is_some() && *query != a.value => {
+                a.value = query.clone();
+                a.session.map(|id| (id, query.clone()))
+            }
+            _ => None,
+        };
+        if let (Some((id, v)), Some(h)) = (typed, &mut self.exthost.host) {
+            h.call("ExtHostQuickOpen", "$onDidChangeValue", json!([id, v]));
+        }
         // A quick pick or input box closed without an answer.
         if self.exthost.asking.is_some()
             && !matches!(self.popover, Popover::Pick { what: remote::Pick::ExtPick | remote::Pick::ExtInput, .. })
@@ -293,52 +381,82 @@ impl Ki {
     /// Answers one call from the host. True if anything shows differently.
     fn exthost_call(&mut self, req: u32, service: &str, method: &str, args: &[Value]) -> bool {
         trace(&format!("<- {service}.{method} {}", Value::Array(args.to_vec())));
-        // Quick picks (`$show`, then `$setItems`) and input boxes (`$input`): KI's picker,
-        // answered when it closes.
-        // ponytail: only window.showQuickPick / showInputBox; createQuickPick ($createOrUpdate)
-        // gets the empty answer, a pick-many takes one item, and input isn't hidden for passwords.
+        // Quick picks (`$show`, then `$setItems`), input boxes (`$input`) and the extensions'
+        // own ones (`$createOrUpdate`, by session): KI's picker.
+        // ponytail: item buttons, title buttons and live validation messages are not shown.
+        if service.starts_with("MainThreadWebview") {
+            return self.ext_webview_call(req, service, method, args);
+        }
         if service == "MainThreadQuickOpen" {
-            match method {
+            let done = match method {
                 "$show" | "$input" => {
                     let input = method == "$input";
                     let o = args.get(if input { 0 } else { 1 }).cloned().unwrap_or(Value::Null);
                     self.ext_pick_done(None);
-                    let what = if input { remote::Pick::ExtInput } else { remote::Pick::ExtPick };
-                    let title = ["title", "placeHolder", "prompt"]
-                        .iter()
-                        .find_map(|k| o[*k].as_str())
-                        .map_or_else(|| what.title().to_string(), no_icons);
-                    self.exthost.asking = Some(Asking { req, title, items: vec![], many: o["canPickMany"] == true, input });
-                    let query = if input { o["value"].as_str().unwrap_or("").to_string() } else { String::new() };
-                    self.popover = Popover::Pick { what, query, sel: 0, items: vec![] };
-                    return true;
+                    let a = asking(Some(req), None, &o, input);
+                    let value = if input { o["value"].as_str().map(String::from) } else { None };
+                    self.ext_ask_show(a, &Value::Null, value);
+                    return true; // answered when the picker closes
                 }
                 "$setItems" => {
-                    // Separators are kind -1.
-                    let items: Vec<(u64, String, String)> = args
-                        .get(1)
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter(|i| i["kind"] != -1)
-                        .map(|i| {
-                            let text = |k: &str| no_icons(i[k].as_str().unwrap_or(""));
-                            let more = [text("description"), text("detail")].into_iter().find(|t| !t.is_empty()).unwrap_or_default();
-                            (i["handle"].as_u64().unwrap_or(0), text("label"), more)
-                        })
-                        .collect();
+                    let list = quick_items(args.get(1).unwrap_or(&Value::Null));
                     if let Some(a) = &mut self.exthost.asking {
-                        a.items = items.iter().map(|i| (i.0, i.1.clone())).collect();
+                        a.items = list.iter().map(|i| (i.0, i.1.clone())).collect();
+                        a.picked.extend(list.iter().filter(|i| i.3).map(|i| i.0));
                     }
                     if let Popover::Pick { what: remote::Pick::ExtPick, items: rows, .. } = &mut self.popover {
-                        *rows = items.into_iter().map(|i| (i.1, i.2)).collect();
+                        *rows = list.into_iter().map(|i| (i.1, i.2)).collect();
                     }
-                    if let Some(h) = &mut self.exthost.host {
-                        h.reply(req, None);
-                    }
-                    return true;
+                    true
                 }
-                _ => {}
+                "$createOrUpdate" => {
+                    let p = args.first().and_then(Value::as_object).cloned().unwrap_or_default();
+                    if let Some(id) = p.get("id").and_then(Value::as_u64) {
+                        let st = self.exthost.quick.entry(id).or_insert_with(|| json!({}));
+                        for (k, v) in &p {
+                            st[k] = v.clone();
+                        }
+                        let st = st.clone();
+                        let mine = self.exthost.asking.as_ref().is_some_and(|a| a.session == Some(id));
+                        let shows = ["visible", "items", "title", "placeholder", "prompt", "value", "type"].iter().any(|k| p.contains_key(*k));
+                        if st["visible"] == true && (mine || shows) {
+                            if !mine {
+                                self.ext_pick_done(None);
+                            }
+                            let input = st["type"] == "inputBox";
+                            let a = asking(None, Some(id), &st, input);
+                            let value = (!mine || p.contains_key("value")).then(|| st["value"].as_str().unwrap_or("").to_string());
+                            self.ext_ask_show(a, &st["items"], value);
+                        } else if p.get("visible") == Some(&json!(false)) {
+                            if mine {
+                                self.exthost.asking = None;
+                                self.popover = Popover::None;
+                            }
+                            if let Some(h) = &mut self.exthost.host {
+                                h.call("ExtHostQuickOpen", "$onDidHide", json!([id]));
+                            }
+                        }
+                    }
+                    true
+                }
+                "$dispose" => {
+                    let id = args.first().and_then(Value::as_u64);
+                    if let Some(id) = id {
+                        self.exthost.quick.remove(&id);
+                    }
+                    if id.is_some() && self.exthost.asking.as_ref().is_some_and(|a| a.session == id) {
+                        self.exthost.asking = None;
+                        self.popover = Popover::None;
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if done {
+                if let Some(h) = &mut self.exthost.host {
+                    h.reply(req, None);
+                }
+                return true;
             }
         }
         // The host forwards here the commands it doesn't have, the window's own ones among them.
@@ -830,11 +948,11 @@ impl Ki {
         }
     }
 
-    /// What extensions add to `menu` ("editor/context", or a submenu of theirs) that shows now:
-    /// by group, a line between groups. `nav`: only the navigation group (Some(true), which
-    /// goes above KI's own rows) or only the rest (Some(false)).
+    /// What extensions add to `menu` ("editor/context", "view/title", a submenu of theirs…)
+    /// that shows now, in the groups `groups` takes: by group, a line between groups,
+    /// "navigation" first. `ctx`: `when` keys of the moment (`view`, `viewItem`).
     // ponytail: `enablement` is not read; a row shows when its `when` holds and always runs.
-    pub(crate) fn ext_menu(&self, menu: &str, nav: Option<bool>) -> Vec<MenuItem> {
+    pub(crate) fn ext_menu(&self, menu: &str, ctx: &[(&str, &str)], groups: &dyn Fn(&str) -> bool) -> Vec<MenuItem> {
         let key = |g: &str| {
             let (name, order) = g.split_once('@').unwrap_or((g, ""));
             (name != "navigation", name.to_string(), order.parse::<u32>().unwrap_or(0))
@@ -843,11 +961,11 @@ impl Ki {
         let mut rows: Vec<(usize, (bool, String, u32))> = (0..x.menu.len())
             .filter(|&i| x.menu[i].menu == menu)
             .map(|i| (i, key(&x.menu[i].group)))
-            .filter(|(_, k)| nav.is_none_or(|n| n != k.0))
+            .filter(|(_, k)| groups(&k.1))
             .filter(|&(i, _)| {
                 let m = &x.menu[i];
-                m.when.as_deref().is_none_or(|w| self.when_holds(w))
-                    && m.sub.as_deref().is_none_or(|s| !self.ext_menu(s, None).is_empty())
+                m.when.as_deref().is_none_or(|w| self.when_holds_in(w, ctx))
+                    && m.sub.as_deref().is_none_or(|s| !self.ext_menu(s, ctx, &|_| true).is_empty())
             })
             .collect();
         rows.sort_by(|a, b| a.1.cmp(&b.1));
@@ -879,10 +997,64 @@ impl Ki {
             return;
         };
         match (m.cmd.clone(), m.sub.clone()) {
-            (Some(id), _) => self.ext_command(&id),
-            (_, Some(sub)) => self.ctx_menu = Some((self.ext_menu(&sub, None), at)),
+            (Some(id), _) => self.ext_run(&id, self.exthost.menu_args.clone()),
+            (_, Some(sub)) => {
+                let ctx = self.exthost.menu_ctx.clone();
+                let ctx: Vec<(&str, &str)> = ctx.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                self.ctx_menu = Some((self.ext_menu(&sub, &ctx, &|_| true), at));
+            }
             _ => {}
         }
+    }
+
+    /// Sets what the next menu's extension rows run with (see `menu_ctx`).
+    pub(crate) fn ext_menu_target(&mut self, ctx: &[(&str, &str)], args: Vec<Value>) {
+        self.exthost.menu_ctx = ctx.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        self.exthost.menu_args = args;
+    }
+
+    /// A menu's rows as buttons (a view's title bar, a tree item's inline actions): each its
+    /// icon, or its title if it has none.
+    fn ext_menu_buttons(&self, menu: &str, ctx: &[(&str, &str)], groups: &dyn Fn(&str) -> bool, args: Vec<Value>, key: String, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let owned: Vec<(String, String)> = ctx.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        self.ext_menu(menu, ctx, groups)
+            .into_iter()
+            .filter_map(|m| match m {
+                MenuItem::Ext(i) => Some(i),
+                _ => None,
+            })
+            .map(|i| {
+                let e = &self.exthost.menu[i as usize];
+                let (args, owned) = (args.clone(), owned.clone());
+                div()
+                    .id(ElementId::NamedInteger(format!("{key}-{i}").into(), i as u64))
+                    .h(u(20.))
+                    .min_w(u(20.))
+                    .px(u(3.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(u(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+                    .text_size(u(TINY_SIZE))
+                    .text_color(rgba(TEXT_2))
+                    .tooltip(super::tip(e.title.clone(), None))
+                    .map(|d| match &e.icon {
+                        Some(ic) => d.child(svg().path(icon_path(Some(ic))).size(u(14.)).flex_none().text_color(rgba(TEXT_2))),
+                        None => d.child(e.title.clone()),
+                    })
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let ctx: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                        this.ext_menu_target(&ctx, args.clone());
+                        this.ext_menu_pick(i, ev.position());
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect()
     }
 
     /// The picker's prompt: an extension's own for its quick pick or input box.
@@ -893,31 +1065,124 @@ impl Ki {
         }
     }
 
-    /// Answers the open quick pick or input box: the picked row or typed text, None if closed.
+    /// Opens (or, for the same session, refreshes) the picker for what an extension asks.
+    fn ext_ask_show(&mut self, mut a: Asking, items: &Value, value: Option<String>) {
+        let list = quick_items(items);
+        if !list.is_empty() || !items.is_null() {
+            a.items = list.iter().map(|i| (i.0, i.1.clone())).collect();
+            a.picked = list.iter().filter(|i| i.3).map(|i| i.0).collect();
+        }
+        let what = if a.input { remote::Pick::ExtInput } else { remote::Pick::ExtPick };
+        let same = a.session.is_some() && self.exthost.asking.as_ref().is_some_and(|x| x.session == a.session);
+        if same && let Some(old) = &self.exthost.asking {
+            if items.is_null() {
+                a.items = old.items.clone();
+            }
+            a.picked.extend(old.picked.iter().copied());
+            a.value = old.value.clone();
+        }
+        if let Some(v) = &value {
+            a.value = v.clone();
+        }
+        let rows: Vec<(String, String)> = list.into_iter().map(|i| (i.1, i.2)).collect();
+        match &mut self.popover {
+            Popover::Pick { what: w, items: r, query, .. } if same && *w == what => {
+                if !items.is_null() {
+                    *r = rows;
+                }
+                if let Some(v) = value {
+                    *query = v;
+                }
+            }
+            _ => self.popover = Popover::Pick { what, query: value.unwrap_or_default(), sel: 0, items: rows },
+        }
+        self.exthost.asking = Some(a);
+    }
+
+    /// For a pick-many list: ticks or unticks the row `label`. False for other pickers.
+    pub(crate) fn ext_pick_toggle(&mut self, label: &str) -> bool {
+        let Some(a) = &mut self.exthost.asking else {
+            return false;
+        };
+        if !a.many || a.input {
+            return false;
+        }
+        if let Some(h) = a.items.iter().find(|i| i.1 == label).map(|i| i.0)
+            && !a.picked.remove(&h)
+        {
+            a.picked.insert(h);
+        }
+        true
+    }
+
+    /// Whether row `label` is ticked, for a pick-many list (None for other pickers).
+    pub(crate) fn ext_pick_ticked(&self, label: &str) -> Option<bool> {
+        let a = self.exthost.asking.as_ref().filter(|a| a.many && !a.input)?;
+        Some(a.items.iter().any(|i| i.1 == label && a.picked.contains(&i.0)))
+    }
+
+    /// Whether the open input box is for a password (its text shows as dots).
+    pub(crate) fn ext_pick_secret(&self) -> bool {
+        self.exthost.asking.as_ref().is_some_and(|a| a.input && a.password)
+    }
+
+    /// Answers the open quick pick or input box: the picked row (with a pick-many list, the
+    /// ticked rows, or this one if none is) or typed text; None when it closed unanswered.
     pub(crate) fn ext_pick_done(&mut self, choice: Option<String>) {
         let Some(a) = self.exthost.asking.take() else {
             return;
         };
+        let handles = |c: &str| -> Vec<u64> {
+            if a.many && !a.picked.is_empty() {
+                let mut v: Vec<u64> = a.picked.iter().copied().collect();
+                v.sort();
+                v
+            } else {
+                a.items.iter().find(|i| i.1 == c).map(|i| i.0).into_iter().collect()
+            }
+        };
+        let Some(h) = &mut self.exthost.host else {
+            return;
+        };
+        if let Some(id) = a.session {
+            match choice {
+                Some(c) => {
+                    if a.input {
+                        h.call("ExtHostQuickOpen", "$onDidChangeValue", json!([id, c]));
+                    } else {
+                        h.call("ExtHostQuickOpen", "$onDidChangeSelection", json!([id, handles(&c)]));
+                    }
+                    h.call("ExtHostQuickOpen", "$onDidAccept", json!([id]));
+                }
+                None => {
+                    if let Some(st) = self.exthost.quick.get_mut(&id) {
+                        st["visible"] = json!(false);
+                    }
+                    h.call("ExtHostQuickOpen", "$onDidHide", json!([id]));
+                }
+            }
+            return;
+        }
         let answer = match choice {
             Some(c) if a.input => json!(c),
-            Some(c) => match a.items.iter().find(|i| i.1 == c) {
-                Some(i) if a.many => json!([i.0]),
-                Some(i) => json!(i.0),
-                None => Value::Null,
-            },
+            Some(c) => {
+                let hs = handles(&c);
+                match (a.many, hs.first()) {
+                    (true, _) => json!(hs),
+                    (false, Some(h)) => json!(h),
+                    (false, None) => Value::Null,
+                }
+            }
             None => Value::Null,
         };
-        if let Some(h) = &mut self.exthost.host {
-            h.reply(a.req, Some(answer));
+        if let Some(req) = a.req {
+            h.reply(req, Some(answer));
         }
     }
 
     /// Runs an extension command picked in the palette or the status bar.
     pub(crate) fn ext_command(&mut self, id: &str) {
-        match &mut self.exthost.host {
-            Some(h) => h.run_command(id),
-            None => self.status = Some("Extensions are still starting".into()),
-        }
+        self.ext_run(id, vec![]);
     }
 
     /// Extension messages, newest at the bottom, above the status bar.
@@ -1095,6 +1360,12 @@ impl Ki {
     // ponytail: no parentheses, `=~`, `in` or `>`; such clauses come out false, so the
     // shortcut stays off rather than taking a key it shouldn't.
     fn when_holds(&self, when: &str) -> bool {
+        self.when_holds_in(when, &[])
+    }
+
+    /// `when_holds` with keys of the moment on top (a menu's `view`, `viewItem`).
+    fn when_holds_in(&self, when: &str, ctx: &[(&str, &str)]) -> bool {
+        let val = |k: &str| ctx.iter().find(|c| c.0 == k).map_or_else(|| self.when_value(k), |c| json!(c.1));
         when.split("||").any(|any| {
             any.split("&&").all(|t| {
                 let t = t.trim();
@@ -1107,14 +1378,14 @@ impl Ki {
                     v => v.to_string(),
                 };
                 if let Some((k, v)) = t.split_once("!=") {
-                    return text(&self.when_value(k.trim())) != v.trim().trim_matches('\'');
+                    return text(&val(k.trim())) != v.trim().trim_matches('\'');
                 }
                 if let Some((k, v)) = t.split_once("==") {
-                    return text(&self.when_value(k.trim())) == v.trim().trim_matches('\'');
+                    return text(&val(k.trim())) == v.trim().trim_matches('\'');
                 }
                 match t.strip_prefix('!') {
-                    Some(k) => !truthy(&self.when_value(k.trim())),
-                    None => truthy(&self.when_value(t)),
+                    Some(k) => !truthy(&val(k.trim())),
+                    None => truthy(&val(t)),
                 }
             })
         })
@@ -1187,10 +1458,9 @@ impl Ki {
             return;
         }
         self.exthost_sync();
-        let mut all = vec![json!(id)];
-        all.extend(args);
-        if let Some(h) = &mut self.exthost.host {
-            h.call("ExtHostCommands", "$executeContributedCommand", Value::Array(all));
+        match &mut self.exthost.host {
+            Some(h) => h.run_command(id, args),
+            None => self.status = Some("Extensions are still starting".into()),
         }
     }
 
@@ -1250,7 +1520,7 @@ impl Ki {
         for j in self.ext_views_of(i) {
             let v = &mut self.exthost.views[j];
             let id = v.id.clone();
-            if v.registered {
+            if v.registered && !v.web {
                 if !v.items.contains_key("") {
                     self.ext_tree_fetch(&id, vec![String::new()]);
                 }
@@ -1305,12 +1575,7 @@ impl Ki {
     /// The dock picture of an extension's panel.
     pub(crate) fn ext_container_icon(&self, id: &str, color: u32, size: f32) -> AnyElement {
         let icon = self.exthost.containers.iter().find(|c| c.id == id).and_then(|c| c.icon.clone());
-        let path = match icon.as_deref() {
-            Some(i) if i.starts_with("$(") => format!("codicon/{}.svg", i.trim_start_matches("$(").trim_end_matches(')')),
-            Some(i) if i.ends_with(".svg") => format!("extfile/{i}"),
-            _ => "icons/blocks.svg".into(),
-        };
-        svg().path(path).size(u(size)).flex_none().text_color(rgba(color)).into_any_element()
+        svg().path(icon_path(icon.as_deref())).size(u(size)).flex_none().text_color(rgba(color)).into_any_element()
     }
 
     /// The dock entries the running extensions offer ("ext|id|title").
@@ -1332,6 +1597,14 @@ impl Ki {
         for j in self.ext_views_of(i) {
             let v = &self.exthost.views[j];
             let (id, folded) = (v.id.clone(), v.folded);
+            let ctx = [("view", v.id.as_str())];
+            let buttons = if folded {
+                vec![]
+            } else {
+                self.ext_menu_buttons("view/title", &ctx, &|g| g == "navigation", vec![], format!("ext-vt-{j}"), cx)
+            };
+            let more = !folded && !self.ext_menu("view/title", &ctx, &|g| g != "navigation").is_empty();
+            let more_id = id.clone();
             body.push(
                 div()
                     .id(ElementId::NamedInteger("ext-view".into(), j as u64))
@@ -1344,7 +1617,29 @@ impl Ki {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(ACCENT_HOVER)))
                     .child(codicon_svg(if folded { "chevron-right" } else { "chevron-down" }, TEXT_3))
-                    .child(clip(v.name.to_uppercase()).text_size(u(TINY_SIZE)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_2)))
+                    .child(clip(v.name.to_uppercase()).flex_1().text_size(u(TINY_SIZE)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_2)))
+                    .children(buttons)
+                    .when(more, |d| {
+                        d.child(
+                            div()
+                                .id(ElementId::NamedInteger("ext-vt-more".into(), j as u64))
+                                .size(u(20.))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .rounded(u(4.))
+                                .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+                                .child(codicon_svg("ellipsis", TEXT_2))
+                                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    let ctx = [("view", more_id.as_str())];
+                                    this.ext_menu_target(&ctx, vec![]);
+                                    this.ctx_menu = Some((this.ext_menu("view/title", &ctx, &|g| g != "navigation"), ev.position()));
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(v) = this.exthost.views.iter_mut().find(|v| v.id == id) {
                             v.folded = !v.folded;
@@ -1358,6 +1653,19 @@ impl Ki {
             }
             if let Some(m) = &v.message {
                 body.push(div().px(u(10.)).py(u(4.)).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)).whitespace_normal().child(m.clone()).into_any_element());
+            }
+            if v.web {
+                let page = self.exthost.webs.values().find(|w| w.view.as_deref() == Some(v.id.as_str())).and_then(|w| w.page.clone());
+                body.push(
+                    div()
+                        .flex_1()
+                        .min_h(u(240.))
+                        .relative()
+                        .when(page.is_none(), |d| d.child(div().px(u(10.)).py(u(4.)).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)).child("Loading…")))
+                        .child(web_canvas(page, 0.))
+                        .into_any_element(),
+                );
+                continue;
             }
             if !v.items.contains_key("") {
                 body.push(div().px(u(10.)).py(u(4.)).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)).child("Loading…").into_any_element());
@@ -1384,7 +1692,12 @@ impl Ki {
                     o => o["value"].as_str().unwrap_or("").to_string(),
                 };
                 let (view, item) = (v.id.clone(), it.clone());
+                let value = it["contextValue"].as_str().unwrap_or("").to_string();
+                let arg = json!({ "$treeViewId": v.id, "$treeItemHandle": h });
+                let ctx = [("view", v.id.as_str()), ("viewItem", value.as_str())];
                 n += 1;
+                let inline = self.ext_menu_buttons("view/item/context", &ctx, &|g| g == "inline", vec![arg.clone()], format!("ext-ii-{j}-{n}"), cx);
+                let menu_for = (v.id.clone(), value.clone());
                 body.push(
                     div()
                         .id(ElementId::NamedInteger("ext-item".into(), (j as u64) << 32 | n))
@@ -1401,7 +1714,21 @@ impl Ki {
                         .when_some(it["themeIcon"]["id"].as_str(), |d, i| d.child(codicon_svg(i, TEXT_2)))
                         .child(clip(label).flex_shrink_0().max_w(u(220.)))
                         .when(!desc.is_empty(), |d| d.child(clip(desc).text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3))))
+                        .child(div().flex_1())
+                        .children(inline)
                         .when(!tooltip.is_empty(), |d| d.tooltip(super::tip(tooltip, None)))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                let ctx = [("view", menu_for.0.as_str()), ("viewItem", menu_for.1.as_str())];
+                                let items = this.ext_menu("view/item/context", &ctx, &|g| g != "inline");
+                                if !items.is_empty() {
+                                    this.ext_menu_target(&ctx, vec![arg.clone()]);
+                                    this.ctx_menu = Some((items, ev.position));
+                                }
+                                cx.notify();
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.ext_tree_click(&view, &item);
                             cx.notify();
@@ -1415,6 +1742,241 @@ impl Ki {
         }
         d.child(section_head(c.title.clone()))
             .child(div().id("ext-panel").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(u(1.)).children(body))
+    }
+
+    /// What extensions ask of their webviews: panels (`MainThreadWebviewPanels`), sidebar
+    /// views (`MainThreadWebviewViews`) and both (`MainThreadWebviews`: HTML, options, messages).
+    // ponytail: no panel icons, view badges or descriptions; a panel's `viewColumn` is ignored
+    // (it opens as a tab in the focused pane); state is kept only while KI runs.
+    fn ext_webview_call(&mut self, req: u32, service: &str, method: &str, args: &[Value]) -> bool {
+        let s = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or("").to_string();
+        let tab = |this: &Self, h: &str| this.tabs.iter().position(|t| matches!(&t.doc, Doc::Web { url, .. } if url.strip_prefix("kiwv:") == Some(h)));
+        let mut answer = None;
+        match (service, method) {
+            ("MainThreadWebviewPanels", "$createWebviewPanel") => {
+                let (handle, o) = (s(1), args.get(3).cloned().unwrap_or(Value::Null));
+                self.ext_web_new(&handle, args.first().unwrap_or(&Value::Null), &o["webviewOptions"], None);
+                let title = o["title"].as_str().unwrap_or("Extension").to_string();
+                let prev = self.active;
+                self.web_next += 1;
+                let id = self.web_next;
+                self.push_tab(title.into(), Doc::Web { id, url: format!("kiwv:{handle}") });
+                if args.get(4).is_some_and(|o| o["preserveFocus"] == true) {
+                    self.active = prev;
+                }
+            }
+            ("MainThreadWebviewPanels", "$setTitle") => {
+                if let Some(i) = tab(self, &s(0)) {
+                    self.tabs[i].title = s(1).into();
+                }
+            }
+            ("MainThreadWebviewPanels", "$reveal") => {
+                if let Some(i) = tab(self, &s(0)) {
+                    self.show_tab(i);
+                }
+            }
+            ("MainThreadWebviewPanels", "$disposeWebviewPanel") => {
+                self.exthost.webs.remove(&s(0));
+                if let Some(i) = tab(self, &s(0)) {
+                    self.close(i);
+                }
+            }
+            ("MainThreadWebviews", "$setHtml") => {
+                if let Some(w) = self.exthost.webs.get(&s(0)) {
+                    if let Ok(mut h) = w.web.html.lock() {
+                        *h = web::ext_links(&s(1));
+                    }
+                    if let Some(p) = &w.page {
+                        p.reload();
+                    }
+                }
+            }
+            ("MainThreadWebviews", "$setOptions") => {
+                if let (Some(w), Some(roots)) = (self.exthost.webs.get(&s(0)), args.get(1).and_then(|o| o["localResourceRoots"].as_array())) {
+                    if let Ok(mut r) = w.web.roots.lock() {
+                        *r = roots.iter().filter_map(path_of).collect();
+                    }
+                }
+            }
+            ("MainThreadWebviews", "$postMessage") => {
+                let sent = match self.exthost.webs.get_mut(&s(0)) {
+                    Some(w) => {
+                        w.queue.push(web::ext_links(&s(1)));
+                        true
+                    }
+                    None => false,
+                };
+                answer = Some(json!(sent));
+            }
+            ("MainThreadWebviewViews", "$registerWebviewViewProvider") => {
+                self.exthost.web_providers.insert(s(1), args.first().cloned().unwrap_or(Value::Null));
+            }
+            ("MainThreadWebviewViews", "$unregisterWebviewViewProvider") => {
+                let id = s(0);
+                self.exthost.web_providers.remove(&id);
+                self.exthost.webs.retain(|_, w| w.view.as_deref() != Some(id.as_str()));
+            }
+            ("MainThreadWebviewViews", "$setWebviewViewTitle") => {
+                let view = self.exthost.webs.get(&s(0)).and_then(|w| w.view.clone());
+                if let (Some(view), Some(t)) = (view, args.get(1).and_then(Value::as_str))
+                    && let Some(v) = self.exthost.views.iter_mut().find(|v| v.id == view)
+                {
+                    v.name = t.to_string();
+                }
+            }
+            _ => {}
+        }
+        if let Some(h) = &mut self.exthost.host {
+            h.reply(req, answer);
+        }
+        true
+    }
+
+    /// Keeps a new webview: the folders its page may read (`localResourceRoots`, else the
+    /// extension's own and the project's) and the look of where it shows.
+    fn ext_web_new(&mut self, handle: &str, ext: &Value, opts: &Value, view: Option<String>) {
+        let roots: Vec<PathBuf> = match opts["localResourceRoots"].as_array() {
+            Some(a) => a.iter().filter_map(path_of).collect(),
+            None => path_of(&ext["location"]).into_iter().chain([self.root.clone()]).collect(),
+        };
+        let web = Arc::new(web::ExtWeb::default());
+        if let Ok(mut r) = web.roots.lock() {
+            *r = roots;
+        }
+        if let Ok(mut l) = web.look.lock() {
+            *l = ext_look(view.is_some());
+        }
+        self.exthost.webs.insert(handle.to_string(), WebRec { web, page: None, making: false, view, queue: vec![], visible: true });
+    }
+
+    /// Every frame: resolves sidebar webviews coming into view, makes the pages of webviews
+    /// in view, shows only those (and nothing over them), and tells the extensions what
+    /// shows and which panels were closed.
+    pub(crate) fn ext_web_sync(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let over = self.popover != Popover::None || self.ctx_menu.is_some() || self.account_menu || self.dock_menu || self.dock_more;
+        let views: Vec<String> = match self.panel {
+            Panel::Ext(i) if self.show_sidebar => self
+                .ext_views_of(i as usize)
+                .into_iter()
+                .map(|j| &self.exthost.views[j])
+                .filter(|v| v.web && !v.folded)
+                .map(|v| v.id.clone())
+                .collect(),
+            _ => vec![],
+        };
+        for id in &views {
+            if self.exthost.webs.values().any(|w| w.view.as_deref() == Some(id.as_str())) {
+                continue;
+            }
+            let Some(ext) = self.exthost.web_providers.get(id).cloned() else {
+                continue;
+            };
+            self.exthost.web_next += 1;
+            let handle = format!("kiwv-view-{}", self.exthost.web_next);
+            self.ext_web_new(&handle, &ext, &Value::Null, Some(id.clone()));
+            let title = self.exthost.views.iter().find(|v| &v.id == id).map(|v| v.name.clone()).unwrap_or_default();
+            if let Some(h) = &mut self.exthost.host {
+                h.ask("ExtHostWebviewViews", "$resolveWebviewView", json!([handle, id, title, null]));
+            }
+        }
+        let in_view = if self.panes.is_empty() { self.active.into_iter().collect() } else { self.pane_tabs() };
+        let panels: Vec<String> = in_view
+            .into_iter()
+            .filter_map(|t| match self.tabs.get(t).map(|t| &t.doc) {
+                Some(Doc::Web { url, .. }) => url.strip_prefix("kiwv:").map(String::from),
+                _ => None,
+            })
+            .collect();
+        let live: HashSet<&str> = self.tabs.iter().filter_map(|t| match &t.doc {
+            Doc::Web { url, .. } => url.strip_prefix("kiwv:"),
+            _ => None,
+        }).collect();
+        let gone: Vec<String> = self.exthost.webs.iter().filter(|(h, w)| w.view.is_none() && !live.contains(h.as_str())).map(|(h, _)| h.clone()).collect();
+        let mut tell = vec![];
+        for h in gone {
+            self.exthost.webs.remove(&h);
+            tell.push(("ExtHostWebviewPanels", "$onDidDisposeWebviewPanel", json!([h])));
+        }
+        let win = web::handle(window);
+        for (h, w) in self.exthost.webs.iter_mut() {
+            let on = match &w.view {
+                Some(v) => views.contains(v),
+                None => panels.contains(h),
+            };
+            if on && w.page.is_none() && !w.making && let Some(win) = win {
+                w.making = true;
+                let (h, web) = (h.clone(), w.web.clone());
+                // Made in a task, outside this update: making one runs the message loop.
+                cx.spawn(async move |this, cx| {
+                    let page = web::Page::new_ext(&win, web).map(Rc::new);
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(w) = this.exthost.webs.get_mut(&h) {
+                            w.making = false;
+                            match page {
+                                Ok(p) => w.page = Some(p),
+                                Err(e) => this.status = Some(e.into()),
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            if let Some(p) = &w.page {
+                p.show(on && !over);
+            }
+            if on != w.visible {
+                w.visible = on;
+                tell.push(match w.view {
+                    Some(_) => ("ExtHostWebviewViews", "$onDidChangeWebviewViewVisibility", json!([h, on])),
+                    None => ("ExtHostWebviewPanels", "$onDidChangeWebviewPanelViewStates", json!([{ h.clone(): { "active": on, "visible": on, "position": 1 } }])),
+                });
+            }
+        }
+        if let Some(host) = &mut self.exthost.host {
+            for (s, m, a) in tell {
+                host.call(s, m, a);
+            }
+        }
+    }
+
+    /// Hands loaded pages their messages, and the extensions what the pages posted.
+    fn ext_web_tick(&mut self) {
+        let mut out = vec![];
+        for (h, w) in self.exthost.webs.iter_mut() {
+            let Some(p) = &w.page else { continue };
+            if !p.state.borrow().loading {
+                for m in w.queue.drain(..) {
+                    p.run(&format!("window.__kiPost({m})"));
+                }
+            }
+            for m in p.inbox.borrow_mut().drain(..) {
+                if let Ok(v) = serde_json::from_str::<Value>(&m)
+                    && v["t"] == "msg"
+                {
+                    out.push(json!([h, v["m"].to_string(), { "value": [] }]));
+                }
+            }
+        }
+        if let Some(host) = &mut self.exthost.host {
+            for a in out {
+                host.call("ExtHostWebviews", "$onMessage", a);
+            }
+        }
+    }
+
+    /// A panel's tab: its page, or why there is none.
+    pub(crate) fn ext_web_tab(&self, handle: &str) -> AnyElement {
+        match self.exthost.webs.get(handle) {
+            Some(w) => {
+                // A page draws over everything in its box: it stops above the extensions'
+                // message cards (72 px each, 10 apart), so they can be read and answered.
+                let n = self.exthost.notes.len();
+                let cut = if n == 0 { 0. } else { n as f32 * 82. + 14. };
+                div().flex_1().min_h_0().relative().bg(rgba(CARD)).child(web_canvas(w.page.clone(), cut)).into_any_element()
+            }
+            None => note("blocks", "This page closed", "The extension that showed it stopped or restarted.").into_any_element(),
+        }
     }
 
     /// Whether a provider of `f` has yet to answer.
@@ -1802,6 +2364,118 @@ fn marker(m: &Value) -> lsp::Diag {
     }
 }
 
+/// Lays `page` over the box this fills, less `cut` px at the bottom.
+fn web_canvas(page: Option<Rc<web::Page>>, cut: f32) -> impl IntoElement {
+    canvas(
+        move |mut b, _, _| {
+            if let Some(p) = &page {
+                b.size.height = (b.size.height - px(cut)).max(px(0.));
+                p.place(b);
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// KI's theme as a webview's look (see `web::ExtWeb::look`): VS Code's CSS variables, the
+/// body class and the background of where it shows (the sidebar, or the editor).
+// ponytail: taken when the page is made; a theme change shows in pages made after it.
+fn ext_look(sidebar: bool) -> String {
+    let css = |c: u32| {
+        let r = rgba(c);
+        format!("rgba({}, {}, {}, {:.3})", (r.r * 255.).round(), (r.g * 255.).round(), (r.b * 255.).round(), r.a)
+    };
+    let light = {
+        let r = rgba(CARD);
+        r.r + r.g + r.b > 1.5
+    };
+    let bg = if sidebar { CANVAS } else { CARD };
+    let code = format!("\"{}\", Consolas, monospace", code_font());
+    let vars: Vec<(&str, String)> = vec![
+        ("--vscode-font-family", format!("\"{UI_FONT}\", system-ui, sans-serif")),
+        ("--vscode-font-size", "13px".into()),
+        ("--vscode-font-weight", "normal".into()),
+        ("--vscode-editor-font-family", code.clone()),
+        ("--vscode-editor-font-size", "13px".into()),
+        ("--vscode-editor-font-weight", "normal".into()),
+        ("--monaco-monospace-font", code),
+        ("--vscode-foreground", css(TEXT)),
+        ("--vscode-descriptionForeground", css(TEXT_2)),
+        ("--vscode-disabledForeground", css(TEXT_3)),
+        ("--vscode-errorForeground", css(DIAG_ERROR)),
+        ("--vscode-icon-foreground", css(TEXT_2)),
+        ("--vscode-focusBorder", css(FOCUS)),
+        ("--vscode-widget-border", css(LINE_STRONG)),
+        ("--vscode-editor-background", css(bg)),
+        ("--vscode-editor-foreground", css(CODE)),
+        ("--vscode-sideBar-background", css(CANVAS)),
+        ("--vscode-sideBar-foreground", css(TEXT)),
+        ("--vscode-sideBarSectionHeader-border", css(LINE)),
+        ("--vscode-panel-background", css(CANVAS)),
+        ("--vscode-panel-border", css(LINE)),
+        ("--vscode-editorWidget-background", css(OVERLAY)),
+        ("--vscode-editorWidget-foreground", css(TEXT)),
+        ("--vscode-editorError-foreground", css(DIAG_ERROR)),
+        ("--vscode-editorWarning-foreground", css(DIAG_WARN)),
+        ("--vscode-editorInfo-foreground", css(DIAG_INFO)),
+        ("--vscode-button-background", css(FOCUS)),
+        ("--vscode-button-foreground", css(ON_ACCENT)),
+        ("--vscode-button-hoverBackground", css(FOCUS)),
+        ("--vscode-button-border", "transparent".into()),
+        ("--vscode-button-secondaryBackground", css(RAISED)),
+        ("--vscode-button-secondaryForeground", css(TEXT)),
+        ("--vscode-button-secondaryHoverBackground", css(SELECT)),
+        ("--vscode-input-background", css(RAISED)),
+        ("--vscode-input-foreground", css(TEXT)),
+        ("--vscode-input-border", css(LINE_STRONG)),
+        ("--vscode-input-placeholderForeground", css(TEXT_3)),
+        ("--vscode-inputOption-activeBorder", css(FOCUS)),
+        ("--vscode-dropdown-background", css(OVERLAY)),
+        ("--vscode-dropdown-foreground", css(TEXT)),
+        ("--vscode-dropdown-border", css(LINE_STRONG)),
+        ("--vscode-checkbox-background", css(RAISED)),
+        ("--vscode-checkbox-foreground", css(TEXT)),
+        ("--vscode-checkbox-border", css(LINE_STRONG)),
+        ("--vscode-textLink-foreground", css(FOCUS)),
+        ("--vscode-textLink-activeForeground", css(FOCUS)),
+        ("--vscode-textPreformat-foreground", css(CODE)),
+        ("--vscode-textPreformat-background", css(RAISED)),
+        ("--vscode-textCodeBlock-background", css(RAISED)),
+        ("--vscode-textBlockQuote-background", css(RAISED)),
+        ("--vscode-textBlockQuote-border", css(LINE_STRONG)),
+        ("--vscode-list-hoverBackground", css(ACCENT_HOVER)),
+        ("--vscode-list-activeSelectionBackground", css(SELECT)),
+        ("--vscode-list-activeSelectionForeground", css(TEXT_STRONG)),
+        ("--vscode-list-inactiveSelectionBackground", css(SELECT)),
+        ("--vscode-list-focusOutline", css(FOCUS)),
+        ("--vscode-toolbar-hoverBackground", css(ACCENT_HOVER)),
+        ("--vscode-badge-background", css(FOCUS)),
+        ("--vscode-badge-foreground", css(ON_ACCENT)),
+        ("--vscode-progressBar-background", css(FOCUS)),
+        ("--vscode-scrollbarSlider-background", css(LINE_STRONG)),
+        ("--vscode-scrollbarSlider-hoverBackground", css(SELECT)),
+        ("--vscode-scrollbarSlider-activeBackground", css(SELECT)),
+        ("--vscode-tab-activeBackground", css(CARD)),
+        ("--vscode-tab-inactiveBackground", css(CANVAS)),
+        ("--vscode-gitDecoration-addedResourceForeground", css(GIT_ADDED)),
+        ("--vscode-gitDecoration-modifiedResourceForeground", css(GIT_MODIFIED)),
+        ("--vscode-gitDecoration-deletedResourceForeground", css(GIT_DELETED)),
+    ];
+    let vars: Vec<Value> = vars.into_iter().map(|(k, v)| json!([k, v])).collect();
+    json!([vars, if light { "vscode-light" } else { "vscode-dark" }, css(bg)]).to_string()
+}
+
+/// An extension's icon ("$(codicon)" or an SVG's path) as an asset path.
+fn icon_path(icon: Option<&str>) -> String {
+    match icon {
+        Some(i) if i.starts_with("$(") => format!("codicon/{}.svg", i.trim_start_matches("$(").trim_end_matches(')')),
+        Some(i) if i.ends_with(".svg") => format!("extfile/{i}"),
+        _ => "icons/blocks.svg".into(),
+    }
+}
+
 /// Text without its `$(icon)` marks.
 fn no_icons(s: &str) -> String {
     let mut out = String::new();
@@ -1824,7 +2498,6 @@ fn codicon_svg(name: &str, color: u32) -> Svg {
 
 /// An extension's sidebar panels and the tree views in them. Views it puts in VS Code's
 /// own panels (Explorer, Source Control…) go into one panel named after the extension.
-// ponytail: webview views are left out until KI shows webviews.
 fn declared_views(e: &exthost::Ext) -> (Vec<Container>, Vec<View>) {
     let c = &e.manifest["contributes"];
     let mut cs = vec![];
@@ -1846,15 +2519,13 @@ fn declared_views(e: &exthost::Ext) -> (Vec<Container>, Vec<View>) {
             let (Some(id), Some(name)) = (v["id"].as_str(), v["name"].as_str()) else {
                 continue;
             };
-            if v["type"] == "webview" {
-                continue;
-            }
             let container = if cs.iter().any(|x| &x.id == cid) { cid.clone() } else { own.clone() };
             vs.push(View {
                 id: id.into(),
                 name: name.into(),
                 container,
                 when: v["when"].as_str().map(String::from),
+                web: v["type"] == "webview",
                 registered: false,
                 started: false,
                 message: None,
@@ -1942,11 +2613,17 @@ fn declared_menus(e: &exthost::Ext) -> Vec<MenuEntry> {
             let Some(title) = title else {
                 continue;
             };
+            let icon = cmd.as_deref().and_then(|id| {
+                let c = c["commands"].as_array()?.iter().find(|x| x["command"] == id)?;
+                let i = c["icon"].as_str().or(c["icon"]["dark"].as_str())?;
+                Some(if i.starts_with("$(") { i.to_string() } else { e.dir.join(i).to_string_lossy().to_string() })
+            });
             out.push(MenuEntry {
                 menu: menu.clone(),
                 cmd,
                 sub,
                 title,
+                icon,
                 when: m["when"].as_str().map(String::from),
                 group: m["group"].as_str().unwrap_or("").into(),
             });
