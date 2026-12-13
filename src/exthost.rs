@@ -104,7 +104,14 @@ impl Drop for Host {
 
 impl Host {
     /// Starts the host in `host_dir` (the unpacked download) for the folder `root`, with `exts`.
-    pub fn start(host_dir: &Path, root: &Path, exts: &[Ext], log: &Path) -> Result<Host, String> {
+    /// `config`: the extensions' settings, from `configuration`.
+    pub fn start(
+        host_dir: &Path,
+        root: &Path,
+        exts: &[Ext],
+        config: Value,
+        log: &Path,
+    ) -> Result<Host, String> {
         let shim = host_dir.join("ki-host.cjs");
         std::fs::write(&shim, SHIM).map_err(|e| e.to_string())?;
         let node = host_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
@@ -133,7 +140,7 @@ impl Host {
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let init = serde_json::to_vec(&init_data(host_dir, root, exts)).unwrap();
-        let startup = startup_calls(root, exts);
+        let startup = startup_calls(root, config);
         {
             let (wire, in_id, ready) = (wire.clone(), in_id.clone(), ready.clone());
             std::thread::spawn(move || {
@@ -521,10 +528,9 @@ fn workspace_id(root: &Path) -> String {
     format!("{:016x}", h.finish())
 }
 
-/// Settings the extensions declare, at their defaults, as VS Code's configuration model.
-fn defaults(exts: &[Ext]) -> Value {
-    let mut contents = json!({});
-    let mut keys = vec![];
+/// Every setting the extensions declare, with its default (Null when it has none).
+pub fn declared(exts: &[Ext]) -> Vec<(String, Value)> {
+    let mut out = vec![];
     for e in exts {
         let conf = &e.manifest["contributes"]["configuration"];
         let parts: Vec<&Value> = match conf {
@@ -536,36 +542,59 @@ fn defaults(exts: &[Ext]) -> Value {
             .filter_map(|c| c["properties"].as_object())
             .flatten()
         {
-            let Some(default) = p.get("default") else {
-                continue;
-            };
-            let mut at = &mut contents;
-            let names: Vec<&str> = key.split('.').collect();
-            for n in &names[..names.len() - 1] {
-                if !at[*n].is_object() {
-                    at[*n] = json!({});
-                }
-                at = &mut at[*n];
-            }
-            at[names[names.len() - 1]] = default.clone();
-            keys.push(key.clone());
+            out.push((key.clone(), p.get("default").cloned().unwrap_or(Value::Null)));
         }
+    }
+    out
+}
+
+/// Dotted keys and values as VS Code's configuration model ({"a": {"b": v}}).
+fn model<'a>(pairs: impl IntoIterator<Item = (&'a String, &'a Value)>) -> Value {
+    let mut contents = json!({});
+    let mut keys = vec![];
+    for (key, v) in pairs {
+        let mut at = &mut contents;
+        let names: Vec<&str> = key.split('.').collect();
+        for n in &names[..names.len() - 1] {
+            if !at[*n].is_object() {
+                at[*n] = json!({});
+            }
+            at = &mut at[*n];
+        }
+        at[names[names.len() - 1]] = v.clone();
+        keys.push(key.clone());
     }
     json!({ "contents": contents, "keys": keys, "overrides": [] })
 }
 
+/// The extensions' settings for the host: their defaults, then the user's values and the
+/// project's (each a map of dotted key to value, taken only for keys an extension declares).
+pub fn configuration(
+    exts: &[Ext],
+    user: &serde_json::Map<String, Value>,
+    project: &serde_json::Map<String, Value>,
+) -> Value {
+    let decl = declared(exts);
+    let ours = |m: &serde_json::Map<String, Value>| {
+        let m: Vec<(&String, &Value)> = m.iter().filter(|(k, _)| decl.iter().any(|d| &d.0 == *k)).collect();
+        model(m)
+    };
+    let defaults = model(decl.iter().filter(|d| !d.1.is_null()).map(|(k, v)| (k, v)));
+    let empty = json!({ "contents": {}, "keys": [], "overrides": [] });
+    json!({
+        "defaults": defaults, "policy": empty, "application": empty, "userLocal": ours(user),
+        "userRemote": empty, "workspace": ours(project), "folders": [], "configurationScopes": [],
+    })
+}
+
 /// Sent once the host is up: settings, the folder, then the start of every extension
 /// that starts with the window.
-fn startup_calls(root: &Path, exts: &[Ext]) -> Vec<(&'static str, &'static str, Value)> {
-    let empty = json!({ "contents": {}, "keys": [], "overrides": [] });
+fn startup_calls(root: &Path, config: Value) -> Vec<(&'static str, &'static str, Value)> {
     vec![
         (
             "ExtHostConfiguration",
             "$initializeConfiguration",
-            json!([{
-                "defaults": defaults(exts), "policy": empty, "application": empty, "userLocal": empty,
-                "userRemote": empty, "workspace": empty, "folders": [], "configurationScopes": [],
-            }]),
+            json!([config]),
         ),
         (
             "ExtHostWorkspace",
@@ -708,6 +737,7 @@ mod tests {
                 dir: dir.clone(),
                 manifest,
             }],
+            configuration(&[], &Default::default(), &Default::default()),
             &log,
         )
         .unwrap();
@@ -769,7 +799,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap())
                 .unwrap();
         let log = std::env::temp_dir().join("ki-exthost-vsx.log");
-        let mut h = Host::start(Path::new(&host), &tmp, &[Ext { dir, manifest }], &log).unwrap();
+        let mut h = Host::start(Path::new(&host), &tmp, &[Ext { dir, manifest }], configuration(&[], &Default::default(), &Default::default()), &log).unwrap();
         let mut seen = vec![];
         for _ in 0..80 {
             std::thread::sleep(Duration::from_millis(100));
@@ -822,11 +852,14 @@ mod tests {
             activation_events(&e.manifest),
             ["onLanguage:rust", "onCommand:thing.go"]
         );
-        let d = defaults(&[e]);
+        // Defaults, then the user's value for a declared key; undeclared keys stay out.
+        let user = json!({ "thing.size": 5, "editor.font_size": 14 });
+        let c = configuration(&[e], user.as_object().unwrap(), &serde_json::Map::new());
         assert_eq!(
-            d["contents"],
+            c["defaults"]["contents"],
             json!({ "thing": { "size": 3, "deep": { "on": true } } })
         );
+        assert_eq!(c["userLocal"]["contents"], json!({ "thing": { "size": 5 } }));
         assert_eq!(uri(Path::new("C:\\a\\b"))["path"], "/C:/a/b");
         assert!(codicon("clock").is_some_and(|s| s.starts_with("<svg")));
         assert_eq!(codicon("clock"), codicon("history"));

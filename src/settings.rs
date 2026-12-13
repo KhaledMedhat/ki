@@ -291,6 +291,19 @@ impl Settings {
         }
     }
 
+    /// Keys KI itself does not know (extension settings among them): the user's, the project's.
+    pub fn others(&self) -> (&Map<String, Value>, &Map<String, Value>) {
+        (&self.extra, &self.over_extra)
+    }
+
+    /// Sets (or with None removes) a user value KI itself does not know, such as an extension's.
+    pub fn set_other(&mut self, id: &str, v: Option<Value>) {
+        match v {
+            Some(v) => drop(self.extra.insert(id.into(), v)),
+            None => drop(self.extra.remove(id)),
+        }
+    }
+
     pub fn to_json(&self) -> String {
         let mut m = self.extra.clone();
         for d in DEFS {

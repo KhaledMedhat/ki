@@ -3575,6 +3575,7 @@ impl Ki {
                     self.settings = settings::Settings::load();
                     self.settings.load_project(&self.root);
                     self.apply_all_settings();
+                    self.ext_settings_changed(vec![]);
                 }
                 true
             }

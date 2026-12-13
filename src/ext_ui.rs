@@ -19,6 +19,8 @@ pub(crate) struct ExtHostUi {
     pub(crate) want: bool,
     /// Commands the installed extensions declare: (id, "Category: Title").
     pub(crate) commands: Vec<(String, String)>,
+    /// The extensions the host runs.
+    exts: Vec<exthost::Ext>,
     pub(crate) items: Vec<StatusItem>,
     pub(crate) notes: Vec<ExtNote>,
     /// Files the host has, as last sent.
@@ -127,6 +129,7 @@ impl Ki {
                 openvsx::code_extensions()
             };
             x.commands = exts.iter().flat_map(declared_commands).collect();
+            x.exts = exts.clone();
             if exts.is_empty() {
                 x.getting = None;
                 return true;
@@ -145,9 +148,9 @@ impl Ki {
                 Ok(r) => {
                     x.getting = None;
                     let log = settings::data_dir().join("exthost.log");
-                    match r.and_then(|dir| {
-                        exthost::Host::start(&dir, &self.root, &openvsx::code_extensions(), &log)
-                    }) {
+                    let (user, project) = self.settings.others();
+                    let config = exthost::configuration(&x.exts, user, project);
+                    match r.and_then(|dir| exthost::Host::start(&dir, &self.root, &x.exts, config, &log)) {
                         Ok(h) => {
                             x.host = Some(h);
                             self.status = None;
@@ -436,6 +439,22 @@ impl Ki {
             ("MainThreadLanguageFeatures", "$unregister") => {
                 let h = args.first().and_then(Value::as_u64);
                 x.providers.retain(|p| Some(p.handle) != h);
+            }
+            ("MainThreadConfiguration", "$updateConfigurationOption" | "$removeConfigurationOption") => {
+                let key = s(1);
+                let value = (method == "$updateConfigurationOption").then(|| args.get(2).cloned().unwrap_or(Value::Null));
+                // 5, 6: the workspace or its folder (KI's project settings); else the user's.
+                let res = match args.first().and_then(Value::as_u64) {
+                    Some(5 | 6) => self.settings.set_project(&self.root.clone(), &key, value),
+                    _ => {
+                        self.settings.set_other(&key, value);
+                        self.settings.save()
+                    }
+                };
+                if let Err(e) = res {
+                    self.status = Some(format!("Could not save {key}: {e}").into());
+                }
+                self.ext_settings_changed(vec![key]);
             }
             ("MainThreadStatusBar", "$disposeEntry") => {
                 x.items.retain(|i| i.entry != s(0));
@@ -754,6 +773,22 @@ impl Ki {
         self.active_tab()
             .and_then(Tab::path)
             .is_some_and(|p| !self.ext_providers(f, p).is_empty())
+    }
+
+    /// Tells the host the extensions' settings changed (`keys`; empty: all of them).
+    pub(crate) fn ext_settings_changed(&mut self, mut keys: Vec<String>) {
+        let x = &mut self.exthost;
+        let Some(h) = &mut x.host else { return };
+        if keys.is_empty() {
+            keys = exthost::declared(&x.exts).into_iter().map(|d| d.0).collect();
+        }
+        let (user, project) = self.settings.others();
+        let config = exthost::configuration(&x.exts, user, project);
+        h.call(
+            "ExtHostConfiguration",
+            "$acceptConfigurationChanged",
+            json!([config, { "keys": keys, "overrides": [] }]),
+        );
     }
 
     /// Whether a provider of `f` has yet to answer.
