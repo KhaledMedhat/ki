@@ -137,6 +137,16 @@ fn glob(pat: &str, name: &str) -> bool {
 }
 
 #[test]
+fn reads_line_targets_and_comment_tokens() {
+    assert_eq!(line_target("12"), Some((11, 0)));
+    assert_eq!(line_target(" 3:4"), Some((2, 3)));
+    assert_eq!(line_target("abc"), None);
+    assert_eq!(comment_token("main.rs"), Some("//"));
+    assert_eq!(comment_token("x.py"), Some("#"));
+    assert_eq!(comment_token("README.md"), None);
+}
+
+#[test]
     fn finds_icon_links_and_languages() {
         let html = r#"<head><link rel="stylesheet" href="a.css"><LINK REL="icon" type="image/png" href="/Fav.png?v=2"></head>"#;
         assert_eq!(icon_href(html), Some("/Fav.png?v=2"));
@@ -1152,12 +1162,28 @@ type Hits = Vec<(String, Vec<(usize, usize, String)>)>;
 /// The menu bar. `None` draws a separator.
 #[rustfmt::skip]
 const MENUS: &[(&str, &[Option<Cmd>])] = &[
-    ("File", &[Some(Cmd::OpenFolder), Some(Cmd::QuickOpen), None, Some(Cmd::Save), Some(Cmd::CloseTab), None, Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
-    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::SelectAll), Some(Cmd::AddNextOccurrence), Some(Cmd::SelectAllOccurrences), Some(Cmd::CaretAbove), Some(Cmd::CaretBelow), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::GoToDefinition), Some(Cmd::FindReferences), Some(Cmd::Rename), Some(Cmd::QuickFix), Some(Cmd::Format), Some(Cmd::Complete), Some(Cmd::Problems)]),
-    ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), Some(Cmd::ToggleWordWrap), Some(Cmd::SplitEditor), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
-    ("Terminal", &[Some(Cmd::Terminal), Some(Cmd::NewTerminal), Some(Cmd::CloseTerminal), Some(Cmd::CargoRun), None, Some(Cmd::ExternalTerminal)]),
-    ("Help", &[Some(Cmd::Settings), Some(Cmd::Shortcuts), Some(Cmd::Palette), None, Some(Cmd::CheckUpdates), Some(Cmd::InstallKi)]),
+    ("File", &[Some(Cmd::NewFile), Some(Cmd::NewWindow), None, Some(Cmd::OpenFile), Some(Cmd::OpenFolder), Some(Cmd::OpenRecent), None, Some(Cmd::AddFolder), None, Some(Cmd::Save), Some(Cmd::SaveAs), Some(Cmd::SaveAll), None, Some(Cmd::Settings), Some(Cmd::Shortcuts), None, Some(Cmd::RevertFile), Some(Cmd::CloseTab), Some(Cmd::CloseAll), Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
+    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::ShowSearch), None, Some(Cmd::ToggleComment), Some(Cmd::Format), Some(Cmd::Rename), None, Some(Cmd::Fold), Some(Cmd::Unfold), Some(Cmd::FoldAll), Some(Cmd::UnfoldAll)]),
+    ("Selection", &[Some(Cmd::SelectAll), None, Some(Cmd::CopyLineUp), Some(Cmd::CopyLineDown), Some(Cmd::MoveLineUp), Some(Cmd::MoveLineDown), Some(Cmd::Duplicate), None, Some(Cmd::CaretAbove), Some(Cmd::CaretBelow), Some(Cmd::AddNextOccurrence), Some(Cmd::SelectAllOccurrences)]),
+    ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::SplitEditor), Some(Cmd::SingleEditor), None, Some(Cmd::ShowFiles), Some(Cmd::ShowSearch), Some(Cmd::ShowGit), Some(Cmd::ShowDebug), Some(Cmd::ShowExtensions), None, Some(Cmd::Problems), Some(Cmd::Terminal), None, Some(Cmd::ToggleWordWrap), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
+    ("Go", &[Some(Cmd::QuickOpen), None, Some(Cmd::GoToSymbol), Some(Cmd::ProjectSymbol), None, Some(Cmd::GoToDefinition), Some(Cmd::FindReferences), None, Some(Cmd::GoToLine), None, Some(Cmd::NextProblem), Some(Cmd::PrevProblem), Some(Cmd::QuickFix), None, Some(Cmd::Complete), Some(Cmd::SignatureHelp), None, Some(Cmd::SwitchBranch)]),
+    ("Run", &[Some(Cmd::StartDebug), Some(Cmd::CargoRun), Some(Cmd::StopDebug), None, Some(Cmd::StepOver), Some(Cmd::StepInto), Some(Cmd::StepOut), Some(Cmd::PauseDebug), None, Some(Cmd::ToggleBreakpoint)]),
+    ("Terminal", &[Some(Cmd::NewTerminal), Some(Cmd::Terminal), None, Some(Cmd::NextTerminal), Some(Cmd::PrevTerminal), Some(Cmd::CloseTerminal), None, Some(Cmd::CargoRun), Some(Cmd::ExternalTerminal)]),
+    ("Help", &[Some(Cmd::Palette), Some(Cmd::Shortcuts), Some(Cmd::Settings), None, Some(Cmd::CheckUpdates), Some(Cmd::InstallKi), None, Some(Cmd::About)]),
 ];
+
+/// The comment token for a file name, for Toggle line comment.
+fn comment_token(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit('.').next()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "py" | "sh" | "bash" | "toml" | "yaml" | "yml" | "rb" | "r" | "ps1" | "pl" | "conf" | "ini" | "nix" | "dockerfile" | "mk" | "cmake" => "#",
+        "lua" | "sql" | "hs" | "elm" => "--",
+        "bat" | "cmd" => "REM",
+        "lisp" | "clj" | "el" | "scm" => ";",
+        "md" | "txt" | "json" | "html" | "xml" | "css" | "svg" => return None,
+        _ => "//",
+    })
+}
 
 /// State of the Keyboard shortcuts tab.
 #[derive(Default)]
@@ -1323,6 +1349,8 @@ struct Ki {
     term_drag: Option<(Pixels, f32)>,
     /// The sidebar's width, in design pixels.
     sidebar_w: f32,
+    /// Window width (as last rendered), for layouts that change when narrow.
+    win_w: f32,
     /// Dragging the sidebar's right edge: (mouse x, width) when it started.
     side_drag: Option<(Pixels, f32)>,
     /// Every terminal tab. The showing one (`term_ix`) is an empty slot: its state
@@ -1610,6 +1638,14 @@ fn active_after_close(active: usize, closed: usize, len: usize) -> Option<usize>
 }
 
 /// Quick open's @ (symbols in the file) and # (symbols in the project).
+/// "12" or "12:4" (one-based) as a zero-based (row, column).
+fn line_target(q: &str) -> Option<(usize, usize)> {
+    let mut it = q.trim().splitn(2, [':', ',']);
+    let row: usize = it.next()?.trim().parse().ok()?;
+    let col: usize = it.next().and_then(|c| c.trim().parse().ok()).unwrap_or(1);
+    Some((row.max(1) - 1, col.max(1) - 1))
+}
+
 fn is_symbol_query(q: &str) -> bool {
     q.starts_with('@') || q.starts_with('#')
 }
@@ -1840,6 +1876,7 @@ impl Ki {
             term_loop: false,
             term_drag: None,
             sidebar_w: SIDEBAR_W,
+            win_w: 1400.,
             watcher,
             folders: vec![],
             find: false,
@@ -3469,6 +3506,117 @@ impl Ki {
             Cmd::Problems => self.show_panel(Panel::Problems),
             Cmd::Complete => self.request_completion(),
             Cmd::Rename => self.start_rename(),
+            Cmd::NewFile => {
+                let rx = cx.prompt_for_new_path(&self.root, Some("untitled.txt"));
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(p))) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            if !p.exists() {
+                                let _ = std::fs::write(&p, "");
+                            }
+                            this.tree_refresh();
+                            this.open(p);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+            Cmd::OpenFile => {
+                let rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: true,
+                    prompt: Some("Open".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            for p in paths {
+                                this.open(p);
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+            Cmd::NewWindow => {
+                if let Ok(exe) = std::env::current_exe() {
+                    spawn_free(&mut Command::new(exe));
+                }
+            }
+            Cmd::OpenRecent => self.popover = Popover::Project { sel: 0 },
+            Cmd::SaveAs => {
+                if let Some(t) = self.active_tab()
+                    && let (Some(p), Some(b)) = (t.path(), t.buf())
+                {
+                    let text = b.text();
+                    let dir = p.parent().unwrap_or(&self.root).to_path_buf();
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+                    let rx = cx.prompt_for_new_path(&dir, name.as_deref());
+                    cx.spawn(async move |this, cx| {
+                        if let Ok(Ok(Some(p))) = rx.await {
+                            let _ = this.update(cx, |this, cx| {
+                                match std::fs::write(&p, text) {
+                                    Ok(()) => {
+                                        this.tree_refresh();
+                                        this.open(p);
+                                    }
+                                    Err(e) => this.status = Some(format!("Could not save: {e}").into()),
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                }
+            }
+            Cmd::SaveAll => {
+                for i in 0..self.tabs.len() {
+                    if self.tabs[i].dirty() {
+                        self.save_tab(i);
+                    }
+                }
+            }
+            Cmd::RevertFile => {
+                if let Some(i) = self.active
+                    && let Doc::File { path, buf } = &mut self.tabs[i].doc
+                    && let Ok(text) = std::fs::read_to_string(&*path)
+                {
+                    buf.reload_from(&text);
+                    buf.mark_saved();
+                }
+            }
+            Cmd::CloseAll => self.guard_unsaved(None, window, cx, |this, _, _| {
+                while !this.tabs.is_empty() {
+                    this.close(this.tabs.len() - 1);
+                }
+            }),
+            Cmd::ToggleComment => {
+                let token = self.active_tab().and_then(|t| comment_token(&t.title));
+                if let (Some(tok), Some(b)) = (token, self.buf_mut()) {
+                    b.toggle_comment(tok);
+                }
+            }
+            Cmd::MoveLineUp | Cmd::MoveLineDown | Cmd::CopyLineUp | Cmd::CopyLineDown => {
+                if let Some(b) = self.buf_mut() {
+                    let down = matches!(cmd, Cmd::MoveLineDown | Cmd::CopyLineDown);
+                    b.move_lines(down, matches!(cmd, Cmd::CopyLineUp | Cmd::CopyLineDown));
+                }
+                self.reveal_cursor();
+            }
+            Cmd::Duplicate => {
+                if let Some(b) = self.buf_mut() {
+                    b.duplicate();
+                }
+                self.reveal_cursor();
+            }
+            Cmd::GoToLine => self.open_quick_open(":"),
+            Cmd::NextProblem | Cmd::PrevProblem => self.jump_problem(cmd == Cmd::NextProblem),
+            Cmd::About => {
+                self.status = Some(format!("KI {} · a Rust code editor · github.com/KhaledMedhat/ki", env!("CARGO_PKG_VERSION")).into())
+            }
         }
         if matches!(cmd, Cmd::Cut | Cmd::Paste | Cmd::Undo | Cmd::Redo) {
             self.status = None;
@@ -3524,6 +3672,23 @@ impl Ki {
             | Cmd::Paste
             | Cmd::SelectAll => file,
             Cmd::InstallKi => !update::is_installed(),
+            Cmd::SaveAs
+            | Cmd::RevertFile
+            | Cmd::MoveLineUp
+            | Cmd::MoveLineDown
+            | Cmd::CopyLineUp
+            | Cmd::CopyLineDown
+            | Cmd::Duplicate
+            | Cmd::GoToLine => file,
+            Cmd::ToggleComment => {
+                file && self.active_tab().is_some_and(|t| comment_token(&t.title).is_some())
+            }
+            Cmd::SaveAll => self.tabs.iter().any(Tab::dirty),
+            Cmd::CloseAll => !self.tabs.is_empty(),
+            Cmd::NextProblem | Cmd::PrevProblem => {
+                self.intel.diags.values().any(|(_, d)| d.iter().flatten().any(|d| d.severity <= 2))
+            }
+            Cmd::SingleEditor => !self.panes.is_empty(),
             _ => true,
         }
     }
@@ -3540,6 +3705,41 @@ impl Ki {
             }
         }
         from
+    }
+
+    /// F8 / Shift+F8: the next (or previous) error or warning after the cursor,
+    /// in the open file first, then across files.
+    fn jump_problem(&mut self, next: bool) {
+        let mut all: Vec<(PathBuf, (usize, usize))> = self
+            .intel
+            .diags
+            .values()
+            .flat_map(|(p, d)| {
+                d.iter().flatten().filter(|d| d.severity <= 2).map(move |d| (p.clone(), d.start))
+            })
+            .collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        all.dedup();
+        if all.is_empty() {
+            return;
+        }
+        let here = self.active_tab().and_then(|t| {
+            let p = t.path()?.to_path_buf();
+            let b = t.buf()?;
+            let c16 = b.lines[b.cur.row].text.chars().take(b.cur.col).map(char::len_utf16).sum();
+            Some((p, (b.cur.row, c16)))
+        });
+        let at = here.as_ref().and_then(|(p, pos)| {
+            let key = |x: &(PathBuf, (usize, usize))| lsp::same_file(&x.0, p).then_some(x.1);
+            if next {
+                all.iter().position(|x| key(x).is_some_and(|q| q > *pos))
+            } else {
+                all.iter().rposition(|x| key(x).is_some_and(|q| q < *pos))
+            }
+        });
+        let i = at.unwrap_or(if next { 0 } else { all.len() - 1 });
+        let (p, (line, c16)) = all[i].clone();
+        self.goto16(p, line, c16);
     }
 
     fn open_menu(&mut self, menu: usize) {
@@ -5178,7 +5378,11 @@ impl Ki {
         if let Popover::Menu { menu, sel } = self.popover {
             let n = MENUS.len();
             let to = |menu, sel| Popover::Menu { menu, sel };
+            let wide = self.menubar_wide();
             match (key, sel) {
+                ("right", _) if wide => self.open_menu((menu + 1) % n),
+                ("left", _) if wide => self.open_menu((menu + n - 1) % n),
+                ("down", None) if wide => self.open_menu(menu),
                 ("down", None) => self.popover = to((menu + 1) % n, None),
                 ("up", None) => self.popover = to((menu + n - 1) % n, None),
                 ("right" | "enter" | "space", None) => self.open_menu(menu),
@@ -5264,6 +5468,17 @@ impl Ki {
                 Popover::QuickOpen { query, .. } if query.starts_with('~') => {
                     if let Some((b, create)) = self.branch_results(&query[1..]).into_iter().nth(i) {
                         self.choose_branch(&b, create);
+                    }
+                }
+                Popover::QuickOpen { query, .. } if query.starts_with(':') => {
+                    if let Some((row, col)) = line_target(&query[1..]) {
+                        self.popover = Popover::None;
+                        if let Some(b) = self.buf_mut() {
+                            let row = row.min(b.lines.len() - 1);
+                            let col = col.min(b.lines[row].len());
+                            b.move_to(Pos::new(row, col), false);
+                        }
+                        self.reveal_cursor();
                     }
                 }
                 Popover::QuickOpen { query, .. } if query.starts_with('>') => {
@@ -5781,7 +5996,6 @@ impl Ki {
                     .flex_none()
                     .items_center()
                     .gap(u(2.))
-                    .child(self.menu_button(cx))
                     .child(
                         bar_button("toggle-sidebar", "panel-left")
                             .tooltip(tip("Hide sidebar", self.keys(Cmd::ToggleSidebar)))
@@ -6637,8 +6851,13 @@ impl Ki {
             .gap(u(6.))
             .pl(u(8.))
             .pr(u(6.))
+            .child(if self.menubar_wide() {
+                self.menu_bar(cx)
+            } else {
+                self.menu_button(cx)
+            })
             .when(!self.show_sidebar, |d| {
-                d.child(self.menu_button(cx)).child(
+                d.child(
                     bar_button("show-sidebar", "panel-left")
                         .tooltip(tip("Show sidebar", self.keys(Cmd::ToggleSidebar)))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -8161,6 +8380,87 @@ impl Ki {
                          Your pull requests, issues and activity will show here.",
                     ),
             )
+    }
+
+    /// Room for the menu names in the top bar; narrower windows get ☰ instead.
+    fn menubar_wide(&self) -> bool {
+        let side = if self.show_sidebar { self.sidebar_w } else { 0. };
+        let agent = if self.show_agent { 360. } else { 0. };
+        (self.win_w - side - agent) * 100. / zoom() as f32 >= 760.
+    }
+
+    /// File Edit Selection View Go Run Terminal Help, like VS Code: click a name to
+    /// open its menu, then hover the others to switch.
+    fn menu_bar(&self, cx: &mut Context<Self>) -> Div {
+        let open = match self.popover {
+            Popover::Menu { menu, sel } => Some((menu, sel)),
+            _ => None,
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .mr(u(6.))
+            .children(MENUS.iter().enumerate().map(|(i, (name, items))| {
+                let on = open.is_some_and(|(m, _)| m == i);
+                let sel = open.and_then(|(_, s)| s);
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(
+                        div()
+                            .id(ElementId::NamedInteger("menubar".into(), i as u64))
+                            .h(u(BAR_BUTTON))
+                            .px(u(8.))
+                            .flex()
+                            .items_center()
+                            .rounded(u(R_ROW))
+                            .text_size(u(SMALL_SIZE))
+                            .whitespace_nowrap()
+                            .text_color(rgba(if on { TEXT_STRONG } else { TEXT_2 }))
+                            .hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT_STRONG)))
+                            .when(on, |d| d.bg(rgba(SELECT)))
+                            .child(*name)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if on {
+                                        this.popover = Popover::None;
+                                    } else {
+                                        this.open_menu(i);
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered
+                                    && matches!(this.popover, Popover::Menu { menu, .. } if menu != i)
+                                {
+                                    this.open_menu(i);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .when(on, |d| {
+                        d.child(
+                            div().absolute().top(u(BAR_BUTTON + 4.)).left_0().child(deferred(
+                                anchored().snap_to_window().child(
+                                    div()
+                                        .id("menubar-card")
+                                        .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                                            // A click on another name is handled by that name.
+                                            if matches!(this.popover, Popover::Menu { menu, .. } if menu == i) {
+                                                this.popover = Popover::None;
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(self.menu_card(items, sel, cx)),
+                                ),
+                            )),
+                        )
+                    })
+            }))
     }
 
     /// ☰: the menus, opened below the button.
@@ -11166,12 +11466,21 @@ impl Ki {
                 let commands = query.strip_prefix('>').map(|q| self.palette_results(q));
                 let branches = query.strip_prefix('~').map(|q| self.branch_results(q));
                 let shown = query.strip_prefix('~').unwrap_or(query).to_string();
-                let results = if commands.is_some() || symbols.is_some() || branches.is_some() {
+                let line_go = query.strip_prefix(':').map(|q| {
+                    let n = self.active_tab().and_then(|t| t.buf()).map_or(0, |b| b.lines.len());
+                    match line_target(q) {
+                        Some((r, 0)) => format!("Go to line {} of {n}", r + 1),
+                        Some((r, c)) => format!("Go to line {}, column {} (of {n} lines)", r + 1, c + 1),
+                        None => format!("Type a line number between 1 and {n}, like 12 or 12:4"),
+                    }
+                });
+                let results = if commands.is_some() || symbols.is_some() || branches.is_some() || line_go.is_some() {
                     vec![]
                 } else {
                     self.quick_open_results(query)
                 };
                 let empty = match (&symbols, &commands) {
+                    _ if line_go.is_some() => true,
                     _ if branches.is_some() => branches.as_ref().is_some_and(|b| b.is_empty()),
                     (Some(s), _) => s.is_empty(),
                     (_, Some(c)) => c.is_empty(),
@@ -11207,7 +11516,9 @@ impl Ki {
                                     .border_color(rgba(LINE))
                                     .text_size(u(15.))
                                     .child(icon(
-                                        if branches.is_some() {
+                                        if line_go.is_some() {
+                                            "arrow-right"
+                                        } else if branches.is_some() {
                                             "git-branch"
                                         } else if symbols.is_some() {
                                             "at-sign"
@@ -11253,14 +11564,16 @@ impl Ki {
                                                 .flex()
                                                 .items_center()
                                                 .text_color(rgba(TEXT_3))
-                                                .child(if branches.is_some() {
-                                                    "No branches"
+                                                .child(if let Some(t) = &line_go {
+                                                    SharedString::from(t.clone())
+                                                } else if branches.is_some() {
+                                                    "No branches".into()
                                                 } else if symbols.is_some() {
-                                                    symbol_note
+                                                    symbol_note.into()
                                                 } else if commands.is_some() {
-                                                    "No matching commands"
+                                                    "No matching commands".into()
                                                 } else {
-                                                    "No matching files"
+                                                    "No matching files".into()
                                                 }),
                                         )
                                     })
@@ -11689,6 +12002,7 @@ impl Render for Ki {
         if self.smooth_step() {
             window.request_animation_frame();
         }
+        self.win_w = f32::from(window.viewport_size().width);
         let ts = window.text_system();
         let code_font = ts.resolve_font(&font(CODE_FONT));
         self.cw = ts

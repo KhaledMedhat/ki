@@ -922,6 +922,114 @@ impl Buffer {
             .collect();
     }
 
+    /// First and last row the selection covers; a selection ending at column 0
+    /// leaves that last row out.
+    fn sel_rows(&self) -> (usize, usize) {
+        match self.sel() {
+            Some((a, b)) if b.row > a.row && b.col == 0 => (a.row, b.row - 1),
+            Some((a, b)) => (a.row, b.row),
+            None => (self.cur.row, self.cur.row),
+        }
+    }
+
+    /// Puts the caret and anchor back after a line edit, `dr` rows away.
+    fn caret_back(&mut self, cur: Pos, anchor: Pos, dr: isize) {
+        let fix = |b: &Self, p: Pos| {
+            let row = (p.row as isize + dr).clamp(0, b.lines.len() as isize - 1) as usize;
+            Pos::new(row, p.col.min(b.lines[row].len()))
+        };
+        self.cur = fix(self, cur);
+        self.anchor = fix(self, anchor);
+        self.extra.clear();
+    }
+
+    /// Alt+Up/Down moves the selected lines; with `copy` (Shift+Alt) it copies them
+    /// above or below instead.
+    pub fn move_lines(&mut self, down: bool, copy: bool) {
+        let (r0, r1) = self.sel_rows();
+        let text: Vec<String> = self.lines[r0..=r1].iter().map(|l| l.text.to_string()).collect();
+        let text = text.join("\n");
+        let n = (r1 - r0 + 1) as isize;
+        let (cur, anchor) = (self.cur, self.anchor);
+        let end = |b: &Self, r: usize| Pos::new(r, b.lines[r].len());
+        if copy {
+            let e = end(self, r1);
+            self.replace(e, e, &format!("\n{text}"), false);
+            self.caret_back(cur, anchor, if down { n } else { 0 });
+        } else if down {
+            if r1 + 1 >= self.lines.len() {
+                return;
+            }
+            let next = self.lines[r1 + 1].text.to_string();
+            self.replace(Pos::new(r0, 0), end(self, r1 + 1), &format!("{next}\n{text}"), false);
+            self.caret_back(cur, anchor, 1);
+        } else {
+            if r0 == 0 {
+                return;
+            }
+            let prev = self.lines[r0 - 1].text.to_string();
+            self.replace(Pos::new(r0 - 1, 0), end(self, r1), &format!("{text}\n{prev}"), false);
+            self.caret_back(cur, anchor, -1);
+        }
+    }
+
+    /// Ctrl+D in VS Code terms: the selection again right after it, or the line
+    /// copied below when nothing is selected.
+    pub fn duplicate(&mut self) {
+        match self.sel() {
+            Some((_, b)) => {
+                let t = self.copy_text();
+                self.replace(b, b, &t, false);
+                let end = self.cur;
+                self.select(b, end);
+            }
+            None => self.move_lines(true, true),
+        }
+    }
+
+    /// Ctrl+/: comments the selected lines out with `token` (like "//"), or back
+    /// in when every non-blank one already starts with it.
+    pub fn toggle_comment(&mut self, token: &str) {
+        let (r0, r1) = self.sel_rows();
+        let rows: Vec<String> = self.lines[r0..=r1].iter().map(|l| l.text.to_string()).collect();
+        let filled: Vec<&String> = rows.iter().filter(|t| !t.trim().is_empty()).collect();
+        if filled.is_empty() {
+            return;
+        }
+        let off = filled.iter().all(|t| t.trim_start().starts_with(token));
+        let indent = filled
+            .iter()
+            .map(|t| t.len() - t.trim_start().len())
+            .min()
+            .unwrap_or(0);
+        let out: Vec<String> = rows
+            .iter()
+            .map(|t| {
+                if t.trim().is_empty() {
+                    t.clone()
+                } else if off {
+                    let at = t.len() - t.trim_start().len();
+                    let rest = &t[at + token.len()..];
+                    format!("{}{}", &t[..at], rest.strip_prefix(' ').unwrap_or(rest))
+                } else {
+                    format!("{}{token} {}", &t[..indent], &t[indent..])
+                }
+            })
+            .collect();
+        let (cur, anchor) = (self.cur, self.anchor);
+        let e = Pos::new(r1, self.lines[r1].len());
+        self.replace(Pos::new(r0, 0), e, &out.join("\n"), false);
+        let d = token.chars().count() + 1;
+        let shift = |p: Pos| {
+            if off {
+                Pos::new(p.row, p.col.saturating_sub(d))
+            } else {
+                Pos::new(p.row, p.col + d)
+            }
+        };
+        self.caret_back(shift(cur), shift(anchor), 0);
+    }
+
     pub fn select_all(&mut self) {
         self.move_to(Pos::default(), false);
         self.doc_edge(true, true);
@@ -1531,6 +1639,30 @@ b
         assert_eq!(m.matching_bracket(), Some((Pos::new(0, 8), Pos::new(0, 1))));
         m.move_to(Pos::new(0, 7), false);
         assert_eq!(m.matching_bracket(), Some((Pos::new(0, 7), Pos::new(0, 5))));
+    }
+
+    #[test]
+    fn line_moves_copies_and_comments() {
+        let mut b = buf("a\nb\nc\n");
+        b.move_to(Pos::new(0, 1), false);
+        b.move_lines(true, false);
+        assert_eq!(b.text(), "b\na\nc\n");
+        assert_eq!(b.cur, Pos::new(1, 1));
+        b.move_lines(false, true);
+        assert_eq!(b.text(), "b\na\na\nc\n");
+        assert_eq!(b.cur.row, 1);
+        b.move_to(Pos::new(0, 0), false);
+        b.move_lines(false, false);
+        assert_eq!(b.text(), "b\na\na\nc\n");
+        let mut c = buf("fn x() {\n    y();\n}\n");
+        c.select(Pos::new(0, 0), Pos::new(1, 2));
+        c.toggle_comment("//");
+        assert_eq!(c.text(), "// fn x() {\n//     y();\n}\n");
+        c.toggle_comment("//");
+        assert_eq!(c.text(), "fn x() {\n    y();\n}\n");
+        c.move_to(Pos::new(2, 0), false);
+        c.duplicate();
+        assert_eq!(c.text(), "fn x() {\n    y();\n}\n}\n");
     }
 
     #[test]

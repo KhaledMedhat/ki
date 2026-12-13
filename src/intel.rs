@@ -67,7 +67,7 @@ pub struct Intel {
     servers: HashMap<&'static str, State>,
     looping: bool,
     /// Problems per file (lowercased path): pushed by the server, and pulled from it.
-    diags: HashMap<String, (PathBuf, [Vec<lsp::Diag>; 2])>,
+    pub(crate) diags: HashMap<String, (PathBuf, [Vec<lsp::Diag>; 2])>,
     /// Where the mouse rests, since when, and whether hover was asked for.
     hover_at: Option<(Pos, Instant, bool)>,
     hover: Option<Hover>,
@@ -426,7 +426,7 @@ impl Ki {
     }
 
     /// Opens `path` at `line` and UTF-16 column `c16`.
-    fn goto16(&mut self, path: PathBuf, line: usize, c16: usize) {
+    pub(crate) fn goto16(&mut self, path: PathBuf, line: usize, c16: usize) {
         // Servers lowercase drive letters: reuse the tab or the project's spelling.
         let path = self
             .tabs
