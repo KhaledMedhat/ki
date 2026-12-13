@@ -53,7 +53,7 @@ impl Pos {
     }
 }
 
-fn style_for(kind: Kind) -> HighlightStyle {
+pub(crate) fn style_for(kind: Kind) -> HighlightStyle {
     let color = match kind {
         Kind::Keyword => SYN_KEYWORD,
         Kind::String => SYN_STRING,

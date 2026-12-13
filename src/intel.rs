@@ -378,7 +378,8 @@ impl Ki {
                     None => self.status = Some("No definition found".into()),
                 },
                 Some(Wait::Completion(start)) if (name, id) == self.intel.complete_id => {
-                    let items = lsp::completion_items(&result);
+                    let mut items = lsp::completion_items(&result);
+                    items.extend(self.emmet_items(start));
                     self.intel.completion = (!items.is_empty()).then_some(Completion {
                         start,
                         items,
@@ -856,9 +857,77 @@ impl Ki {
         }
     }
 
+    /// Tag suggestions like VS Code's Emmet for markup files (div -> <div></div>), unless
+    /// the word follows `<` (the server names tags there) or is part of a longer name.
+    fn emmet_items(&self, start: Pos) -> Vec<lsp::Item> {
+        let Some((path, b)) = self.active_tab().and_then(|t| Some((t.path()?, t.buf()?))) else {
+            return vec![];
+        };
+        let jsx = matches!(servers::language_id(path).as_str(), "javascriptreact" | "typescriptreact");
+        let before = start.col.checked_sub(1).and_then(|i| b.lines[start.row].text.chars().nth(i));
+        if !markup(path) || before.is_some_and(|c| !(c.is_whitespace() || ">({[,;:?=".contains(c))) {
+            return vec![];
+        }
+        TAGS.iter()
+            .map(|&t| lsp::Item {
+                label: t.into(),
+                detail: EMMET.into(),
+                insert: match (VOID.contains(&t), jsx) {
+                    (true, true) => format!("<{t} />"),
+                    (true, false) => format!("<{t}>"),
+                    _ => format!("<{t}>$0</{t}>"),
+                },
+                filter: t.into(),
+                kind: 15,
+                snippet: true,
+                edit_start: None,
+            })
+            .collect()
+    }
+
+    /// `>` typed after `<tag …` in a markup file: adds `</tag>` after the cursor.
+    fn close_tag(&mut self) {
+        let Some((path, b)) = self.active_tab().and_then(|t| Some((t.path()?, t.buf()?))) else {
+            return;
+        };
+        let jsx = matches!(servers::language_id(path).as_str(), "javascriptreact" | "typescriptreact");
+        let chars: Vec<char> = b.lines[b.cur.row].text.chars().collect();
+        let Some(tag) = open_tag(&chars[..b.cur.col.min(chars.len())]) else {
+            return;
+        };
+        let after: String = chars[b.cur.col.min(chars.len())..].iter().collect();
+        let close = format!("</{tag}>");
+        if (!jsx && VOID.contains(&tag.to_ascii_lowercase().as_str())) || after.starts_with(&close) {
+            return;
+        }
+        let Some(b) = self.buf_mut() else {
+            return;
+        };
+        let at = b.cur;
+        b.replace_selection(&close);
+        b.move_to(at, false);
+    }
+
     /// Text was typed into the file: keep the completion list in step, or open one.
     pub(crate) fn after_typing(&mut self, text: &str) {
+        let is_markup = self.active_tab().and_then(Tab::path).is_some_and(markup);
+        if is_markup && text == ">" {
+            self.close_tag();
+        }
         if !self.active_served() {
+            // No server: tag suggestions still come in markup files.
+            self.follow_completion();
+            let auto = self.settings.on(settings::Key::AutoComplete);
+            if is_markup && auto && self.intel.completion.is_none() && !text.is_empty() && text.chars().all(ident) {
+                let start = self.active_tab().and_then(Tab::buf).map(|b| b.word_start());
+                if let Some(start) = start {
+                    let items = self.emmet_items(start);
+                    if !items.is_empty() {
+                        self.intel.completion = Some(Completion { start, items, sel: 0 });
+                        self.follow_completion();
+                    }
+                }
+            }
             return;
         }
         self.hide_hover();
@@ -924,6 +993,8 @@ impl Ki {
             .items
             .iter()
             .enumerate()
+            // Tag suggestions only by their start, so they never crowd the server's.
+            .filter(|(_, it)| it.detail != EMMET || it.filter.starts_with(&p))
             .filter_map(|(i, it)| fuzzy::score(&p, &it.filter).map(|(s, _)| (s, i)))
             .collect();
         v.sort();
@@ -966,13 +1037,46 @@ impl Ki {
         let Some(c) = self.intel.completion.take() else {
             return;
         };
-        let text = c.items[i].insert.clone();
+        let it = c.items[i].clone();
+        let is_markup = self.active_tab().and_then(Tab::path).is_some_and(markup);
         let Some(b) = self.buf_mut() else {
             return;
         };
         let cur = b.cur;
-        b.select(c.start, cur);
+        let line: String = b.lines[cur.row].text.to_string();
+        let mut start = c.start;
+        if let Some((l, c16)) = it.edit_start
+            && l == cur.row
+        {
+            start.col = lsp::col_from16(&line, c16).min(cur.col);
+        }
+        let (mut text, mut snippet) = (it.insert, it.snippet);
+        // A tag name picked after `<` gets its closing tag too, the cursor between.
+        let before = start.col.checked_sub(1).and_then(|i| line.chars().nth(i));
+        let next = line.chars().nth(cur.col);
+        if is_markup
+            && before == Some('<')
+            && next != Some('>')
+            && !text.is_empty()
+            && text.chars().all(|ch| ch.is_ascii_alphanumeric() || "-.:_".contains(ch))
+        {
+            text = if VOID.contains(&text.as_str()) { format!("{text}>") } else { format!("{text}>$0</{text}>") };
+            snippet = true;
+        }
+        let (text, at) = if snippet { lsp::expand_snippet(&text) } else { (text, None) };
+        b.select(start, cur);
         b.replace_selection(&text);
+        if let Some(k) = at {
+            let mut p = start;
+            for ch in text.chars().take(k) {
+                if ch == '\n' {
+                    p = Pos::new(p.row + 1, 0);
+                } else {
+                    p.col += 1;
+                }
+            }
+            b.move_to(p, false);
+        }
         self.reveal_cursor();
     }
 
@@ -1420,6 +1524,7 @@ impl Ki {
             return None;
         }
         const SHOW: usize = 10;
+        let prefix = self.completion_prefix().unwrap_or_default();
         let sel = c.sel.min(list.len() - 1);
         let top = sel.saturating_sub(SHOW - 1);
         Some(
@@ -1444,20 +1549,57 @@ impl Ki {
                         .take(SHOW)
                         .map(|(row, &i)| {
                             let it = &c.items[i];
+                            let (glyph, color) = kind_look(it.kind);
+                            let mut tint = rgba(color);
+                            tint.a = 0.16;
+                            // The typed letters in the accent, like Go to file.
+                            let hits = if it.filter == it.label {
+                                fuzzy::score(&prefix, &it.label).map_or(vec![], |(_, h)| h)
+                            } else {
+                                vec![]
+                            };
+                            let runs = it.label.char_indices().map(|(k, ch)| {
+                                div()
+                                    .when(hits.contains(&k), |d| d.text_color(rgba(FOCUS)).font_weight(FontWeight::SEMIBOLD))
+                                    .child(ch.to_string())
+                            });
                             div()
                                 .id(("completion-item", i))
                                 .h(u(26.))
-                                .px(u(8.))
+                                .pl(u(4.))
+                                .pr(u(8.))
                                 .flex()
                                 .items_center()
-                                .gap(u(12.))
+                                .gap(u(8.))
                                 .rounded(u(6.))
                                 .cursor_pointer()
                                 .when(row == sel, |d| d.bg(rgba(SELECT)))
                                 .hover(|d| d.bg(rgba(HOVER)))
-                                .child(clip(it.label.clone()).text_color(rgba(TEXT_STRONG)))
+                                .child(
+                                    div()
+                                        .size(u(18.))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(u(4.))
+                                        .bg(tint)
+                                        .child(icon(glyph, color).size(u(14.))),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_color(rgba(TEXT_STRONG))
+                                        .children(runs),
+                                )
                                 .child(div().flex_1())
-                                .child(clip(it.detail.clone()).text_color(rgba(TEXT_3)))
+                                .child(
+                                    clip(it.detail.clone())
+                                        .max_w(u(200.))
+                                        .text_color(rgba(if row == sel { TEXT_2 } else { TEXT_3 })),
+                                )
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
@@ -1525,10 +1667,21 @@ impl Ki {
                     .child(div().text_color(rgba(TEXT)).child(m.clone()))
             }))
             .children(h.blocks.iter().map(|(code, t)| {
-                div()
-                    .when(*code, |d| d.font_family(code_font()).text_color(rgba(CODE)))
-                    .when(!*code, |d| d.text_color(rgba(TEXT_2)))
-                    .children(t.lines().map(|l| div().child(l.to_string())))
+                let lang = self.active_tab().and_then(Tab::path).and_then(syntax::for_path);
+                let block = div()
+                    .when(*code, |d| {
+                        d.font_family(code_font())
+                            .text_color(rgba(CODE))
+                            .px(u(8.))
+                            .py(u(6.))
+                            .rounded(u(6.))
+                            .bg(rgba(RAISED))
+                    })
+                    .when(!*code, |d| d.text_color(rgba(TEXT_2)));
+                match lang.filter(|_| *code) {
+                    Some(lang) => block.child(colored_code(lang, t)),
+                    None => block.children(t.lines().map(|l| div().child(l.to_string()))),
+                }
             }));
         Some((h.pos, card.into_any_element()))
     }
@@ -1553,5 +1706,100 @@ impl Ki {
             .text_color(rgba(TEXT_3))
             .child("Rename symbol · Enter to rename everywhere, Esc to cancel")
             .child(self.text_field("rename", Field::Rename, "New name", cx))
+    }
+}
+
+/// The detail every tag suggestion carries; it also marks them.
+const EMMET: &str = "Emmet abbreviation";
+
+/// HTML elements offered as tag suggestions.
+const TAGS: &[&str] = &[
+    "a", "abbr", "address", "area", "article", "aside", "audio", "b", "blockquote", "body", "br",
+    "button", "canvas", "caption", "code", "col", "dd", "details", "dialog", "div", "dl", "dt", "em",
+    "embed", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6",
+    "head", "header", "hr", "html", "i", "iframe", "img", "input", "label", "legend", "li", "link",
+    "main", "mark", "meta", "nav", "noscript", "ol", "optgroup", "option", "output", "p", "picture",
+    "pre", "progress", "section", "select", "slot", "small", "source", "span", "strong", "style",
+    "sub", "summary", "sup", "svg", "table", "tbody", "td", "template", "textarea", "tfoot", "th",
+    "thead", "time", "title", "tr", "u", "ul", "video",
+];
+/// Elements that never close in HTML.
+const VOID: &[&str] = &[
+    "area", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
+];
+
+fn markup(path: &Path) -> bool {
+    let e = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    matches!(e.as_str(), "html" | "htm" | "xhtml" | "jsx" | "tsx" | "vue" | "svelte" | "astro" | "php")
+}
+
+/// The tag a line opens right before the cursor (`<div class="x">`), if any; not a
+/// closing tag, a self-closing one, or a generic like `Vec<T>`.
+fn open_tag(before: &[char]) -> Option<String> {
+    let (&'>', rest) = before.split_last()? else {
+        return None;
+    };
+    if rest.last() == Some(&'/') {
+        return None;
+    }
+    let lt = rest.iter().rposition(|&c| c == '<')?;
+    if rest[lt + 1..].contains(&'>') {
+        return None;
+    }
+    if lt > 0 && (rest[lt - 1].is_alphanumeric() || rest[lt - 1] == '_') {
+        return None;
+    }
+    let tag: String = rest[lt + 1..]
+        .iter()
+        .take_while(|c| c.is_alphanumeric() || "-.:_".contains(**c))
+        .collect();
+    tag.chars().next().filter(|c| c.is_alphabetic()).map(|_| tag)
+}
+
+/// Each completion kind's codicon and colour, from the syntax colours.
+fn kind_look(kind: u8) -> (&'static str, u32) {
+    match kind {
+        2 | 3 | 4 => ("symbol-method", SYN_SELF),
+        5 => ("symbol-field", SYN_KEYWORD),
+        6 | 18 => ("symbol-variable", SYN_KEYWORD),
+        7 | 22 => ("symbol-class", SYN_FUNCTION),
+        8 | 25 => ("symbol-interface", SYN_FUNCTION),
+        9 | 19 => ("symbol-namespace", TEXT_2),
+        10 => ("symbol-property", SYN_KEYWORD),
+        13 | 20 => ("symbol-enum", SYN_NUMBER),
+        14 | 24 => ("symbol-keyword", TEXT_2),
+        15 => ("symbol-snippet", SYN_STRING),
+        12 | 21 => ("symbol-constant", SYN_NUMBER),
+        17 => ("file", TEXT_2),
+        _ => ("symbol-misc", TEXT_3),
+    }
+}
+
+/// `src` drawn in the editor's syntax colours.
+fn colored_code(lang: &syntax::Lang, src: &str) -> AnyElement {
+    let runs: Vec<_> = syntax::highlight(lang, src)
+        .into_iter()
+        .map(|(r, k)| (r, editor::style_for(k)))
+        .collect();
+    div()
+        .whitespace_normal()
+        .child(StyledText::new(src.to_string()).with_highlights(runs))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::*;
+
+    #[test]
+    fn open_tags_are_found_before_the_cursor() {
+        let t = |s: &str| open_tag(&s.chars().collect::<Vec<_>>());
+        assert_eq!(t("  <div>").as_deref(), Some("div"));
+        assert_eq!(t("<my-el class=\"a\">").as_deref(), Some("my-el"));
+        assert_eq!(t("return (<Foo.Bar x={1}>").as_deref(), Some("Foo.Bar"));
+        assert_eq!(t("<br/>"), None);
+        assert_eq!(t("</div>"), None);
+        assert_eq!(t("let v: Vec<u8>"), None);
+        assert_eq!(t("a => b"), None);
     }
 }

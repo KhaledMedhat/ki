@@ -81,7 +81,7 @@ impl Client {
                     "window": { "workDoneProgress": true },
                     "textDocument": {
                         "synchronization": { "didSave": true },
-                        "completion": { "completionItem": { "snippetSupport": false } },
+                        "completion": { "completionItem": { "snippetSupport": true } },
                         "hover": { "contentFormat": ["markdown", "plaintext"] },
                         "definition": {},
                         "codeAction": {
@@ -423,11 +423,93 @@ pub fn diagnostics(params: &Value) -> Option<(PathBuf, Vec<Diag>)> {
     Some((p, d))
 }
 
+#[derive(Clone)]
 pub struct Item {
     pub label: String,
     pub detail: String,
     pub insert: String,
     pub filter: String,
+    /// LSP CompletionItemKind (2 method, 3 function, 6 variable, 7 class, 14 keyword, 15 snippet …).
+    pub kind: u8,
+    /// `insert` is snippet syntax ($1, ${1:name}, $0).
+    pub snippet: bool,
+    /// Where the server's text edit starts (line, UTF-16 column), when it gave one.
+    pub edit_start: Option<(usize, usize)>,
+}
+
+/// Snippet text as plain text, and the char offset where the cursor goes: the first
+/// tab stop ($1), else the end stop ($0). Placeholders keep their default, choices
+/// their first option, variables nothing.
+pub fn expand_snippet(s: &str) -> (String, Option<usize>) {
+    let (mut out, mut stops) = (String::new(), vec![]);
+    expand_into(&s.chars().collect::<Vec<_>>(), &mut out, &mut stops);
+    stops.sort_by_key(|&(n, _)| if n == 0 { usize::MAX } else { n });
+    (out, stops.first().map(|&(_, at)| at))
+}
+
+fn expand_into(c: &[char], out: &mut String, stops: &mut Vec<(usize, usize)>) {
+    let n = |out: &String| out.chars().count();
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            '\\' if i + 1 < c.len() => {
+                out.push(c[i + 1]);
+                i += 2;
+            }
+            '$' if c.get(i + 1).is_some_and(char::is_ascii_digit) => {
+                let mut j = i + 1;
+                while c.get(j).is_some_and(char::is_ascii_digit) {
+                    j += 1;
+                }
+                let num: usize = c[i + 1..j].iter().collect::<String>().parse().unwrap_or(0);
+                stops.push((num, n(out)));
+                i = j;
+            }
+            '$' if c.get(i + 1) == Some(&'{') => {
+                // The matching brace, nested ones included.
+                let (mut depth, mut j) = (0, i + 1);
+                while j < c.len() {
+                    match c[j] {
+                        '\\' => j += 1,
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let inner = &c[i + 2..j.min(c.len())];
+                let digits = inner.iter().take_while(|d| d.is_ascii_digit()).count();
+                let rest = &inner[digits..];
+                if digits > 0 {
+                    let num: usize = inner[..digits].iter().collect::<String>().parse().unwrap_or(0);
+                    stops.push((num, n(out)));
+                    match rest.first() {
+                        Some(':') => expand_into(&rest[1..], out, stops),
+                        Some('|') => out.extend(rest[1..].iter().take_while(|&&d| d != ',' && d != '|')),
+                        _ => {}
+                    }
+                } else if let Some(k) = rest.iter().position(|&d| d == ':') {
+                    expand_into(&rest[k + 1..], out, stops); // a variable's default
+                }
+                i = j + 1;
+            }
+            '$' if c.get(i + 1).is_some_and(|d| d.is_ascii_alphabetic() || *d == '_') => {
+                i += 1;
+                while c.get(i).is_some_and(|d| d.is_ascii_alphanumeric() || *d == '_') {
+                    i += 1;
+                }
+            }
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
 }
 
 /// Completion items, in the server's order.
@@ -439,16 +521,24 @@ pub fn completion_items(result: &Value) -> Vec<Item> {
         .map(|i| {
             let label = i["label"].as_str().unwrap_or("").to_string();
             let s = |k: &str| i[k].as_str().map(str::to_string);
-            let insert = i["textEdit"]["newText"]
+            let edit = &i["textEdit"];
+            let insert = edit["newText"]
                 .as_str()
                 .map(str::to_string)
                 .or_else(|| s("insertText"))
                 .unwrap_or_else(|| label.clone());
+            // A TextEdit has a range; an InsertReplaceEdit an insert and a replace range.
+            let start = [&edit["range"]["start"], &edit["insert"]["start"]]
+                .into_iter()
+                .find_map(|p| Some((p["line"].as_u64()? as usize, p["character"].as_u64()? as usize)));
             let item = Item {
                 detail: s("detail").unwrap_or_default(),
                 filter: s("filterText").unwrap_or_else(|| label.clone()),
                 insert,
                 label,
+                kind: i["kind"].as_u64().unwrap_or(0) as u8,
+                snippet: i["insertTextFormat"].as_u64() == Some(2),
+                edit_start: start,
             };
             (s("sortText").unwrap_or_else(|| item.label.clone()), item)
         })
@@ -686,6 +776,15 @@ Docs" } });
             hover_blocks(&v),
             vec![(true, "fn main()".into()), (false, "Docs".into())]
         );
+    }
+
+    #[test]
+    fn snippets_expand_with_the_cursor_at_the_first_stop() {
+        assert_eq!(expand_snippet("<div>$0</div>"), ("<div></div>".into(), Some(5)));
+        assert_eq!(expand_snippet("fn ${1:name}($2) {\n\t$0\n}"), ("fn name() {\n\t\n}".into(), Some(3)));
+        assert_eq!(expand_snippet("${1|a,b|} \\$x $TM_FILENAME"), ("a $x ".into(), Some(0)));
+        assert_eq!(expand_snippet("plain"), ("plain".into(), None));
+        assert_eq!(expand_snippet("${1:outer ${2:inner}}!"), ("outer inner!".into(), Some(0)));
     }
 
     #[test]
