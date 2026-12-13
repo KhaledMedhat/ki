@@ -95,6 +95,12 @@ impl Ki {
 
     /// Answers one call from the host. True if anything shows differently.
     fn exthost_call(&mut self, req: u32, service: &str, method: &str, args: &[Value]) -> bool {
+        if std::env::var_os("KI_EXTHOST_TRACE").is_some() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(settings::data_dir().join("exthost.log")) {
+                let _ = writeln!(f, "<- {service}.{method} {}", Value::Array(args.to_vec()).to_string().chars().take(300).collect::<String>());
+            }
+        }
         let x = &mut self.exthost;
         let s = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or("").to_string();
         let mut answer = None;
@@ -249,7 +255,9 @@ impl Ki {
             .rounded(u(R_ROW));
         for (icon_name, text) in exthost::icon_text(&it.text) {
             d = match icon_name.as_deref().map(exthost::codicon) {
-                Some(Some(c)) => d.child(div().font_family("codicon").text_size(u(14.)).child(c.to_string())),
+                Some(Some(_)) => d.child(
+                    svg().path(format!("codicon/{}.svg", icon_name.unwrap_or_default())).size(u(14.)).flex_none().text_color(rgba(TEXT_3)),
+                ),
                 Some(None) => d,
                 None => d.child(text),
             };

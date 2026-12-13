@@ -335,6 +335,10 @@ const ASSETS: &[(&str, &[u8])] = embed!(
 struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        // Codicons extensions name, by name: "codicon/clock.svg".
+        if let Some(name) = path.strip_prefix("codicon/").and_then(|p| p.strip_suffix(".svg")) {
+            return Ok(exthost::codicon(name).map(|s| Cow::Borrowed(s.as_bytes())));
+        }
         Ok(ASSETS
             .iter()
             .find(|(p, _)| *p == path)
@@ -14370,8 +14374,6 @@ fn main() {
     tie_children_to_ki();
 
     application().with_assets(Assets).run(move |cx: &mut App| {
-        // The codicon font: extensions draw their icons with it ("$(clock)"), as in VS Code.
-        let _ = cx.text_system().add_fonts(vec![Cow::Borrowed(include_bytes!("../assets/fonts/codicon.ttf"))]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

@@ -450,12 +450,18 @@ fn startup_calls(root: &Path, exts: &[Ext]) -> Vec<(&'static str, &'static str, 
     ]
 }
 
-/// The codicon font's glyph for `name` ("clock"), as extensions name them in `$(clock)`.
-pub fn codicon(name: &str) -> Option<char> {
-    include_str!("../assets/fonts/codicons.txt")
+/// The codicon `name` ("clock", as extensions write `$(clock)`) as an SVG. Every codicon,
+/// aliases included, is embedded: `names.txt` maps names to glyph codes, `icons.txt` codes to SVGs.
+pub fn codicon(name: &str) -> Option<&'static str> {
+    let code = include_str!("../assets/codicons/names.txt")
         .lines()
-        .find_map(|l| l.split_once(' ').filter(|(n, _)| *n == name))
-        .and_then(|(_, hex)| char::from_u32(u32::from_str_radix(hex.trim(), 16).ok()?))
+        .find_map(|l| l.split_once(' ').filter(|(n, _)| *n == name))?
+        .1
+        .trim();
+    include_str!("../assets/codicons/icons.txt")
+        .lines()
+        .find_map(|l| l.split_once('\t').filter(|(c, _)| *c == code))
+        .map(|(_, svg)| svg.trim())
 }
 
 /// Codicon references in a status text, `$(name)`, split out: (icon or None, text) pieces.
@@ -599,7 +605,8 @@ mod tests {
         let d = defaults(&[e]);
         assert_eq!(d["contents"], json!({ "thing": { "size": 3, "deep": { "on": true } } }));
         assert_eq!(uri(Path::new("C:\\a\\b"))["path"], "/C:/a/b");
-        assert_eq!(codicon("clock"), Some('\u{ea82}'));
+        assert!(codicon("clock").is_some_and(|s| s.starts_with("<svg")));
+        assert_eq!(codicon("clock"), codicon("history"));
         assert_eq!(codicon("nope"), None);
         assert_eq!(icon_text("$(sync~spin) Go"), [(Some("sync".into()), String::new()), (None, " Go".into())]);
     }
