@@ -376,7 +376,8 @@ impl Ki {
                     Row::Setting(k) => DEFS[*k as usize].cat,
                     Row::Command(_) => Cat::Shortcuts,
                 };
-                if last != Some(cat) {
+                // Commonly used mixes categories; its titles already name theirs.
+                if last != Some(cat) && (searching || self.set_cat != Cat::Common) {
                     let name = CATS.iter().find(|c| c.0 == cat).map_or("", |c| c.1);
                     list = list.child(
                         div()

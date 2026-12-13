@@ -8226,6 +8226,7 @@ impl Ki {
             .occlude()
             .child(
                 Self::popover_card()
+                    .relative()
                     .p(u(14.))
                     .flex()
                     .flex_col()
