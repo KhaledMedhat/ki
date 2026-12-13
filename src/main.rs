@@ -435,6 +435,7 @@ fn tip(
 fn kbd(text: impl Into<SharedString>) -> Div {
     div()
         .flex_none()
+        .whitespace_nowrap()
         .h(u(20.))
         .px(u(6.))
         .flex()
@@ -512,6 +513,7 @@ fn section_head(title: String) -> Div {
 fn pill_button(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .whitespace_nowrap()
         .h(u(32.))
         .px(u(12.))
         .flex()
@@ -6951,6 +6953,7 @@ impl Ki {
             .h(u(BAR_H))
             .flex()
             .flex_none()
+            .whitespace_nowrap()
             .items_center()
             .gap(u(6.))
             .pl(u(8.))
@@ -8486,11 +8489,16 @@ impl Ki {
             )
     }
 
+    /// Width left for the editor column, in unzoomed px (what `u` takes).
+    pub(crate) fn column_w(&self) -> f32 {
+        let side = if self.show_sidebar { self.sidebar_w } else { 0. };
+        let agent = if self.show_agent { AGENT_W } else { 0. };
+        self.win_w * 100. / zoom() as f32 - side - agent - 16.
+    }
+
     /// Room for the menu names in the top bar; narrower windows get ☰ instead.
     fn menubar_wide(&self) -> bool {
-        let side = if self.show_sidebar { self.sidebar_w } else { 0. };
-        let agent = if self.show_agent { 360. } else { 0. };
-        (self.win_w - side - agent) * 100. / zoom() as f32 >= 760.
+        self.column_w() >= 760.
     }
 
     /// File Edit Selection View Go Run Terminal Help, like VS Code: click a name to
@@ -8779,6 +8787,7 @@ impl Ki {
                         let selected = sel == Some(i);
                         div()
                             .id(ElementId::NamedInteger("menu-item".into(), i as u64))
+                            .whitespace_nowrap()
                             .h(u(32.))
                             .px(u(10.))
                             .flex()
@@ -8822,6 +8831,7 @@ impl Ki {
             .id("tabs-row")
             .flex()
             .w_full()
+            .whitespace_nowrap()
             .gap(u(4.))
             .px(u(8.))
             .pt(u(8.))
@@ -11323,11 +11333,13 @@ impl Ki {
     }
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let item = || div().flex().items_center().gap(u(5.));
+        let item = || div().flex().flex_none().items_center().gap(u(5.));
         div()
             .h(u(STATUS_H))
             .flex()
             .flex_none()
+            .whitespace_nowrap()
+            .overflow_hidden()
             .items_center()
             .gap(u(16.))
             .px(u(8.))
@@ -11496,6 +11508,7 @@ impl Ki {
     fn popover_item(id: ElementId, ic: &str, label: SharedString, selected: bool) -> Stateful<Div> {
         div()
             .id(id)
+            .whitespace_nowrap()
             .h(u(ITEM_H))
             .flex()
             .items_center()
@@ -12140,7 +12153,18 @@ impl Render for Ki {
         if self.smooth_step() {
             window.request_animation_frame();
         }
-        self.win_w = f32::from(window.viewport_size().width);
+        let w = f32::from(window.viewport_size().width);
+        if w < self.win_w {
+            // Shrinking: give the editor room first by folding the agent panel, then the sidebar.
+            self.win_w = w;
+            if self.column_w() < 420. && self.show_agent {
+                self.show_agent = false;
+            }
+            if self.column_w() < 420. && self.show_sidebar {
+                self.show_sidebar = false;
+            }
+        }
+        self.win_w = w;
         let ts = window.text_system();
         let code_font = ts.resolve_font(&font(CODE_FONT));
         self.cw = ts
@@ -12300,6 +12324,7 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(560.), px(380.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("KI".into()),
                     appears_transparent: true,

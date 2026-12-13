@@ -217,9 +217,7 @@ impl Ki {
                 .count()
         };
         // The list of categories folds away when the page is narrow (search still finds everything).
-        let side = if self.show_sidebar { self.sidebar_w } else { 0. };
-        let agent = if self.show_agent { 360. } else { 0. };
-        let wide = (self.win_w - side - agent) * 100. / zoom() as f32 >= 720.;
+        let wide = self.column_w() >= 720.;
         let nav = div()
             .w(u(220.))
             .flex_none()
@@ -668,6 +666,7 @@ impl Ki {
                             .is_some_and(|s| !self.shells.contains(&s.0));
                     div()
                         .id(("set-choice", k as usize * 100 + i))
+                        .whitespace_nowrap()
                         .h(u(28.))
                         .px(u(10.))
                         .flex()
