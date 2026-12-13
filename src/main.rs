@@ -71,6 +71,22 @@ fn glob(pat: &str, name: &str) -> bool {
 }
 
 #[test]
+    fn finds_icon_links_and_languages() {
+        let html = r#"<head><link rel="stylesheet" href="a.css"><LINK REL="icon" type="image/png" href="/Fav.png?v=2"></head>"#;
+        assert_eq!(icon_href(html), Some("/Fav.png?v=2"));
+        assert_eq!(icon_href("<link rel=icon href=x.svg>"), Some("x.svg"));
+        assert_eq!(icon_href("<link rel=\"stylesheet\" href=\"a.css\">"), None);
+        let dir = std::env::temp_dir().join(format!("ki-logo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"dependencies":{"next":"15"}}"#).unwrap();
+        assert_eq!(project_logo(&dir), Logo::Lang("x.tsx"));
+        std::fs::create_dir_all(dir.join("src/app")).unwrap();
+        std::fs::write(dir.join("src/app/favicon.ico"), b"ico").unwrap();
+        assert_eq!(project_logo(&dir), Logo::Image(dir.join("src/app/favicon.ico")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+#[test]
 fn globs_match_names() {
     assert!(glob("node_modules", "node_modules"));
     assert!(glob("*.log", "Build.LOG"));
@@ -369,9 +385,9 @@ fn pill_button(id: impl Into<ElementId>, label: impl Into<SharedString>, on: boo
         .rounded(u(R_ROW))
         .text_size(u(SMALL_SIZE))
         .font_weight(FontWeight::SEMIBOLD)
-        .bg(rgba(if on { 0x2a6fc0ff } else { RAISED }))
+        .bg(rgba(if on { FOCUS } else { RAISED }))
         .text_color(rgba(if on { ON_ACCENT } else { TEXT_3 }))
-        .when(on, |d| d.cursor_pointer().hover(|s| s.bg(rgba(0x3580d6ff))))
+        .when(on, |d| d.cursor_pointer().hover(|s| s.opacity(0.88)))
         .child(label.into())
 }
 
@@ -556,17 +572,128 @@ fn ext_details(ext: Ext) -> (&'static str, String) {
     }
 }
 
-/// The project's own logo, if it has one: a logo, favicon or app icon in the usual places.
-fn project_logo(root: &Path) -> Option<PathBuf> {
+/// What stands for a project in the title bar: its own picture, its language's logo,
+/// or its first letter on a colour of its own.
+#[derive(Clone, PartialEq, Debug)]
+enum Logo {
+    Image(PathBuf),
+    /// A file name whose logo `file_logo` knows ("x.rs").
+    Lang(&'static str),
+    Letter(char, u32),
+}
+
+/// Finds a project's logo: a favicon, logo or app icon in the usual places (web, Next.js,
+/// Tauri, Electron, Flutter, Android, Expo), the icon an index.html links to, else the
+/// logo of the language its manifest names, else its initial.
+fn project_logo(root: &Path) -> Logo {
     const NAMES: &[&str] = &[
         "logo.svg", "logo.png", "icon.svg", "icon.png", "favicon.svg", "apple-touch-icon.png", "favicon.png",
-        "favicon-32x32.png", "android-chrome-192x192.png", "logo192.png",
+        "favicon-32x32.png", "android-chrome-192x192.png", "logo192.png", "app-icon.png", "favicon.ico", "icon.ico",
     ];
     const DIRS: &[&str] = &[
-        "", "public", "static", "assets", "assets/brand", "assets/images", "images", "img", "app", "src",
-        "src/app", "src/assets", "web/public", "apps/web/public", "resources", "docs", ".github",
+        "", "public", "static", "assets", "assets/brand", "assets/images", "assets/icons", "images", "img", "app",
+        "src", "src/app", "src/assets", "src/public", "web", "web/public", "apps/web/public", "apps/web/app",
+        "apps/web/src/app", "resources", "build", "src-tauri/icons", "docs", ".github",
     ];
-    NAMES.iter().flat_map(|n| DIRS.iter().map(move |d| root.join(d).join(n))).find(|p| p.is_file())
+    // Single files that are an app's icon by place, not by name.
+    const ICONS: &[&str] = &[
+        "android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png",
+        "app/src/main/res/mipmap-xxxhdpi/ic_launcher.png",
+        "ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png",
+        "src-tauri/icons/128x128.png",
+    ];
+    if let Some(p) = NAMES.iter().flat_map(|n| DIRS.iter().map(move |d| root.join(d).join(n))).find(|p| p.is_file()) {
+        return Logo::Image(p);
+    }
+    if let Some(p) = ICONS.iter().map(|f| root.join(f)).find(|p| p.is_file()) {
+        return Logo::Image(p);
+    }
+    for html in ["index.html", "public/index.html", "src/index.html", "web/index.html"] {
+        let Ok(text) = std::fs::read_to_string(root.join(html)) else { continue };
+        if let Some(href) = icon_href(&text) {
+            let href = href.trim_start_matches("./").split(['?', '#']).next().unwrap_or("");
+            let base = root.join(html);
+            let dir = base.parent().unwrap_or(root);
+            let found = if let Some(abs) = href.strip_prefix('/') {
+                [root.join("public").join(abs), root.join(abs), dir.join(abs)].into_iter().find(|p| p.is_file())
+            } else {
+                Some(dir.join(href)).filter(|p| p.is_file())
+            };
+            if let Some(p) = found.filter(|_| !href.starts_with("http") && !href.starts_with("data:")) {
+                return Logo::Image(p);
+            }
+        }
+    }
+    if let Some(l) = project_lang(root) {
+        return Logo::Lang(l);
+    }
+    let name = root.file_name().unwrap_or_default().to_string_lossy();
+    let letter = name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_ascii_uppercase();
+    const TINTS: [u32; 6] = [0x8fa3c4ff, 0x8fb59cff, 0xc9a27eff, 0xd19aa8ff, 0xa99fd6ff, 0x7fb6c9ff];
+    let hash = name.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    Logo::Letter(letter, TINTS[hash as usize % TINTS.len()])
+}
+
+/// The `href` of the first `<link rel="icon">` (or "shortcut icon", "apple-touch-icon").
+fn icon_href(html: &str) -> Option<&str> {
+    let lower = html.to_ascii_lowercase();
+    let mut at = 0;
+    while let Some(i) = lower[at..].find("<link") {
+        let start = at + i;
+        let end = start + lower[start..].find('>')?;
+        let tag = &lower[start..end];
+        at = end;
+        if !tag.contains("icon") || !tag.contains("rel=") {
+            continue;
+        }
+        let h = tag.find("href=")? + 5;
+        let q = tag[h..].chars().next()?;
+        let (from, to) = if q == '"' || q == '\'' {
+            (h + 1, h + 1 + tag[h + 1..].find(q)?)
+        } else {
+            (h, h + tag[h..].find(|c: char| c.is_whitespace() || c == '/').unwrap_or(tag.len() - h))
+        };
+        return Some(&html[start + from..start + to]);
+    }
+    None
+}
+
+/// The language a project is written in, from its manifest, as a file name for `file_logo`.
+fn project_lang(root: &Path) -> Option<&'static str> {
+    let has = |f: &str| root.join(f).exists();
+    let any_ext = |e: &str| {
+        std::fs::read_dir(root).into_iter().flatten().flatten().any(|d| d.path().extension().is_some_and(|x| x == e))
+    };
+    if has("Cargo.toml") {
+        return Some("x.rs");
+    }
+    if let Ok(pkg) = std::fs::read_to_string(root.join("package.json")) {
+        return Some(if pkg.contains("\"react\"") || pkg.contains("\"next\"") || pkg.contains("\"react-native\"") {
+            "x.tsx"
+        } else if pkg.contains("\"vue\"") || pkg.contains("\"nuxt\"") {
+            "x.vue"
+        } else if has("tsconfig.json") || pkg.contains("\"typescript\"") {
+            "x.ts"
+        } else {
+            "x.js"
+        });
+    }
+    Some(match () {
+        _ if has("go.mod") => "x.go",
+        _ if has("pubspec.yaml") => "x.dart",
+        _ if has("pyproject.toml") || has("requirements.txt") || has("setup.py") || has("Pipfile") => "x.py",
+        _ if has("build.gradle.kts") || has("settings.gradle.kts") => "x.kt",
+        _ if has("pom.xml") || has("build.gradle") => "x.java",
+        _ if has("Package.swift") => "x.swift",
+        _ if has("Gemfile") => "x.rb",
+        _ if has("composer.json") => "x.php",
+        _ if any_ext("csproj") || any_ext("sln") => "x.cs",
+        _ if has("CMakeLists.txt") => "x.cpp",
+        _ if has("Makefile") && any_ext("c") => "x.c",
+        _ if any_ext("lua") => "x.lua",
+        _ if has("index.html") => "x.html",
+        _ => return None,
+    })
 }
 
 // ---------- model ----------
@@ -916,13 +1043,15 @@ struct Ki {
     /// Eased wheel scrolls under way: (list, its handle, where it is going).
     smooth: Vec<(SharedString, ScrollHandle, Pixels)>,
     scrolls: RefCell<HashMap<&'static str, ScrollHandle>>,
+    /// The tab the tabs row last scrolled into view.
+    tabs_seen: Cell<Option<usize>>,
     tree_scroll: UniformListScrollHandle,
     /// Started without a folder: the start page shows, `root` is only home.
     no_folder: bool,
     /// The Open editors list is unfolded.
     open_eds: bool,
     /// The project's own logo (shown instead of KI's), if it has one.
-    logo: Option<PathBuf>,
+    logo: Logo,
     /// An open right-click menu (editor, tab, open editors) and where.
     ctx_menu: Option<(Vec<MenuItem>, Point<Pixels>)>,
     /// Where the focused pane's minimap was painted.
@@ -1445,9 +1574,10 @@ impl Ki {
             focus_at: 0,
             smooth: vec![],
             scrolls: RefCell::default(),
+            tabs_seen: Cell::new(None),
             tree_scroll: UniformListScrollHandle::new(),
             open_eds: false,
-            logo: None,
+            logo: Logo::Letter('K', FOCUS),
             ctx_menu: None,
             mini_bounds: Rc::default(),
             update: None,
@@ -2752,9 +2882,28 @@ impl Ki {
 
     /// The project's logo where KI's mark would go, else KI's.
     fn project_mark(&self, size: f32) -> AnyElement {
+        if self.no_folder {
+            return ki_mark(18., TEXT_STRONG).into_any_element();
+        }
         match &self.logo {
-            Some(p) => img(p.clone()).size(u(size)).object_fit(gpui::ObjectFit::Contain).rounded(u(4.)).into_any_element(),
-            None => ki_mark(18., TEXT_STRONG).into_any_element(),
+            Logo::Image(p) => img(p.clone()).size(u(size)).object_fit(gpui::ObjectFit::Contain).rounded(u(4.)).into_any_element(),
+            Logo::Lang(f) => match file_logo(f) {
+                Some(Ok(p)) => img(p).size(u(size * 0.85)).into_any_element(),
+                Some(Err((p, tint))) => svg().path(p).size(u(size * 0.85)).text_color(rgba(tint)).into_any_element(),
+                None => ki_mark(18., TEXT_STRONG).into_any_element(),
+            },
+            Logo::Letter(c, tint) => div()
+                .size(u(size))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(u(5.))
+                .bg(rgba((tint & !0xff) | 0x33))
+                .text_color(rgba(*tint))
+                .text_size(u(size * 0.62))
+                .font_weight(FontWeight::BOLD)
+                .child(c.to_string())
+                .into_any_element(),
         }
     }
 
@@ -6070,12 +6219,28 @@ impl Ki {
             )
             .when_some(self.update.clone(), |d, (tag, _)| {
                 d.child(
-                    pill_button("top-update", if self.updating { "Updating…".to_string() } else { format!("Update to {tag}") }, true)
+                    div()
+                        .id("top-update")
                         .h(u(BAR_BUTTON))
-                        .px(u(10.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(u(5.))
+                        .pl(u(8.))
+                        .pr(u(10.))
                         .mr(u(6.))
-                        .child(icon_sized("arrow-down", ON_ACCENT, 13.))
-                        .tooltip(tip("Download the new KI and restart into it (open tabs come back)", None))
+                        .rounded(u(R_ROW))
+                        .bg(rgba(ACCENT_SOFT))
+                        .border_1()
+                        .border_color(rgba(ACCENT_LINE))
+                        .text_color(rgba(FOCUS))
+                        .text_size(u(SMALL_SIZE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(ACCENT_LINE)))
+                        .child(icon_sized("arrow-down", FOCUS, 13.))
+                        .child(if self.updating { "Updating…" } else { "Update" })
+                        .tooltip(tip(format!("KI {tag} is out. Download it and restart (open tabs come back)"), None))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.apply_update(window, cx);
                             cx.notify();
@@ -7191,7 +7356,7 @@ impl Ki {
             .text_size(u(9.))
             .line_height(u(9.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgba(0x0b0b0bff))
+            .text_color(rgba(ON_ACCENT))
             .child(if changes > 99 {
                 "99+".into()
             } else {
@@ -7354,18 +7519,41 @@ impl Ki {
 
     fn tabs_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let close_keys = self.keys(Cmd::CloseTab);
+        let handle = self.sh("tabs");
+        if self.tabs_seen.replace(self.active) != self.active {
+            if let Some(i) = self.active {
+                handle.scroll_to_item(i);
+            }
+        }
+        let wheel = handle.clone();
         div()
+            .id("tabs-row")
             .flex()
             .flex_none()
             .gap(u(4.))
             .px(u(8.))
             .pt(u(8.))
+            .overflow_x_scroll()
+            .track_scroll(&handle)
+            // An up/down wheel moves the row sideways: there is nothing to scroll up or down.
+            .on_scroll(cx.listener(move |_, ev: &ScrollEvent, window, cx| {
+                let d = ev.delta.pixel_delta(window.line_height());
+                let max = wheel.max_offset().x;
+                if max <= px(0.) || d.y.abs() <= d.x.abs() {
+                    return;
+                }
+                let o = wheel.offset();
+                wheel.set_offset(point((o.x + d.y).max(-max).min(px(0.)), o.y));
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .children(self.tabs.iter().enumerate().map(|(i, t)| {
                 let on = self.active == Some(i);
                 let dirty = t.dirty();
                 div()
                     .id(ElementId::NamedInteger("tab".into(), i as u64))
                     .group("tab")
+                    .flex_none()
                     .h(u(TAB_H))
                     .flex()
                     .items_center()

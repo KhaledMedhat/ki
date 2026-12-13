@@ -110,6 +110,8 @@ fn map(t: usize, a: usize, c: u32) -> u32 {
         CODE => p.code, // also the terminal's default text
         FOCUS => accent,
         CODE_SELECT => alpha(accent, if p.light { 0x38 } else { 0x40 }),
+        ACCENT_SOFT => alpha(accent, if p.light { 0x1a } else { 0x1f }),
+        ACCENT_LINE => alpha(accent, if p.light { 0x40 } else { 0x4d }),
         SYN_KEYWORD => p.syn[0],
         SYN_STRING => p.syn[1],
         SYN_FUNCTION => p.syn[2],
@@ -129,7 +131,7 @@ fn map(t: usize, a: usize, c: u32) -> u32 {
         FIND_MATCH => 0xe2b04a55,
         FIND_CURRENT => 0xd99a2a80,
         DEBUG_LINE => 0xd99a2a33,
-        0x0b0b0bff => 0xffffffff, // the git badge's number, on the accent
+        ON_ACCENT => 0xffffffff, // dark accents on light themes take white text
         // terminal colours that vanish on white
         0xccccccff => 0x555555ff,
         0xe5e510ff => 0x8f7f00ff,
@@ -165,9 +167,12 @@ pub const CODE_SELECT: u32 = 0x8fa3c440;
 pub const CODE: u32 = 0xd6d6ddff;
 
 // Accent and states
-/// Text on a coloured button: white in both themes.
-pub const ON_ACCENT: u32 = 0xfffffeff;
+/// Text on the accent: near-black on dark themes (light accents), white on light ones.
+pub const ON_ACCENT: u32 = 0x0b0b0bff;
 pub const FOCUS: u32 = 0x8fa3c4ff; // Steel: KI's accent // focus ring, fuzzy-match letters
+/// The accent as a tint behind accent text, and as its border.
+pub const ACCENT_SOFT: u32 = 0x8fa3c41f;
+pub const ACCENT_LINE: u32 = 0x8fa3c44d;
 pub const CLOSE_HOVER: u32 = 0xe81123ff;
 // Source control letters (VS Code's)
 pub const GIT_ADDED: u32 = 0x81b88bff;
@@ -279,7 +284,9 @@ mod tests {
         assert_eq!(map(1, 0, CANVAS), 0xf3f3f4ff);
         assert_eq!(map(1, 0, HOVER), 0x0000000d); // white overlay -> black overlay on light
         assert_eq!(map(2, 0, HOVER), HOVER); // dark themes keep white overlays
-        assert_eq!(map(1, 0, ON_ACCENT), ON_ACCENT); // stays white on buttons
+        assert_eq!(map(1, 0, ON_ACCENT), 0xffffffff); // white on light themes' dark accents
+        assert_eq!(map(2, 0, ON_ACCENT), ON_ACCENT);
+        assert_eq!(map(0, 2, ACCENT_SOFT), 0x8fb59c1f);
         assert_eq!(map(1, 0, CLOSE_HOVER), CLOSE_HOVER);
         assert_eq!(map(0, 2, FOCUS), 0x8fb59cff); // Sage accent on Dark
         assert_eq!(map(5, 2, FOCUS), 0x4f7a5cff); // its light shade on Paper
