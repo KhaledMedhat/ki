@@ -949,7 +949,17 @@ enum TabAct {
 enum MenuItem {
     Cmd(Cmd),
     Tab(TabAct, usize),
+    Term(TermAct),
     Sep,
+}
+
+/// The terminal's right-click menu.
+#[derive(Clone, Copy, PartialEq)]
+enum TermAct {
+    Copy,
+    Paste,
+    SelectAll,
+    Clear,
 }
 
 /// A tab being dragged to a new place.
@@ -1382,6 +1392,10 @@ struct Ki {
     term_input: String,
     /// Caret in `term_input`, a byte offset.
     term_cur: usize,
+    /// The other end of the input line's selection (== term_cur: none).
+    term_anchor: usize,
+    /// A mouse drag is selecting in the input line.
+    term_in_drag: bool,
     term_hist: Vec<String>,
     hist_ix: Option<usize>,
     term_scroll: UniformListScrollHandle,
@@ -1955,6 +1969,8 @@ impl Ki {
             term_focus: false,
             term_input: String::new(),
             term_cur: 0,
+            term_anchor: 0,
+            term_in_drag: false,
             term_hist: vec![],
             hist_ix: None,
             term_scroll: UniformListScrollHandle::new(),
@@ -4601,8 +4617,62 @@ impl Ki {
 
     fn term_insert(&mut self, text: &str) {
         let text = text.replace(['\r', '\n'], " ");
-        self.term_input.insert_str(self.term_cur, &text);
-        self.term_cur += text.len();
+        let (lo, hi) = self.term_isel().unwrap_or((self.term_cur, self.term_cur));
+        self.term_input.replace_range(lo..hi, &text);
+        self.term_cur = lo + text.len();
+        self.term_anchor = self.term_cur;
+    }
+
+    /// The input line's selection (start, end) in bytes, if any.
+    fn term_isel(&self) -> Option<(usize, usize)> {
+        let s = &self.term_input;
+        let fix = |i: usize| {
+            let mut i = i.min(s.len());
+            while !s.is_char_boundary(i) {
+                i -= 1;
+            }
+            i
+        };
+        let (c, a) = (fix(self.term_cur), fix(self.term_anchor));
+        (c != a).then_some((c.min(a), c.max(a)))
+    }
+
+    fn term_paste(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            return;
+        };
+        match &mut self.shell {
+            Some(s) if s.screen.running() || s.screen.alt_screen() => s.write(t.as_bytes()),
+            Some(_) => self.term_insert(&t),
+            None => {}
+        }
+    }
+
+    fn term_act(&mut self, a: TermAct, cx: &mut Context<Self>) {
+        self.term_focus = true;
+        match a {
+            TermAct::Copy => {
+                if !self.term_copy(cx)
+                    && let Some((lo, hi)) = self.term_isel()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(self.term_input[lo..hi].to_string()));
+                }
+            }
+            TermAct::Paste => self.term_paste(cx),
+            TermAct::SelectAll => {
+                if let Some(s) = &self.shell {
+                    let last = s.screen.rows().saturating_sub(1);
+                    let len = s.screen.row(last).0.chars().count();
+                    self.term_sel = Some(((0, 0), (last, len)));
+                }
+            }
+            TermAct::Clear => {
+                if let Some(s) = &mut self.shell {
+                    s.clear();
+                }
+                self.term_sel = None;
+            }
+        }
     }
 
     /// Keys while the terminal has the keyboard. None: leave it to the keymap.
@@ -4673,25 +4743,54 @@ impl Ki {
             // Plain characters come through the input handler, which knows the layout and IMEs.
             return Some(ks.key_char.is_none() || m.control);
         }
-        // Idle: the input box at the bottom, Warp-style.
-        let (cur, input) = (self.term_cur, &self.term_input);
-        let prev = input[..cur].chars().next_back().map_or(0, char::len_utf8);
-        let next = input[cur..].chars().next().map_or(0, char::len_utf8);
+        // Idle: the input box at the bottom, Warp-style; a real text box (Shift, Ctrl, the mouse).
+        let input = self.term_input.clone();
+        let sel = self.term_isel();
+        let cur = self.term_cur.min(input.len());
+        let mut keep = false; // the selection's other end stays put
         match key {
             "enter" if !m.shift => {
                 let c = std::mem::take(&mut self.term_input);
                 self.term_cur = 0;
                 self.term_run(&c, cx);
             }
+            "backspace" | "delete" if sel.is_some() => self.term_insert(""),
             "backspace" if cur > 0 => {
-                self.term_input.replace_range(cur - prev..cur, "");
-                self.term_cur -= prev;
+                let to = if m.control { prev_word(&input, cur) } else { prev_char(&input, cur) };
+                self.term_input.replace_range(to..cur, "");
+                self.term_cur = to;
             }
-            "delete" if next > 0 => self.term_input.replace_range(cur..cur + next, ""),
-            "left" => self.term_cur -= prev,
-            "right" => self.term_cur += next,
-            "home" => self.term_cur = 0,
-            "end" => self.term_cur = input.len(),
+            "delete" if cur < input.len() => {
+                let to = if m.control { next_word(&input, cur) } else { next_char(&input, cur) };
+                self.term_input.replace_range(cur..to, "");
+            }
+            "left" | "right" | "home" | "end" => {
+                self.term_cur = match (key, sel) {
+                    ("left", Some((lo, _))) if !m.shift => lo,
+                    ("right", Some((_, hi))) if !m.shift => hi,
+                    ("left", _) if m.control => prev_word(&input, cur),
+                    ("right", _) if m.control => next_word(&input, cur),
+                    ("left", _) => prev_char(&input, cur),
+                    ("right", _) => next_char(&input, cur),
+                    ("home", _) => 0,
+                    _ => input.len(),
+                };
+                keep = m.shift;
+            }
+            "a" if m.control && !input.is_empty() => {
+                self.term_anchor = 0;
+                self.term_cur = input.len();
+                keep = true;
+            }
+            "c" | "x" if m.control && sel.is_some() => {
+                let (lo, hi) = sel.unwrap_or_default();
+                cx.write_to_clipboard(ClipboardItem::new_string(input[lo..hi].to_string()));
+                if key == "x" {
+                    self.term_insert("");
+                } else {
+                    keep = true;
+                }
+            }
             "up" | "down" if !self.term_hist.is_empty() => {
                 let n = self.term_hist.len();
                 self.hist_ix = match (key, self.hist_ix) {
@@ -4717,7 +4816,11 @@ impl Ki {
                 self.term_input.clear();
                 self.term_cur = 0;
             }
-            "l" if m.control => s.clear(),
+            "l" if m.control => {
+                if let Some(s) = &mut self.shell {
+                    s.clear();
+                }
+            }
             "v" if m.control => {
                 if let Some(t) = paste() {
                     self.term_insert(&t);
@@ -4725,6 +4828,9 @@ impl Ki {
             }
             _ if m.control || m.alt => return None,
             _ => return Some(ks.key_char.is_none()),
+        }
+        if !keep {
+            self.term_anchor = self.term_cur;
         }
         Some(true)
     }
@@ -4834,19 +4940,20 @@ impl Ki {
         }
     }
 
-    /// Right-click: copy what is picked, or paste when nothing is (as in Windows Terminal).
-    fn term_right_click(&mut self, cx: &mut Context<Self>) {
+    /// Right-click: the menu, or (as in Windows Terminal) copy what is picked and paste
+    /// when nothing is.
+    fn term_right_click(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         self.term_focus = true;
-        if self.term_copy(cx) {
+        if self.settings.get(settings::Key::TermRightClick) == 0. {
+            let t = MenuItem::Term;
+            self.ctx_menu = Some((
+                vec![t(TermAct::Copy), t(TermAct::Paste), MenuItem::Sep, t(TermAct::SelectAll), t(TermAct::Clear)],
+                at,
+            ));
             return;
         }
-        let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) else {
-            return;
-        };
-        match &mut self.shell {
-            Some(s) if s.screen.running() || s.screen.alt_screen() => s.write(t.as_bytes()),
-            Some(_) => self.term_insert(&t),
-            None => {}
+        if !self.term_copy(cx) {
+            self.term_paste(cx);
         }
     }
 
@@ -4883,12 +4990,33 @@ impl Ki {
         true
     }
 
-    /// A click in the input line puts the caret under the mouse.
-    fn term_input_click(&mut self, x: Pixels) {
+    /// The input line's byte offset under window x.
+    fn term_input_hit(&self, x: Pixels) -> usize {
         let left = self.term_bounds.get().origin.x + u(14.) + self.term_cw + u(8.);
         let col = (f32::from((x - left) / self.term_cw)).round().max(0.) as usize;
-        self.term_cur = self.term_input.char_indices().nth(col).map_or(self.term_input.len(), |(i, _)| i);
+        self.term_input.char_indices().nth(col).map_or(self.term_input.len(), |(i, _)| i)
+    }
+
+    /// A click in the input line: the caret under the mouse (Shift extends); a double
+    /// click takes the word, a triple click the whole line; dragging selects.
+    fn term_input_mouse(&mut self, ev: &MouseDownEvent) {
         self.term_focus = true;
+        self.term_sel = None;
+        let i = self.term_input_hit(ev.position.x);
+        match ev.click_count {
+            2 => {
+                let (a, b) = word_at(&self.term_input, i);
+                (self.term_anchor, self.term_cur) = (a, b);
+            }
+            n if n >= 3 => (self.term_anchor, self.term_cur) = (0, self.term_input.len()),
+            _ => {
+                self.term_cur = i;
+                if !ev.modifiers.shift {
+                    self.term_anchor = i;
+                }
+                self.term_in_drag = true;
+            }
+        }
     }
 
     // ---------- remote ----------
@@ -5132,7 +5260,7 @@ impl Ki {
                 )
                 .track_scroll(&self.term_scroll)
                 .size_full()
-                .font_family(code_font())
+                .font_family(term_font())
                 .text_size(u(term_size()));
                 let running = sh.screen.running();
                 let footer = if sh.exited {
@@ -5182,35 +5310,49 @@ impl Ki {
                                 .flex()
                                 .items_center()
                                 .id("term-input")
-                                .font_family(code_font())
+                                .font_family(term_font())
                                 .text_size(u(term_size()))
                                 .min_h(u(24.))
                                 .cursor(CursorStyle::IBeam)
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                        this.term_input_click(ev.position.x);
+                                        this.term_input_mouse(ev);
+                                        cx.stop_propagation();
                                         cx.notify();
                                     }),
                                 )
+                                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                                    if this.term_in_drag && ev.pressed_button == Some(MouseButton::Left) {
+                                        let i = this.term_input_hit(ev.position.x);
+                                        if i != this.term_cur {
+                                            this.term_cur = i;
+                                            cx.notify();
+                                        }
+                                    }
+                                }))
                                 .child(div().pr(u(8.)).text_color(rgba(FOCUS)).child("❯"))
-                                .child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .text_color(rgba(TEXT_STRONG))
-                                        .child(a.to_string()),
-                                )
-                                .when(focused, |d| {
-                                    d.child(
-                                        div().w(u(2.)).h(u(18.)).flex_none().bg(rgba(TEXT_STRONG)),
-                                    )
+                                .children({
+                                    // before | selection | after, the caret at its end of the selection
+                                    let seg = |t: &str| div().whitespace_nowrap().text_color(rgba(TEXT_STRONG)).child(t.to_string());
+                                    let caret = || div().w(u(2.)).h(u(18.)).flex_none().bg(rgba(TEXT_STRONG));
+                                    let cur = a.len();
+                                    let (lo, hi) = self.term_isel().unwrap_or((cur, cur));
+                                    let input = &self.term_input;
+                                    let mut v: Vec<Div> = vec![seg(&input[..lo])];
+                                    if focused && cur == lo {
+                                        v.push(caret());
+                                    }
+                                    if hi > lo {
+                                        v.push(seg(&input[lo..hi]).bg(rgba(CODE_SELECT)));
+                                    }
+                                    if focused && cur != lo {
+                                        v.push(caret());
+                                    }
+                                    v.push(seg(&input[hi..]));
+                                    let _ = b;
+                                    v
                                 })
-                                .child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .text_color(rgba(TEXT_STRONG))
-                                        .child(b.to_string()),
-                                )
                                 .when(self.term_input.is_empty(), |d| {
                                     d.child(
                                         div().pl(u(2.)).text_color(rgba(TEXT_3)).child(
@@ -5245,12 +5387,26 @@ impl Ki {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, ev: &gpui::MouseUpEvent, _, cx| {
+                    let input_drag = std::mem::take(&mut this.term_in_drag);
                     if std::mem::take(&mut this.term_selecting) {
                         let b = this.term_bounds.get();
                         let base = this.shell.as_ref().map_or(0, |s| s.screen.screen_range().start);
                         let row = (f32::from((ev.position.y - b.origin.y) / u(term_line()))).max(0.) as usize;
-                        this.term_report(0, base + row, ev.position.x, false);
+                        let reported = this.term_report(0, base + row, ev.position.x, false);
+                        if !reported
+                            && this.settings.on(settings::Key::CopyOnSelect)
+                            && let Some(t) = this.term_sel_text()
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(t));
+                            this.status = Some("Copied from the terminal".into());
+                        }
                         cx.notify();
+                    }
+                    if input_drag
+                        && this.settings.on(settings::Key::CopyOnSelect)
+                        && let Some((lo, hi)) = this.term_isel()
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(this.term_input[lo..hi].to_string()));
                     }
                 }),
             )
@@ -5313,8 +5469,8 @@ impl Ki {
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(|this, _, _, cx| {
-                            this.term_right_click(cx);
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            this.term_right_click(ev.position, cx);
                             cx.notify();
                         }),
                     )
@@ -5363,7 +5519,7 @@ impl Ki {
                     } else {
                         FontWeight::NORMAL
                     },
-                    ..font(code_font())
+                    ..font(term_font())
                 },
                 color: rgba(fg).into(),
                 background_color: bg.map(|b| rgba(b).into()),
@@ -7480,6 +7636,23 @@ impl Ki {
                                 self.keys(c).unwrap_or_default(),
                                 self.enabled(c),
                             ),
+                            MenuItem::Term(a) => (
+                                match a {
+                                    TermAct::Copy => "Copy",
+                                    TermAct::Paste => "Paste",
+                                    TermAct::SelectAll => "Select all",
+                                    TermAct::Clear => "Clear",
+                                }
+                                .to_string(),
+                                match a {
+                                    TermAct::Copy => "Ctrl C",
+                                    TermAct::Paste => "Ctrl V",
+                                    TermAct::Clear => "Ctrl L",
+                                    TermAct::SelectAll => "",
+                                }
+                                .to_string(),
+                                a != TermAct::Copy || self.term_sel_range().is_some() || self.term_isel().is_some(),
+                            ),
                             MenuItem::Tab(a, i) => (
                                 match a {
                                     TabAct::Close => "Close",
@@ -7516,6 +7689,7 @@ impl Ki {
                                     match item {
                                         MenuItem::Cmd(c) => this.run(c, window, cx),
                                         MenuItem::Tab(a, i) => this.tab_act(a, i, window, cx),
+                                        MenuItem::Term(a) => this.term_act(a, cx),
                                         MenuItem::Sep => {}
                                     }
                                     cx.notify();
@@ -12822,8 +12996,9 @@ impl Render for Ki {
         self.cw = ts
             .advance(code_font, u(code_size()), 'm')
             .map_or(u(8.4), |s| s.width);
+        let term_font = ts.resolve_font(&font(term_font()));
         self.term_cw = ts
-            .advance(code_font, u(term_size()), 'm')
+            .advance(term_font, u(term_size()), 'm')
             .map_or(u(7.8), |s| s.width);
         // Keep the shell's size in step with the panel (as last painted).
         let b = self.term_bounds.get();

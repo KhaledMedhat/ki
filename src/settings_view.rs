@@ -129,6 +129,10 @@ impl Ki {
                 }
             }
             Key::Zoom => set_zoom(s.get(Key::Zoom) as u32),
+            Key::TermLineHeight | Key::TermFontFamily => {
+                crate::theme::set_term_line(s.get(Key::TermLineHeight));
+                crate::theme::set_term_font(s.text_of(Key::TermFontFamily));
+            }
             Key::LineHeight | Key::FontFamily => {
                 crate::theme::set_line_height(s.get(Key::LineHeight));
                 crate::theme::set_code_font(s.text_of(Key::FontFamily));

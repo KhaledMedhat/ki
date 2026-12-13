@@ -298,8 +298,29 @@ pub fn set_code_font(name: &str) {
 pub fn term_size() -> f32 {
     read(&TERM_PX, TERM_SIZE)
 }
+static TERM_PCT: AtomicU32 = AtomicU32::new(0);
 pub fn term_line() -> f32 {
-    (term_size() * TERM_LINE / TERM_SIZE).round()
+    match TERM_PCT.load(Ordering::Relaxed) {
+        0 => (term_size() * TERM_LINE / TERM_SIZE).round(),
+        pct => (term_size() * pct as f32 / 100.).round().max(term_size() + 2.),
+    }
+}
+pub fn set_term_line(pct: f32) {
+    TERM_PCT.store(pct as u32, Ordering::Relaxed);
+}
+static TERM_FAMILY: std::sync::RwLock<Option<&'static str>> = std::sync::RwLock::new(None);
+/// The terminal font: its own setting, else the code font.
+pub fn term_font() -> &'static str {
+    TERM_FAMILY.read().ok().and_then(|f| *f).unwrap_or_else(code_font)
+}
+pub fn set_term_font(name: &str) {
+    let name = name.trim();
+    let v = (!name.is_empty()).then(|| &*Box::leak(name.to_string().into_boxed_str()));
+    if let Ok(mut f) = TERM_FAMILY.write()
+        && f.as_deref() != v.as_deref()
+    {
+        *f = v; // ponytail: the old name leaks, a few bytes per change of font
+    }
 }
 pub fn set_text_sizes(code: f32, term: f32) {
     CODE_PX.store(code.to_bits(), Ordering::Relaxed);
