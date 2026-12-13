@@ -29,6 +29,9 @@ pub const CATS: &[(Cat, &str, &str)] = &[
 /// What Commonly used lists, in this order.
 pub const COMMON: &[Key] = &[
     Key::FontSize,
+    Key::FontFamily,
+    Key::CursorStyle,
+    Key::CursorBlink,
     Key::TabSize,
     Key::WordWrap,
     Key::AutoSave,
@@ -68,6 +71,13 @@ pub enum Key {
     FinalNewline,
     AutoSaveDelay,
     Exclude,
+    CursorStyle,
+    CursorBlink,
+    CursorWidth,
+    SmoothCaret,
+    LineHeight,
+    Rulers,
+    FontFamily,
 }
 
 pub enum Kind {
@@ -108,7 +118,7 @@ const fn num(min: f32, max: f32, step: f32, unit: &'static str) -> Kind {
 pub const DEFS: &[Def] = &[
     Def { key: Key::FontSize, id: "editor.font_size", cat: Cat::Editor, label: "Font size", about: "Size of the code text", kind: num(10., 28., 1., "px"), default: 14. },
     Def { key: Key::TabSize, id: "editor.tab_size", cat: Cat::Editor, label: "Tab size", about: "Spaces the Tab key inserts, and how wide a tab character is drawn", kind: num(2., 8., 1., "spaces"), default: 4. },
-    Def { key: Key::LineNumbers, id: "editor.line_numbers", cat: Cat::Editor, label: "Line numbers", about: "Show the number of each line beside the code", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::LineNumbers, id: "editor.line_numbers", cat: Cat::Editor, label: "Line numbers", about: "Number each line beside the code; Relative counts from the cursor's line", kind: Kind::Choice(&["Off", "On", "Relative"]), default: 1. },
     Def { key: Key::CurrentLine, id: "editor.highlight_current_line", cat: Cat::Editor, label: "Highlight current line", about: "Give the line with the cursor a faint background", kind: Kind::Toggle, default: 1. },
     Def { key: Key::Theme, id: "appearance.theme", cat: Cat::Appearance, label: "Theme", about: "The colours of the whole window and the code", kind: Kind::Choice(crate::theme::THEME_NAMES), default: 0. },
     Def { key: Key::Zoom, id: "appearance.zoom", cat: Cat::Appearance, label: "Zoom", about: "Size of the whole window's text and controls (Ctrl + and Ctrl -)", kind: num(70., 200., 10., "%"), default: 100. },
@@ -131,6 +141,13 @@ pub const DEFS: &[Def] = &[
     Def { key: Key::FinalNewline, id: "files.insert_final_newline", cat: Cat::Files, label: "End files with a newline", about: "Add a line break at the end of the file when saving, if it has none", kind: Kind::Toggle, default: 0. },
     Def { key: Key::AutoSaveDelay, id: "files.auto_save_delay", cat: Cat::Files, label: "Auto save after", about: "How long to wait after the last change before Auto save writes the file", kind: num(1., 10., 1., "s"), default: 1. },
     Def { key: Key::Exclude, id: "files.exclude", cat: Cat::Files, label: "Hide files and folders", about: "Names left out of the file tree, Go to file and Search, separated by commas; * matches anything (*.log)", kind: Kind::Text(".git, target, node_modules"), default: 0. },
+    Def { key: Key::CursorStyle, id: "editor.cursor_style", cat: Cat::Editor, label: "Cursor style", about: "The shape of the text cursor", kind: Kind::Choice(&["Line", "Block", "Underline", "Line thin"]), default: 0. },
+    Def { key: Key::CursorBlink, id: "editor.cursor_blinking", cat: Cat::Editor, label: "Cursor blinking", about: "How the cursor pulses: on and off, a soft fade, a slow phase, or not at all", kind: Kind::Choice(&["Blink", "Smooth", "Phase", "Expand", "Solid"]), default: 0. },
+    Def { key: Key::CursorWidth, id: "editor.cursor_width", cat: Cat::Editor, label: "Cursor width", about: "Width of the Line cursor", kind: num(1., 5., 1., "px"), default: 2. },
+    Def { key: Key::SmoothCaret, id: "editor.cursor_smooth_caret_animation", cat: Cat::Editor, label: "Smooth cursor movement", about: "The cursor glides to where it goes, up, down and sideways, instead of jumping", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::LineHeight, id: "editor.line_height", cat: Cat::Editor, label: "Line height", about: "Height of each code line, as a share of the font size", kind: num(120., 220., 5., "%"), default: 155. },
+    Def { key: Key::Rulers, id: "editor.rulers", cat: Cat::Editor, label: "Rulers", about: "Thin vertical lines at these columns, separated by commas (80, 120); empty for none", kind: Kind::Text(""), default: 0. },
+    Def { key: Key::FontFamily, id: "editor.font_family", cat: Cat::Editor, label: "Font family", about: "The font of the code, by its installed name (Cascadia Code, JetBrains Mono, Consolas)", kind: Kind::Text("Cascadia Mono"), default: 0. },
 ];
 
 pub struct Settings {

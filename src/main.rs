@@ -39,7 +39,7 @@ use std::{
 
 use caret::Caret;
 use editor::{Buffer, Pos};
-use gpui::{
+use gpui::{AnimationExt, 
     AnyElement, AnyView, App, AssetSource, Bounds, ClipboardItem, Context, CursorStyle, Div,
     ElementId, ExternalPaths, ElementInputHandler, EntityInputHandler, FocusHandle, Font, FontWeight,
     HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions,
@@ -478,7 +478,7 @@ fn clip_path(text: impl IntoElement) -> Div {
 fn shape(window: &Window, l: &editor::Line) -> ShapedLine {
     let run = TextRun {
         len: l.display.len(),
-        font: font(CODE_FONT),
+        font: font(code_font()),
         color: rgba(CODE).into(),
         background_color: None,
         underline: None,
@@ -1383,6 +1383,9 @@ struct Ki {
     term_drag: Option<(Pixels, f32)>,
     /// The sidebar's width, in design pixels.
     sidebar_w: f32,
+    /// The caret as last drawn (row, x, key) and where its glide starts (row, x).
+    caret_prev: Cell<(usize, f32, u64)>,
+    caret_from: Cell<(usize, f32)>,
     /// Window width (as last rendered), for layouts that change when narrow.
     win_w: f32,
     /// Dragging the sidebar's right edge: (mouse x, width) when it started.
@@ -1699,6 +1702,18 @@ fn workspace_folders(text: &str, dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// How visible the caret is `t` (0..1) into a pulse of each blinking style.
+fn caret_alpha(style: usize, t: f32) -> f32 {
+    let wave = (t * std::f32::consts::TAU).cos(); // 1 at the start, so a moved caret shows at once
+    match style {
+        0 => if t < 0.55 { 1. } else { 0. },
+        1 => 0.5 + 0.5 * wave,
+        2 => ((wave * 2.).clamp(-1., 1.) + 1.) / 2.,
+        3 => if t < 0.6 { 1. } else { 0.25 },
+        _ => 1.,
+    }
+}
+
 /// "12" or "12:4" (one-based) as a zero-based (row, column).
 fn line_target(q: &str) -> Option<(usize, usize)> {
     let mut it = q.trim().splitn(2, [':', ',']);
@@ -1939,6 +1954,8 @@ impl Ki {
             term_loop: false,
             term_drag: None,
             sidebar_w: SIDEBAR_W,
+            caret_prev: Cell::new((0, 0., u64::MAX)),
+            caret_from: Cell::new((0, 0.)),
             win_w: 1400.,
             watcher,
             folders: vec![],
@@ -2992,7 +3009,7 @@ impl Ki {
         .track_scroll(&self.tabs[ti].scroll)
         .flex_1()
         .pt(u(10.))
-        .font_family(CODE_FONT)
+        .font_family(code_font())
         .text_size(u(code_size()))
         .text_color(rgba(CODE))
         .into_any_element()
@@ -5101,7 +5118,7 @@ impl Ki {
                 )
                 .track_scroll(&self.term_scroll)
                 .size_full()
-                .font_family(CODE_FONT)
+                .font_family(code_font())
                 .text_size(u(term_size()));
                 let running = sh.screen.running();
                 let footer = if sh.exited {
@@ -5151,7 +5168,7 @@ impl Ki {
                                 .flex()
                                 .items_center()
                                 .id("term-input")
-                                .font_family(CODE_FONT)
+                                .font_family(code_font())
                                 .text_size(u(term_size()))
                                 .min_h(u(24.))
                                 .cursor(CursorStyle::IBeam)
@@ -5332,7 +5349,7 @@ impl Ki {
                     } else {
                         FontWeight::NORMAL
                     },
-                    ..font(CODE_FONT)
+                    ..font(code_font())
                 },
                 color: rgba(fg).into(),
                 background_color: bg.map(|b| rgba(b).into()),
@@ -9546,6 +9563,56 @@ impl Ki {
             .into_any_element()
     }
 
+    /// The editor caret as the cursor settings ask: its shape, its pulse and its glide.
+    fn caret_el(&self, x: Pixels, row: usize, edits: u64) -> AnyElement {
+        use settings::Key as K;
+        let s = &self.settings;
+        let style = s.get(K::CursorStyle) as usize;
+        let blink = s.get(K::CursorBlink) as usize;
+        let line = u(code_line());
+        let cw = self.cw;
+        let (x, w, top, h) = match style {
+            1 => (x, cw, u(2.), line - u(4.)),
+            2 => (x, cw, line - u(4.), u(2.)),
+            3 => (x - px(0.5), px(1.), u(2.), line - u(4.)),
+            _ => (x - px(1.), px(s.get(K::CursorWidth)), u(2.), line - u(4.)),
+        };
+        let key = ((row as u64) << 40) ^ ((f32::from(x).to_bits() as u64) << 8) ^ edits;
+        let (prow, px0, pkey) = self.caret_prev.get();
+        if pkey != key {
+            let first = pkey == u64::MAX;
+            self.caret_from.set(if first { (row, f32::from(x)) } else { (prow, px0) });
+            self.caret_prev.set((row, f32::from(x), key));
+        }
+        let (frow, fx) = self.caret_from.get();
+        let dx = fx - f32::from(x);
+        let dy = (frow as f32 - row as f32) * f32::from(line);
+        let base = if style == 1 { 0.55 } else { 1. };
+        let bar = div().size_full().bg(rgba(TEXT_STRONG)).opacity(base);
+        let bar: AnyElement = if blink == 4 {
+            bar.into_any_element()
+        } else {
+            bar.with_animation(
+                ElementId::NamedInteger("caret-blink".into(), key),
+                gpui::Animation::new(Duration::from_millis(1100)).repeat(),
+                move |d, t| d.opacity(base * caret_alpha(blink, t)),
+            )
+            .into_any_element()
+        };
+        let shell = div().absolute().top(top).left(x).w(w).h(h).child(bar);
+        // A glide only for short hops; a jump across the file just lands.
+        if !s.on(K::SmoothCaret) || (dx == 0. && dy == 0.) || dy.abs() > f32::from(line) * 40. {
+            return shell.into_any_element();
+        }
+        shell
+            .with_animation(
+                ElementId::NamedInteger("caret-glide".into(), key),
+                gpui::Animation::new(Duration::from_millis(110)).with_easing(gpui::ease_out_quint()),
+                move |d, t| d.left(x + px(dx * (1. - t))).top(top + px(dy * (1. - t))),
+            )
+            .into_any_element()
+    }
+
     /// The code of tab `ti`; only the focused pane has a caret, cards and the find bar.
     fn code_view(&self, ti: usize, cx: &mut Context<Self>) -> AnyElement {
         let tab = &self.tabs[ti];
@@ -9604,6 +9671,12 @@ impl Ki {
                         let diags = this.row_diags(ti, &range);
                         let current_line = this.settings.on(settings::Key::CurrentLine);
                         let numbers = this.settings.on(settings::Key::LineNumbers);
+                        let relative = this.settings.get(settings::Key::LineNumbers) == 2.;
+                        let rulers: Vec<f32> = this.settings.text_of(settings::Key::Rulers)
+                            .split(',')
+                            .filter_map(|v| v.trim().parse::<usize>().ok())
+                            .map(|c| c as f32)
+                            .collect();
                         let gutter_marks = this.settings.on(settings::Key::GitGutter);
                         let marks: Vec<(usize, git::Mark)> = t
                             .path()
@@ -9664,6 +9737,9 @@ impl Ki {
                                     .left(-h - dx)
                                     .flex()
                                     .items_center()
+                                    .children(rulers.iter().map(|&c| {
+                                        div().absolute().top_0().bottom_0().left(cw * c).w(px(1.)).bg(rgba(LINE))
+                                    }))
                                     .children(
                                         sel.map_or(vec![], |r| span(ix, l, r)).into_iter().map(
                                             |r| band(r).top_0().bottom_0().bg(rgba(CODE_SELECT)),
@@ -9836,17 +9912,7 @@ impl Ki {
                                             }),
                                     )
                                     .when(on && focused && !b.readonly, |d| {
-                                        d.child(
-                                            div()
-                                                .absolute()
-                                                .top(u(2.))
-                                                .bottom(u(2.))
-                                                .left(
-                                                    caret(window, l).x(l.dbyte(b.cur.col)) - px(1.),
-                                                )
-                                                .w(px(2.))
-                                                .bg(rgba(TEXT_STRONG)),
-                                        )
+                                        d.child(this.caret_el(caret(window, l).x(l.dbyte(b.cur.col)), ix, b.edits))
                                     })
                                     // the other carets and their selections
                                     .children(
@@ -9997,7 +10063,9 @@ impl Ki {
                                             .justify_end()
                                             .text_color(rgba(if on { TEXT_2 } else { GUTTER }))
                                             .when(numbers && first, |d| {
-                                                d.child((ix + 1).to_string())
+                                                // Relative: the distance from the cursor's line, which keeps its own number.
+                                                let n = if relative && ix != b.cur.row { ix.abs_diff(b.cur.row) } else { ix + 1 };
+                                                d.child(n.to_string())
                                             }),
                                     )
                                     .child(div().relative().flex_1().overflow_hidden().child(
@@ -10044,7 +10112,7 @@ impl Ki {
                 .flex_1()
                 .pt(u(10.))
                 .when(focused, |d| d.mr(self.minimap_w()))
-                .font_family(CODE_FONT)
+                .font_family(code_font())
                 .text_size(u(code_size()))
                 .text_color(rgba(CODE)),
             )
@@ -10680,7 +10748,7 @@ impl Ki {
                 row(ElementId::NamedInteger("frame".into(), i as u64))
                     .when(on, |d| d.bg(rgba(SELECT)))
                     .text_color(rgba(if f.path.is_some() { TEXT } else { TEXT_3 }))
-                    .child(clip(f.name.clone()).flex_1().font_family(CODE_FONT).text_size(u(SMALL_SIZE)))
+                    .child(clip(f.name.clone()).flex_1().font_family(code_font()).text_size(u(SMALL_SIZE)))
                     .child(div().flex_none().text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3)).child(place))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(s) = &mut this.debug {
@@ -10697,7 +10765,7 @@ impl Ki {
             .map(|(i, v)| {
                 row(ElementId::NamedInteger("var".into(), i as u64))
                     .pl(u(10. + 14. * v.depth as f32))
-                    .font_family(CODE_FONT)
+                    .font_family(code_font())
                     .text_size(u(SMALL_SIZE))
                     .child(div().w(u(12.)).flex_none().when(v.reference != 0, |d| {
                         d.child(icon_sized(if v.open { "chevron-down" } else { "chevron-right" }, TEXT_3, 11.))
@@ -10753,7 +10821,7 @@ impl Ki {
                         div()
                             .px(u(10.))
                             .pb(u(8.))
-                            .font_family(CODE_FONT)
+                            .font_family(code_font())
                             .text_size(u(TINY_SIZE))
                             .text_color(rgba(TEXT_2))
                             .children(s.output[out_start..].iter().map(|l| div().child(l.clone()))),
@@ -11265,7 +11333,7 @@ impl Ki {
                                 .py(u(8.))
                                 .rounded(u(R_ROW))
                                 .bg(rgba(OVERLAY))
-                                .font_family(CODE_FONT)
+                                .font_family(code_font())
                                 .text_size(u(SMALL_SIZE))
                                 .text_color(rgba(CODE))
                                 .child(code.trim_end().to_string())
@@ -11293,7 +11361,7 @@ impl Ki {
                     12.,
                 ))
                 .child(div().flex_none().child(n.clone()))
-                .child(clip_path(g.clone()).font_family(CODE_FONT))
+                .child(clip_path(g.clone()).font_family(code_font()))
                 .into_any_element(),
             AgentMsg::Error(e) => div()
                 .flex()
@@ -12361,7 +12429,7 @@ impl Ki {
                                                             StyledText::new(s.name.clone())
                                                                 .with_highlights(hl),
                                                         )
-                                                        .font_family(CODE_FONT),
+                                                        .font_family(code_font()),
                                                     )
                                                     .child(
                                                         clip(format!("{}{file}", s.detail))
@@ -12690,7 +12758,7 @@ impl Render for Ki {
         }
         self.win_w = w;
         let ts = window.text_system();
-        let code_font = ts.resolve_font(&font(CODE_FONT));
+        let code_font = ts.resolve_font(&font(code_font()));
         self.cw = ts
             .advance(code_font, u(code_size()), 'm')
             .map_or(u(8.4), |s| s.width);

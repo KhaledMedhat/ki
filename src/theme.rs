@@ -269,9 +269,31 @@ fn read(a: &AtomicU32, default: f32) -> f32 {
 pub fn code_size() -> f32 {
     read(&CODE_PX, CODE_SIZE)
 }
-/// Line height keeps the default's proportion (22 for 14).
+static LINE_PCT: AtomicU32 = AtomicU32::new(0);
+/// Line height: a percentage of the font size from Settings, else the default's
+/// proportion (22 for 14).
 pub fn code_line() -> f32 {
-    (code_size() * CODE_LINE / CODE_SIZE).round()
+    match LINE_PCT.load(Ordering::Relaxed) {
+        0 => (code_size() * CODE_LINE / CODE_SIZE).round(),
+        pct => (code_size() * pct as f32 / 100.).round().max(code_size() + 2.),
+    }
+}
+pub fn set_line_height(pct: f32) {
+    LINE_PCT.store(pct as u32, Ordering::Relaxed);
+}
+static CODE_FAMILY: std::sync::RwLock<Option<&'static str>> = std::sync::RwLock::new(None);
+/// The code font: the Settings one, else Cascadia Mono.
+pub fn code_font() -> &'static str {
+    CODE_FAMILY.read().ok().and_then(|f| *f).unwrap_or(CODE_FONT)
+}
+pub fn set_code_font(name: &str) {
+    let name = name.trim();
+    let v = (!name.is_empty() && name != CODE_FONT).then(|| &*Box::leak(name.to_string().into_boxed_str()));
+    if let Ok(mut f) = CODE_FAMILY.write()
+        && f.as_deref() != v.as_deref()
+    {
+        *f = v; // ponytail: the old name leaks, a few bytes per change of font
+    }
 }
 pub fn term_size() -> f32 {
     read(&TERM_PX, TERM_SIZE)
@@ -285,7 +307,8 @@ pub fn set_text_sizes(code: f32, term: f32) {
 }
 /// Changes whenever laid-out code widths would.
 pub fn layout_key() -> u32 {
-    zoom() * 1000 + code_size() as u32
+    let font = code_font().bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    (zoom() * 1000 + code_size() as u32) ^ font.wrapping_mul(7919) ^ (LINE_PCT.load(Ordering::Relaxed) << 20)
 }
 /// A design size in pixels at the current zoom.
 pub fn u(v: f32) -> Pixels {

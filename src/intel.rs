@@ -1374,7 +1374,7 @@ impl Ki {
                 .whitespace_normal()
                 .child(
                     div()
-                        .font_family(CODE_FONT)
+                        .font_family(code_font())
                         .text_size(u(SMALL_SIZE))
                         .text_color(rgba(CODE))
                         .child(StyledText::new(label.clone()).with_highlights(hl)),
@@ -1435,7 +1435,7 @@ impl Ki {
                 .border_1()
                 .border_color(rgba(LINE_STRONG))
                 .shadow_md()
-                .font_family(CODE_FONT)
+                .font_family(code_font())
                 .text_size(u(SMALL_SIZE))
                 .children(
                     list.iter()
@@ -1526,7 +1526,7 @@ impl Ki {
             }))
             .children(h.blocks.iter().map(|(code, t)| {
                 div()
-                    .when(*code, |d| d.font_family(CODE_FONT).text_color(rgba(CODE)))
+                    .when(*code, |d| d.font_family(code_font()).text_color(rgba(CODE)))
                     .when(!*code, |d| d.text_color(rgba(TEXT_2)))
                     .children(t.lines().map(|l| div().child(l.to_string())))
             }));

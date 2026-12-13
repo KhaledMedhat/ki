@@ -129,6 +129,15 @@ impl Ki {
                 }
             }
             Key::Zoom => set_zoom(s.get(Key::Zoom) as u32),
+            Key::LineHeight | Key::FontFamily => {
+                crate::theme::set_line_height(s.get(Key::LineHeight));
+                crate::theme::set_code_font(s.text_of(Key::FontFamily));
+                for t in &mut self.tabs {
+                    if let Doc::File { buf, .. } = &mut t.doc {
+                        buf.relayout();
+                    }
+                }
+            }
             Key::Theme | Key::Accent => {
                 set_theme(s.get(Key::Theme) as usize, s.get(Key::Accent) as usize);
                 crate::theme::set_custom(crate::openvsx::palette_for(s.text("appearance.customTheme")));
