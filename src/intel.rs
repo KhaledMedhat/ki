@@ -989,16 +989,20 @@ impl Ki {
         if p.is_empty() {
             return (0..c.items.len()).collect();
         }
-        let mut v: Vec<(u32, usize)> = c
+        let mut v: Vec<(u32, usize, usize)> = c
             .items
             .iter()
             .enumerate()
             // Tag suggestions only by their start, so they never crowd the server's.
             .filter(|(_, it)| it.detail != EMMET || it.filter.starts_with(&p))
-            .filter_map(|(i, it)| fuzzy::score(&p, &it.filter).map(|(s, _)| (s, i)))
+            // Equal scores keep the server's order; tags go shortest first (div before dialog).
+            .filter_map(|(i, it)| {
+                let short = if it.detail == EMMET { it.filter.len() } else { 0 };
+                fuzzy::score(&p, &it.filter).map(|(s, _)| (s, short, i))
+            })
             .collect();
         v.sort();
-        v.into_iter().map(|x| x.1).collect()
+        v.into_iter().map(|x| x.2).collect()
     }
 
     /// Keys for an open completion list. False: not ours.

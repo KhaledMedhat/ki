@@ -226,7 +226,7 @@ impl Ki {
                 .count()
         };
         // The list of categories folds away when the page is narrow (search still finds everything).
-        let wide = self.column_w() >= 720.;
+        let wide = self.column_w() >= 960.;
         let nav = div()
             .w(u(220.))
             .flex_none()

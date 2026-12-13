@@ -1081,7 +1081,7 @@ struct AgentUi {
     input: String,
     pick: Option<AgentPick>,
     /// When a click outside last shut the menu, so the chip's own click doesn't reopen it.
-    pick_shut: Option<Instant>,
+    pick_shut: Option<(AgentPick, Instant)>,
     /// Pictures waiting to go with the next message.
     attach: Vec<PathBuf>,
 }
@@ -7099,6 +7099,14 @@ impl Ki {
                                             .into_any_element(),
                                         None => chevron.into_any_element(),
                                     }
+                                } else if openvsx::folder_icon("", false).is_some() {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(u(2.))
+                                        .child(div().w(u(14.)).flex_none())
+                                        .child(file_mark(&e.name, TEXT_3))
+                                        .into_any_element()
                                 } else {
                                     file_mark(&e.name, TEXT_3)
                                 };
@@ -7564,6 +7572,7 @@ impl Ki {
             .when(!self.show_sidebar, |d| {
                 d.child(self.menu_button(cx)).child(
                     bar_button("show-sidebar", "panel-left")
+                        .mr(u(10.)) // breathing room before the breadcrumbs
                         .tooltip(tip("Show sidebar", self.keys(Cmd::ToggleSidebar)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_sidebar = true;
@@ -7931,6 +7940,32 @@ impl Ki {
                                 .text_size(u(TINY_SIZE))
                                 .text_color(rgba(TEXT_3)),
                         )
+                        .when(letter != 'D', |d| {
+                            d.child(
+                                div()
+                                    .id(ElementId::NamedInteger(
+                                        if is_staged { "open-s" } else { "open-c" }.into(),
+                                        i as u64,
+                                    ))
+                                    .size(u(22.))
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(u(6.))
+                                    .invisible()
+                                    .group_hover("git-row", |s| s.visible())
+                                    .hover(|s| s.bg(rgba(SELECT)))
+                                    .tooltip(tip("Open file", None))
+                                    .child(icon_sized("file", TEXT_2, 14.))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open(full.clone());
+                                        this.field = None;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .child(
                             div()
                                 .id(ElementId::NamedInteger(
@@ -7972,32 +8007,6 @@ impl Ki {
                                 .text_color(rgba(colour))
                                 .child(letter.to_string()),
                         )
-                        .when(letter != 'D', |d| {
-                            d.child(
-                                div()
-                                    .id(ElementId::NamedInteger(
-                                        if is_staged { "open-s" } else { "open-c" }.into(),
-                                        i as u64,
-                                    ))
-                                    .size(u(22.))
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(u(6.))
-                                    .invisible()
-                                    .group_hover("git-row", |s| s.visible())
-                                    .hover(|s| s.bg(rgba(SELECT)))
-                                    .tooltip(tip("Open file", None))
-                                    .child(icon_sized("file", TEXT_2, 14.))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.open(full.clone());
-                                        this.field = None;
-                                        cx.notify();
-                                    })),
-                            )
-                        })
                         .on_click({
                             let rel = c.path.clone();
                             cx.listener(move |this, _, _, cx| {
@@ -8766,6 +8775,7 @@ impl Ki {
         div()
             .id(("ext", k))
             .group("ext")
+            .relative()
             .flex_none()
             .h(u(64.))
             .pl(u(10.))
@@ -8812,11 +8822,15 @@ impl Ki {
                         .px(u(10.))
                         .text_size(u(TINY_SIZE))
                         .when(!primary, |d| {
-                            d.cursor_pointer()
+                            d.absolute()
+                                .right(u(12.))
+                                .top(u(20.))
+                                .cursor_pointer()
                                 .border_1()
                                 .border_color(rgba(LINE))
+                                .bg(rgba(CANVAS))
                                 .text_color(rgba(TEXT_2))
-                                .hover(|s| s.bg(rgba(HOVER)).text_color(rgba(TEXT)))
+                                .hover(|s| s.bg(rgba(RAISED)).text_color(rgba(TEXT)))
                         })
                         // Quiet actions wait for the pointer, so the list reads as names, not buttons.
                         .when(!primary && !open, |d| d.invisible().group_hover("ext", |s| s.visible()))
@@ -11545,8 +11559,8 @@ impl Ki {
                 .text_size(u(SMALL_SIZE))
                 .whitespace_normal()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.agent.pick_shut = this.agent.pick.map(|p| (p, Instant::now()));
                     this.agent.pick = None;
-                    this.agent.pick_shut = Some(Instant::now());
                     cx.notify();
                 }))
                 .children(items.into_iter().enumerate().map(|(i, (label, detail, chosen, act))| {
@@ -11603,7 +11617,7 @@ impl Ki {
 
     /// Opens or shuts an agent chip's menu.
     fn agent_toggle(&mut self, pick: AgentPick) {
-        let just_shut = self.agent.pick_shut.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+        let just_shut = self.agent.pick_shut.is_some_and(|(p, t)| p == pick && t.elapsed() < Duration::from_millis(250));
         self.agent.pick = (self.agent.pick != Some(pick) && !just_shut).then_some(pick);
         self.agent.pick_shut = None;
     }
