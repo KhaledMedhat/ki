@@ -81,9 +81,38 @@ pub fn dev_servers() -> Vec<u16> {
         .collect()
 }
 
+/// The KI window, as the web view's parent. Taken during a frame and used after it:
+/// making a web view runs the message loop, which must not happen inside a GPUI update.
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Clone, Copy)]
+pub struct Handle(wry::raw_window_handle::RawWindowHandle);
+
+#[cfg(any(windows, target_os = "macos"))]
+pub fn handle(w: &gpui::Window) -> Option<Handle> {
+    use wry::raw_window_handle::HasWindowHandle;
+    HasWindowHandle::window_handle(w).ok().map(|h| Handle(h.as_raw()))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl wry::raw_window_handle::HasWindowHandle for Handle {
+    fn window_handle(&self) -> Result<wry::raw_window_handle::WindowHandle<'_>, wry::raw_window_handle::HandleError> {
+        // SAFETY: the KI window outlives its pages (they are dropped with its tabs).
+        Ok(unsafe { wry::raw_window_handle::WindowHandle::borrow_raw(self.0) })
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[derive(Clone, Copy)]
+pub struct Handle;
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn handle(_: &gpui::Window) -> Option<Handle> {
+    Some(Handle)
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 impl Page {
-    pub fn new(window: &gpui::Window, url: &str) -> Result<Page, String> {
+    pub fn new(window: &Handle, url: &str) -> Result<Page, String> {
         let state = Rc::new(RefCell::new(State { url: url.into(), loading: true, ..State::default() }));
         let (s1, s2, s3) = (state.clone(), state.clone(), state.clone());
         let mut ctx = wry::WebContext::new(Some(crate::settings::config_dir().join("browser")));
@@ -161,7 +190,7 @@ impl Page {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 impl Page {
-    pub fn new(_: &gpui::Window, _: &str) -> Result<Page, String> {
+    pub fn new(_: &Handle, _: &str) -> Result<Page, String> {
         Err("This system has no built-in web view; open the page in your browser".into())
     }
     pub fn place(&self, _: gpui::Bounds<gpui::Pixels>) {}

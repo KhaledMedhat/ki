@@ -1493,6 +1493,8 @@ struct Ki {
     /// Browser tabs' pages by tab id (or why one could not be made).
     webs: HashMap<u32, Result<Rc<web::Page>, String>>,
     web_next: u32,
+    /// Pages being made (see `web_sync`).
+    web_making: Vec<u32>,
     /// The address bar's text.
     web_url: String,
     /// Dev servers found when the start page opened.
@@ -2091,6 +2093,7 @@ impl Ki {
             account_menu: false,
             webs: HashMap::new(),
             web_next: 0,
+            web_making: vec![],
             web_url: String::new(),
             web_ports: vec![],
             dock_menu: false,
@@ -3179,6 +3182,7 @@ impl Ki {
                         };
                         div()
                             .id(i)
+                            .w_full()
                             .h(u(code_line()))
                             .flex()
                             .whitespace_nowrap()
@@ -9452,7 +9456,7 @@ impl Ki {
             .cursor_pointer()
             .hover(|s| s.bg(rgba(ACCENT_HOVER)))
             .when(here, |d| d.bg(rgba(SELECT)))
-            .child(icon_sized(ic, color, ICON_SM))
+            .child(div().id(("repo-state", i)).flex_none().child(icon_sized(ic, color, ICON_SM)).tooltip(tip(hint, None)))
             .child(
                 div()
                     .flex_1()
@@ -9482,7 +9486,6 @@ impl Ki {
                         cx.open_url(&url);
                     })),
             )
-            .tooltip(tip(hint, None))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.repo_open(i, window, cx);
                 cx.notify();
@@ -9720,8 +9723,26 @@ impl Ki {
         };
         let _ = a;
         let head = |title: &str, n: usize, new: Option<(&'static str, &'static str)>, cx: &mut Context<Self>| {
-            section_head(title.to_string())
-                .child(div().text_size(u(TINY_SIZE)).font_weight(FontWeight::NORMAL).text_color(rgba(TEXT_3)).child(n.to_string()))
+            // The count sits beside its title; the + (if any) at the row's end.
+            div()
+                .h(u(32.))
+                .mt(u(8.))
+                .px(u(10.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(u(6.))
+                        .text_size(u(SMALL_SIZE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgba(TEXT_2))
+                        .child(title.to_string())
+                        .child(div().text_size(u(TINY_SIZE)).font_weight(FontWeight::NORMAL).text_color(rgba(TEXT_3)).child(n.to_string())),
+                )
                 .when_some(new, |d, (what, tipt)| {
                     d.child(
                         icon_button(SharedString::from(format!("gh-new-{what}")), "plus")
@@ -10073,26 +10094,42 @@ impl Ki {
 
     /// Makes the pages of shown browser tabs, drops closed ones, and shows only those in
     /// view with nothing open over them (a web view draws over everything in its box).
-    fn web_sync(&mut self, window: &Window) {
-        let shown: Vec<u32> = self
-            .pane_tabs()
+    fn web_sync(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Not split: no panes, just the active tab.
+        let in_view = if self.panes.is_empty() { self.active.into_iter().collect() } else { self.pane_tabs() };
+        let shown: Vec<u32> = in_view
             .into_iter()
             .filter_map(|t| match self.tabs.get(t).map(|t| &t.doc) {
                 Some(Doc::Web { id, url }) if !url.is_empty() => Some(*id),
                 _ => None,
             })
             .collect();
-        for t in &self.tabs {
-            if let Doc::Web { id, url } = &t.doc
-                && shown.contains(id)
-                && !self.webs.contains_key(id)
-            {
-                self.webs.insert(*id, web::Page::new(window, url).map(Rc::new));
+        let make: Vec<(u32, String)> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.doc {
+                Doc::Web { id, url } if shown.contains(id) && !self.webs.contains_key(id) && !self.web_making.contains(id) => Some((*id, url.clone())),
+                _ => None,
+            })
+            .collect();
+        if let Some(h) = web::handle(window) {
+            for (id, url) in make {
+                self.web_making.push(id);
+                // Made in a task, outside this update: making one runs the message loop.
+                cx.spawn(async move |this, cx| {
+                    let page = web::Page::new(&h, &url).map(Rc::new);
+                    let _ = this.update(cx, |this, cx| {
+                        this.web_making.retain(|&i| i != id);
+                        this.webs.insert(id, page);
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
         }
         let live: Vec<u32> = self.tabs.iter().filter_map(|t| if let Doc::Web { id, .. } = t.doc { Some(id) } else { None }).collect();
         self.webs.retain(|id, _| live.contains(id));
-        let over = self.popover != Popover::None || self.ctx_menu.is_some() || self.account_menu || self.dock_menu || self.notice.is_some();
+        let over = self.popover != Popover::None || self.ctx_menu.is_some() || self.account_menu || self.dock_menu;
         for (id, p) in &self.webs {
             if let Ok(p) = p {
                 p.show(!over && shown.contains(id));
@@ -13998,7 +14035,7 @@ impl Render for Ki {
             self.hub_want = false;
             self.hub_refresh(cx);
         }
-        self.web_sync(window);
+        self.web_sync(window, cx);
         let w = f32::from(window.viewport_size().width);
         if w < self.win_w {
             // Shrinking: give the editor room first by folding the agent panel, then the sidebar.
