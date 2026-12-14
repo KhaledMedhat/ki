@@ -99,7 +99,7 @@ pub fn ssh_host(p: &Path) -> Option<String> {
 pub fn label(root: &Path) -> Option<String> {
     wsl_distro(root)
         .map(|d| format!("WSL: {d}"))
-        .or_else(|| ssh_host(root).map(|h| format!("SSH: {h}")))
+        .or_else(|| ssh_host(root).map(|h| format!("SSH: {}", h.replace('!', ":"))))
 }
 
 /// `Host` names in an ssh config, wildcards left out.
