@@ -80,6 +80,9 @@ pub(crate) struct ExtHostUi {
     pub(crate) custom_seen: HashSet<PathBuf>,
     /// Editors the extensions registered: view type → (text-based, the extension, options).
     custom_providers: HashMap<String, (bool, Value, Value)>,
+    /// Extensions' output channels (`createOutputChannel`): id → the log file the host
+    /// writes. Revealing one opens it as a read-only tab.
+    outputs: HashMap<String, PathBuf>,
     /// The readme on the open extension's page (Extensions): its id and page.
     readme: Option<Readme>,
 }
@@ -244,6 +247,9 @@ struct Provider {
     selector: Value,
     /// Characters that open completion (".", "<").
     triggers: Vec<String>,
+    /// A formatter's extension id and name, for choosing between formatters.
+    ext: String,
+    label: String,
 }
 
 enum Pending {
@@ -655,6 +661,27 @@ impl Ki {
                 }
                 changed = true;
             }
+            ("MainThreadOutputService", "$register") => {
+                let id = format!("ki.output.{}", x.outputs.len() + 1);
+                if let Some(p) = args.get(1).and_then(path_of) {
+                    x.outputs.insert(id.clone(), p);
+                }
+                answer = Some(json!(id));
+            }
+            ("MainThreadOutputService", "$reveal") => {
+                if let Some(p) = x.outputs.get(&s(0)).cloned() {
+                    self.open(p.clone());
+                    let text = std::fs::read_to_string(&p).unwrap_or_default().replace("\r\n", "\n");
+                    if let Some(b) = self.buf_mut() {
+                        if b.text_lf() != text {
+                            b.set_text(&text);
+                            b.mark_saved();
+                        }
+                        b.readonly = true;
+                    }
+                    changed = true;
+                }
+            }
             ("MainThreadDocuments", "$tryOpenDocument") => {
                 // The file goes to the host without a tab, as VS Code opens it without an editor.
                 let p = args.first().and_then(path_of);
@@ -751,11 +778,23 @@ impl Ki {
                         .collect(),
                     _ => vec![],
                 };
+                // A formatter also names its extension (an ExtensionIdentifier) and itself.
+                let (ext, label) = match feature {
+                    Feature::Format => {
+                        let id = args.get(2).map(|v| v.as_str().or(v["value"].as_str()).unwrap_or("").to_string()).unwrap_or_default();
+                        let label = args.get(3).and_then(Value::as_str).filter(|l| !l.is_empty()).map(String::from);
+                        let label = label.or_else(|| x.exts.iter().find(|e| e.id().eq_ignore_ascii_case(&id)).and_then(|e| e.manifest["displayName"].as_str().map(String::from))).unwrap_or_else(|| id.clone());
+                        (id, label)
+                    }
+                    _ => Default::default(),
+                };
                 x.providers.push(Provider {
                     handle: args.first().and_then(Value::as_u64).unwrap_or(0),
                     feature,
                     selector: args.get(1).cloned().unwrap_or(Value::Null),
                     triggers,
+                    ext,
+                    label,
                 });
             }
             ("MainThreadLanguageFeatures", "$unregister") => {
@@ -2675,12 +2714,28 @@ impl Ki {
         )
     }
 
-    /// Formats the active file `path` with the first extension that formats it.
-    pub(crate) fn ext_format(&mut self, path: &Path, at: u64, save: bool) -> bool {
+    /// The extension formatters for `path`: (extension id, name).
+    pub(crate) fn ext_formatters(&self, path: &Path) -> Vec<(String, String)> {
+        let handles = self.ext_providers(Feature::Format, path);
+        let mut out: Vec<(String, String)> = vec![];
+        for p in self.exthost.providers.iter().filter(|p| p.feature == Feature::Format && handles.contains(&p.handle)) {
+            if !out.iter().any(|(id, _)| *id == p.ext) {
+                out.push((p.ext.clone(), p.label.clone()));
+            }
+        }
+        out
+    }
+
+    /// Formats the active file `path` with the first extension that formats it, or with
+    /// extension `only`.
+    pub(crate) fn ext_format(&mut self, path: &Path, at: u64, save: bool, only: Option<&str>) -> bool {
         if self.active_tab().and_then(Tab::path) != Some(path) {
             return false;
         }
-        let Some(&handle) = self.ext_providers(Feature::Format, path).first() else {
+        let handles = self.ext_providers(Feature::Format, path);
+        let Some(handle) = handles.into_iter().find(|h| {
+            only.is_none_or(|id| self.exthost.providers.iter().any(|p| p.handle == *h && p.ext.eq_ignore_ascii_case(id)))
+        }) else {
             return false;
         };
         self.exthost_sync();

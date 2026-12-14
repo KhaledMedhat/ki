@@ -5265,6 +5265,14 @@ impl Ki {
         self.popover = Popover::Pick { what, query: String::new(), sel: 0, items };
     }
 
+    /// The status bar's language menu (`language_menu`) as a picker.
+    fn open_language_menu(&mut self) {
+        let rows: Vec<(String, String)> = self.language_menu().into_iter().map(|(l, d, _)| (l, d)).collect();
+        if !rows.is_empty() {
+            self.open_pick(remote::Pick::Language, rows);
+        }
+    }
+
     /// Connects to an SSH host the user typed (`user@host`, `user@host:port`) or picked from
     /// ~/.ssh/config: with a key straight in, else after asking for its password.
     fn ssh_connect(&mut self, input: String, cx: &mut Context<Self>) {
@@ -5500,6 +5508,11 @@ impl Ki {
                 }
             }
             remote::Pick::SshPassword => self.ssh_login(choice, cx),
+            remote::Pick::Language => {
+                if let Some((_, _, act)) = self.language_menu().into_iter().find(|r| r.0 == choice) {
+                    self.language_act(act, cx);
+                }
+            }
             remote::Pick::ExtPick | remote::Pick::ExtInput => self.ext_pick_done(Some(choice)),
             remote::Pick::OpenWith => self.ext_reopen(&choice),
             remote::Pick::Codespace => {
@@ -13679,7 +13692,21 @@ impl Ki {
             .children(self.exthost.items.iter().enumerate().filter(|(_, it)| !it.left).map(|(i, it)| self.ext_status_item(i, it, cx)).collect::<Vec<_>>())
             .map(|d| {
                 let (errors, warnings, busy) = self.intel_status();
-                d.when_some(busy, |d, b| d.child(clip(b)))
+                d.when_some(busy, |d, b| {
+                    d.child(
+                        item()
+                            .id("status-server")
+                            .min_w_0()
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgba(TEXT)))
+                            .tooltip(tip("Formatter and language server", None))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_language_menu();
+                                cx.notify();
+                            }))
+                            .child(clip(b)),
+                    )
+                })
                     .when(errors + warnings > 0, |d| {
                         d.child(
                             item()
@@ -13709,11 +13736,33 @@ impl Ki {
             .when_some(
                 self.active_tab().and_then(|t| Some((t.path()?, t.buf()?))),
                 |d, (path, b)| {
-                    d.child(format!("Ln {}, Col {}", b.cur.row + 1, b.cur.col + 1))
-                        .child(format!("{} lines", b.lines.len()))
-                        .when(b.readonly, |d| d.child("Read only"))
-                        .child("UTF-8")
-                        .child(language(path))
+                    d.child(
+                        item()
+                            .id("status-line")
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgba(TEXT)))
+                            .tooltip(tip("Go to line", self.keys(Cmd::GoToLine)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.run(Cmd::GoToLine, window, cx);
+                                cx.notify();
+                            }))
+                            .child(format!("Ln {}, Col {}", b.cur.row + 1, b.cur.col + 1)),
+                    )
+                    .child(format!("{} lines", b.lines.len()))
+                    .when(b.readonly, |d| d.child("Read only"))
+                    .child("UTF-8")
+                    .child(
+                        item()
+                            .id("status-language")
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgba(TEXT)))
+                            .tooltip(tip("Formatter and language server", None))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_language_menu();
+                                cx.notify();
+                            }))
+                            .child(language(path)),
+                    )
                 },
             )
     }

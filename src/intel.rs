@@ -10,6 +10,14 @@ use serde_json::{Value, json};
 use super::*;
 use ext_ui::Feature;
 
+/// What a row of the status bar's language menu does.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum LangAct {
+    /// Format the language with an extension (its id), "server" or "none".
+    Formatter(String),
+    Restart(&'static str),
+}
+
 enum Wait {
     Hover(Pos),
     Definition,
@@ -507,6 +515,74 @@ impl Ki {
         rel.replace('\\', "/")
     }
 
+    /// The formatter picked for `path`'s language in the status bar's language menu
+    /// (`ki.formatter` in the user's settings): an extension's id, "server" or "none".
+    /// None until one is picked: then a formatter extension goes first.
+    pub(crate) fn formatter_choice(&self, path: &Path) -> Option<String> {
+        self.settings.others().0.get("ki.formatter")?.get(language(path))?.as_str().map(String::from)
+    }
+
+    pub(crate) fn set_formatter(&mut self, path: &Path, v: &str) {
+        let mut m = self.settings.others().0.get("ki.formatter").and_then(Value::as_object).cloned().unwrap_or_default();
+        m.insert(language(path).into(), Value::from(v));
+        self.settings.set_other("ki.formatter", Some(Value::Object(m)));
+        if let Err(e) = self.settings.save() {
+            self.status = Some(format!("Could not save the formatter: {e}").into());
+        }
+    }
+
+    /// The status bar's language menu for the open file: which formatter formats it
+    /// (each extension formatter, the language server, or none) and restarting its server.
+    /// Rows are (label, what it does).
+    pub(crate) fn language_menu(&self) -> Vec<(String, String, LangAct)> {
+        let Some(path) = self.active_tab().and_then(Tab::path) else { return vec![] };
+        let lang = language(path);
+        let choice = self.formatter_choice(path);
+        let exts = self.ext_formatters(path);
+        let server = server_name(path);
+        // What formats it now, with nothing picked: the first extension, else the server.
+        let now = choice.clone().or_else(|| exts.first().map(|e| e.0.clone())).or(server.map(|_| "server".into()));
+        let tag = |k: &str, what: &str| if now.as_deref() == Some(k) { format!("{what} · in use") } else { what.to_string() };
+        let mut rows = vec![];
+        for (id, name) in &exts {
+            rows.push((format!("Format {lang} with {name}"), tag(id, "Extension"), LangAct::Formatter(id.clone())));
+        }
+        if let Some(s) = server {
+            rows.push((format!("Format {lang} with the {s} language server"), tag("server", "Built in"), LangAct::Formatter("server".into())));
+        }
+        rows.push((format!("Don't format {lang} files"), tag("none", "Format document does nothing"), LangAct::Formatter("none".into())));
+        if let Some(s) = server {
+            let state = match self.intel.servers.get(s) {
+                Some(State::On(_)) => "Running",
+                Some(State::Off(_)) => "Stopped",
+                Some(State::Getting(..)) => "Starting",
+                None => "Not started",
+            };
+            rows.push((format!("Restart the {s} language server"), state.into(), LangAct::Restart(s)));
+        }
+        rows
+    }
+
+    /// Does what a language menu row says.
+    pub(crate) fn language_act(&mut self, act: LangAct, cx: &mut Context<Self>) {
+        match act {
+            LangAct::Formatter(v) => {
+                if let Some(path) = self.active_tab().and_then(Tab::path).map(Path::to_path_buf) {
+                    self.set_formatter(&path, &v);
+                    self.status = Some(match v.as_str() {
+                        "none" => format!("{} files won't be formatted", language(&path)),
+                        _ => format!("{} files are formatted with your pick (Shift Alt F)", language(&path)),
+                    }.into());
+                }
+            }
+            LangAct::Restart(s) => {
+                self.stop_server(s);
+                self.ensure_lsp(cx);
+                self.status = Some(format!("Restarting {s}…").into());
+            }
+        }
+    }
+
     /// Asks `path`'s server to format it. False when no server runs for it.
     pub(crate) fn format_file(&mut self, path: &Path, save: bool) -> bool {
         let Some(at) = self
@@ -520,9 +596,19 @@ impl Ki {
         };
         let tab = self.settings.get(settings::Key::TabSize) as u64;
         self.lsp_sync();
-        // A formatter extension (Prettier) was installed for this: it goes first.
-        if self.ext_format(path, at, save) {
-            return true;
+        match self.formatter_choice(path).as_deref() {
+            Some("none") => {
+                if !save {
+                    self.status = Some(format!("Formatting is off for {} files (click the language in the status bar)", language(path)).into());
+                }
+                return true;
+            }
+            Some("server") => {}
+            // The chosen extension, if it still formats this.
+            Some(id) if self.ext_format(path, at, save, Some(id)) => return true,
+            // A formatter extension (Prettier) was installed for this: it goes first.
+            _ if self.ext_format(path, at, save, None) => return true,
+            _ => {}
         }
         let Some(r) = self.running(path) else {
             return false;

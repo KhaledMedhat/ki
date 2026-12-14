@@ -19,6 +19,8 @@ pub enum Pick {
     ExtInput,
     /// Reopen editor with: KI's text editor or an extension's.
     OpenWith,
+    /// The status bar's language menu: formatter, language server.
+    Language,
 }
 
 impl Pick {
@@ -32,6 +34,7 @@ impl Pick {
             Pick::ExtPick => "Pick one",
             Pick::ExtInput => "Type a value, then press Enter",
             Pick::OpenWith => "Reopen the file with",
+            Pick::Language => "Formatter and language server",
         }
     }
 
