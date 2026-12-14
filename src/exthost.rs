@@ -899,13 +899,21 @@ pub enum Place {
     Wsl(String),
     /// `user@host`, with `!port` as SSHFS-Win writes it.
     Ssh(String),
+    /// The folder's dev container (the folder stays here, bind-mounted there).
+    Container(crate::remote::Container),
 }
 
 impl Place {
     pub fn of(root: &Path) -> Option<Place> {
-        crate::remote::wsl_distro(root)
-            .map(Place::Wsl)
+        crate::remote::container_of(root)
+            .map(Place::Container)
+            .or_else(|| crate::remote::wsl_distro(root).map(Place::Wsl))
             .or_else(|| crate::remote::ssh_host(root).map(Place::Ssh))
+    }
+
+    /// The extensions are copied there (WSL reaches them where they are).
+    fn copies_exts(&self) -> bool {
+        !matches!(self, Place::Wsl(_))
     }
 }
 
@@ -937,6 +945,17 @@ impl Remote {
                 let base = if s.to_lowercase().starts_with(r"\\wsl$") { r"\\wsl$" } else { r"\\wsl.localhost" };
                 maps.push((format!(r"{base}\{d}"), String::new()));
             }
+            Place::Container(c) => {
+                maps.push((s.to_string(), c.folder.clone()));
+                maps.push((
+                    crate::settings::config_dir().join("themes").to_string_lossy().into_owned(),
+                    format!("{home}/.ki/extensions"),
+                ));
+                maps.push((
+                    crate::settings::data_dir().join("exthost").to_string_lossy().into_owned(),
+                    format!("{home}/.ki/data"),
+                ));
+            }
             Place::Ssh(h) => {
                 // \\sshfs\h and \\sshfs.k\h are the home folder, \\sshfs.r\h and \\sshfs.kr\h the root.
                 let kind = s.trim_start_matches('\\').split('\\').next().unwrap_or("sshfs").to_lowercase();
@@ -962,6 +981,7 @@ impl Remote {
         match &self.place {
             Place::Wsl(d) => format!("wsl+{d}"),
             Place::Ssh(h) => format!("ssh-remote+{h}"),
+            Place::Container(c) => format!("dev-container+{}", c.id),
         }
     }
 
@@ -1016,16 +1036,17 @@ impl Remote {
                 c
             }
             Place::Ssh(h) => {
-                let mut c = Command::new("ssh");
-                c.args(["-T", "-o", "BatchMode=yes"]);
-                let host = match h.split_once('!') {
-                    Some((h, port)) => {
-                        c.args(["-p", port]);
-                        h
-                    }
-                    None => h.as_str(),
-                };
-                c.arg(host).arg(format!("sh -c {}", sh_quote(script)));
+                let mut c = crate::remote::ssh(h);
+                c.arg(format!("sh -c {}", sh_quote(script)));
+                c
+            }
+            Place::Container(k) => {
+                let mut c = Command::new("docker");
+                c.args(["exec", "-i"]);
+                if !k.user.is_empty() {
+                    c.args(["-u", &k.user]);
+                }
+                c.args(["-w", &k.folder, &k.id, "sh", "-c", script]);
                 c
             }
         };
@@ -1079,7 +1100,7 @@ for f in "$HOME"/.ki/extensions/*/.ki-ok; do [ -f "$f" ] && echo "have $(cat "$f
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("could not set up the extension host on {}: {}", r.authority(), err.trim()));
     }
-    if matches!(r.place, Place::Ssh(_)) {
+    if r.place.copies_exts() {
         let have: Vec<&str> = lines.filter_map(|l| l.strip_prefix("have ")).collect();
         copy_exts(&r, exts, &have)?;
     }
@@ -1094,7 +1115,11 @@ pub fn ensure_remote(root: &Path) -> Result<Option<Remote>, String> {
         *REMOTE.write().unwrap() = None;
         return Ok(None);
     };
-    if let Some(r) = REMOTE.read().unwrap().as_ref().filter(|r| r.root == root) {
+    // A codespace answers only while gh forwards it (also after KI restarts).
+    if let Some(c) = crate::remote::codespace_of(root) {
+        crate::remote::codespace_forward(&c)?;
+    }
+    if let Some(r) = REMOTE.read().unwrap().as_ref().filter(|r| r.root == root && r.place == place) {
         return Ok(Some(r.clone()));
     }
     let probe = Remote::new(root, place.clone(), "");

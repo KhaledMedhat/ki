@@ -1435,6 +1435,9 @@ struct Ki {
     tree_scroll: UniformListScrollHandle,
     /// Started without a folder: the start page shows, `root` is only home.
     no_folder: bool,
+    /// The SSH host (`user@host!port`) waiting for its password, and whether to keep a
+    /// typed host in ~/.ssh/config once in.
+    ssh_ask: Option<(String, bool)>,
     /// The Open editors list is unfolded.
     open_eds: bool,
     /// The project's own logo (shown instead of KI's), if it has one.
@@ -2052,6 +2055,7 @@ impl Ki {
             entries: if no_folder { vec![] } else { read_dir_sorted(&root, 0) },
             branch: if no_folder { None } else { git_branch(&root) },
             no_folder,
+            ssh_ask: None,
             root,
             files: vec![],
             tabs: vec![],
@@ -4090,13 +4094,20 @@ impl Ki {
                 .detach();
             }
             Cmd::RemoteContainer => {
-                if remote::devcontainer(&self.root).is_none() {
+                if remote::container_of(&self.root).is_some() {
+                    // In the container already: the same command reopens it here.
+                    self.guard_unsaved(None, window, cx, |this, _, _| {
+                        remote::set_container(None);
+                        let root = this.root.clone();
+                        this.set_root(root);
+                        this.status = Some("Reopened the folder on this computer".into());
+                    });
+                } else if remote::devcontainer(&self.root).is_none() {
                     self.status = Some("This project has no .devcontainer/devcontainer.json".into());
                 } else if !remote::has_cli("devcontainer") {
-                    self.status = Some("Needs the Dev Containers CLI and Docker: npm install -g @devcontainers/cli".into());
+                    self.status = Some("Needs Docker and the Dev Containers CLI: npm install -g @devcontainers/cli".into());
                 } else {
-                    self.term_new(cx);
-                    self.term_run("devcontainer up --workspace-folder . ; devcontainer exec --workspace-folder . bash", cx);
+                    self.guard_unsaved(None, window, cx, |this, _, cx| this.container_open(cx));
                 }
             }
             Cmd::About => {
@@ -5254,6 +5265,160 @@ impl Ki {
         self.popover = Popover::Pick { what, query: String::new(), sel: 0, items };
     }
 
+    /// Connects to an SSH host the user typed (`user@host`, `user@host:port`) or picked from
+    /// ~/.ssh/config: with a key straight in, else after asking for its password.
+    fn ssh_connect(&mut self, input: String, cx: &mut Context<Self>) {
+        let typed = input.contains('@') && !remote::ssh_hosts().contains(&input);
+        self.status = Some(format!("Connecting to {input}…").into());
+        let task = cx.background_executor().spawn(async move {
+            let h = remote::ssh_target(&input)?;
+            let login = remote::ssh_try(&h);
+            Ok::<_, String>((h, login))
+        });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match r {
+                    Ok((h, remote::Login::Ok)) => this.ssh_open(h, typed, cx),
+                    Ok((h, remote::Login::Password)) => this.ssh_ask_password(h, typed, None),
+                    Ok((_, remote::Login::Failed(e))) | Err(e) => this.status = Some(e.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the password box for `h`.
+    fn ssh_ask_password(&mut self, h: String, save: bool, why: Option<String>) {
+        self.status = why.map(Into::into);
+        self.ssh_ask = Some((h, save));
+        self.open_pick(remote::Pick::SshPassword, vec![]);
+    }
+
+    /// The extension host or a language server couldn't log in to the folder's SSH host
+    /// (after a restart KI no longer has its password): ask for it.
+    fn ssh_login_failed(&mut self, err: &str) {
+        if !err.contains("Permission denied") || self.ssh_ask.is_some() || !matches!(self.popover, Popover::None) {
+            return;
+        }
+        if let Some(h) = remote::ssh_host(&self.root) {
+            self.ssh_ask_password(h, false, Some("Log in again to run extensions and language servers on this host".into()));
+        }
+    }
+
+    /// Tries the typed password; a wrong one asks again.
+    fn ssh_login(&mut self, pw: String, cx: &mut Context<Self>) {
+        let Some((h, save)) = self.ssh_ask.take() else { return };
+        remote::set_password(&h, Some(pw));
+        self.status = Some(format!("Logging in to {}…", h.replace('!', ":")).into());
+        let host = h.clone();
+        let task = cx.background_executor().spawn(async move { remote::ssh_try(&host) });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match r {
+                    remote::Login::Ok => this.ssh_open(h, save, cx),
+                    remote::Login::Password => {
+                        remote::set_password(&h, None);
+                        this.ssh_ask_password(h, save, Some("Wrong password, try again".into()));
+                    }
+                    remote::Login::Failed(e) => {
+                        remote::set_password(&h, None);
+                        this.status = Some(e.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Reopens the folder in its dev container: Docker builds and starts it, then the
+    /// extension host, the language servers and a terminal run inside; the files stay these.
+    fn container_open(&mut self, cx: &mut Context<Self>) {
+        self.status = Some("Starting the dev container (the first time, Docker builds it; this can take minutes)…".into());
+        let root = self.root.clone();
+        let task = cx.background_executor().spawn(async move { remote::container_up(&root) });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match r {
+                    Ok(c) => {
+                        let user = if c.user.is_empty() { String::new() } else { format!("-u {} ", c.user) };
+                        let shell = format!("docker exec -it {user}-w {} {} bash", c.folder, c.id);
+                        remote::set_container(Some(c));
+                        this.status = None;
+                        let root = this.root.clone();
+                        this.set_root(root);
+                        this.term_new(cx);
+                        this.term_run(&shell, cx);
+                    }
+                    Err(e) => this.status = Some(e.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens a codespace like an SSH host (`remote::codespace_open`), with a terminal on it.
+    fn codespace_open(&mut self, name: String, cx: &mut Context<Self>) {
+        self.status = Some(format!("Opening codespace {name} (starting it if it is stopped)…").into());
+        let n = name.clone();
+        let task = cx.background_executor().spawn(async move { remote::codespace_open(&n) });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match r {
+                    Ok(folder) => {
+                        this.status = None;
+                        this.set_root(folder);
+                        this.term_new(cx);
+                        this.term_run(&format!("gh codespace ssh -c {name}"), cx);
+                    }
+                    Err(e) => this.status = Some(e.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Logged in: opens the host's home folder through SSHFS-Win (extensions and language
+    /// servers then run there) and a terminal on it.
+    fn ssh_open(&mut self, h: String, save: bool, cx: &mut Context<Self>) {
+        self.status = Some(format!("Opening the files on {}…", h.replace('!', ":")).into());
+        let host = h.clone();
+        let task = cx.background_executor().spawn(async move {
+            let home = remote::ssh_mount(&host)?;
+            if save {
+                remote::ssh_save(&host);
+            }
+            Ok::<_, String>(home)
+        });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match r {
+                    Ok(home) => {
+                        this.status = None;
+                        this.set_root(home);
+                        let (host, port) = h.split_once('!').map_or((h.as_str(), None), |(h, p)| (h, Some(p)));
+                        this.term_new(cx);
+                        this.term_run(&match port {
+                            Some(p) => format!("ssh -p {p} {host}"),
+                            None => format!("ssh {host}"),
+                        }, cx);
+                    }
+                    Err(e) => this.status = Some(e.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The rows a picker shows: typed text first when it may be the answer, then matches.
     fn pick_rows(what: remote::Pick, query: &str, items: &[(String, String)]) -> Vec<(String, String)> {
         let q = query.trim().to_lowercase();
@@ -5263,9 +5428,12 @@ impl Ki {
             let detail = match what {
                 remote::Pick::Clone => "Clone this repository",
                 remote::Pick::ExtInput => "Press Enter to confirm",
+                remote::Pick::SshPassword => "Log in",
                 _ => "Connect to this host",
             };
-            rows.push((query.trim().to_string(), detail.to_string()));
+            // A password keeps its spaces.
+            let typed = if what == remote::Pick::SshPassword { query } else { query.trim() };
+            rows.push((typed.to_string(), detail.to_string()));
         }
         rows.extend(items.iter().filter(|i| q.is_empty() || i.0.to_lowercase().contains(&q) || i.1.to_lowercase().contains(&q)).cloned());
         rows
@@ -5324,23 +5492,18 @@ impl Ki {
             remote::Pick::Ssh => {
                 let host = choice.trim().to_string();
                 if remote::sshfs_installed() {
-                    let path = PathBuf::from(format!(r"\\sshfs\{host}"));
-                    self.guard_unsaved(None, window, cx, move |this, _, cx| {
-                        this.set_root(path);
-                        this.term_new(cx);
-                        this.term_run(&format!("ssh {host}"), cx);
-                    });
+                    self.guard_unsaved(None, window, cx, move |this, _, cx| this.ssh_connect(host, cx));
                 } else {
                     self.term_new(cx);
                     self.term_run(&format!("ssh {host}"), cx);
                     self.status = Some("To edit this host's files in KI too, install SSHFS-Win: winget install SSHFS-Win.SSHFS-Win".into());
                 }
             }
+            remote::Pick::SshPassword => self.ssh_login(choice, cx),
             remote::Pick::ExtPick | remote::Pick::ExtInput => self.ext_pick_done(Some(choice)),
             remote::Pick::OpenWith => self.ext_reopen(&choice),
             remote::Pick::Codespace => {
-                self.term_new(cx);
-                self.term_run(&format!("gh codespace ssh -c {choice}"), cx);
+                self.guard_unsaved(None, window, cx, move |this, _, cx| this.codespace_open(choice, cx));
             }
         }
     }
@@ -5392,7 +5555,7 @@ impl Ki {
 
     fn pick_card(&self, what: remote::Pick, query: &str, sel: usize, items: &[(String, String)], cx: &mut Context<Self>) -> AnyElement {
         let rows = Self::pick_rows(what, query, items);
-        let secret = self.ext_pick_secret();
+        let secret = what == remote::Pick::SshPassword || self.ext_pick_secret();
         let dots = |t: &str| if secret { "•".repeat(t.chars().count()) } else { t.to_string() };
         let query = dots(query);
         let query = query.as_str();
@@ -5447,7 +5610,7 @@ impl Ki {
                                 let on = i == sel;
                                 let choice = label.clone();
                                 let ticked = self.ext_pick_ticked(&label);
-                                let label = if what == remote::Pick::ExtInput { dots(&label) } else { label };
+                                let label = if matches!(what, remote::Pick::ExtInput | remote::Pick::SshPassword) { dots(&label) } else { label };
                                 div()
                                     .id(ElementId::NamedInteger("pick".into(), i as u64))
                                     .h(u(ITEM_H))
@@ -14509,6 +14672,10 @@ fn start_folder() -> Option<PathBuf> {
 }
 
 fn main() {
+    // ssh asking KI for a password it was given (`remote::ssh`); no window.
+    if remote::askpass() {
+        return;
+    }
     // A crash leaves its reason behind (the window just vanishes otherwise).
     std::panic::set_hook(Box::new(|info| {
         let text = format!("{info}

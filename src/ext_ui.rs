@@ -368,7 +368,8 @@ impl Ki {
                             self.status = None;
                         }
                         Err(e) => {
-                            self.status = Some(format!("Extensions could not start: {e}").into())
+                            self.status = Some(format!("Extensions could not start: {e}").into());
+                            self.ssh_login_failed(&e);
                         }
                     }
                     return true;
@@ -1126,6 +1127,10 @@ impl Ki {
     pub(crate) fn pick_title(&self, what: remote::Pick) -> String {
         match (&self.exthost.asking, what) {
             (Some(a), remote::Pick::ExtPick | remote::Pick::ExtInput) => a.title.clone(),
+            (_, remote::Pick::SshPassword) => match &self.ssh_ask {
+                Some((h, _)) => format!("Password for {}", h.replace('!', ":")),
+                None => what.title().to_string(),
+            },
             _ => what.title().to_string(),
         }
     }

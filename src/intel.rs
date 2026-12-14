@@ -162,6 +162,7 @@ impl Ki {
     /// True if anything shows differently.
     fn lsp_tick(&mut self) -> bool {
         let mut changed = false;
+        let mut denied = None;
         for (name, st) in self.intel.servers.iter_mut() {
             let next = match st {
                 State::Getting(rx, _) => match rx.try_recv() {
@@ -177,7 +178,10 @@ impl Ki {
                             Err(e) => State::Off(format!("{name}: {e}")),
                         },
                     ),
-                    Ok(Err(e)) => Some(State::Off(format!("{name}: {e}"))),
+                    Ok(Err(e)) => {
+                        denied = Some(e.clone());
+                        Some(State::Off(format!("{name}: {e}")))
+                    }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         Some(State::Off(format!("{name} could not start")))
                     }
@@ -190,6 +194,9 @@ impl Ki {
                 *st = n;
                 changed = true;
             }
+        }
+        if let Some(e) = denied {
+            self.ssh_login_failed(&e);
         }
         self.lsp_sync();
         let mut msgs = vec![];
