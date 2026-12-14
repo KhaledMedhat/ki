@@ -1,2 +1,10 @@
 /target
+
+# Internal: design notes, mockups, brand drafts, plans and tools. Kept locally, not published.
 /.playwright-cli
+/docs
+/design
+/brand
+/tools
+/DESIGN.md
+/PRODUCT.md
