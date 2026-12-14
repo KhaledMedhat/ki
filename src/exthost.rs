@@ -912,14 +912,16 @@ impl Place {
 /// The paths of a remote host: Windows prefix ↔ the same place's path there.
 #[derive(Clone, Debug)]
 pub struct Remote {
-    place: Place,
+    pub place: Place,
     maps: Vec<(String, String)>,
+    /// The folder it was made for.
+    root: PathBuf,
 }
 
 static REMOTE: std::sync::RwLock<Option<Remote>> = std::sync::RwLock::new(None);
 
 /// `'…'` for sh.
-fn sh_quote(s: &str) -> String {
+pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
@@ -952,7 +954,7 @@ impl Remote {
                 ));
             }
         }
-        Remote { place, maps }
+        Remote { place, maps, root: root.to_path_buf() }
     }
 
     /// VS Code's name for the connection (`vscode.env.remoteName` is the part before +).
@@ -1006,7 +1008,7 @@ impl Remote {
     }
 
     /// Runs `script` with sh on the remote machine.
-    fn command(&self, script: &str) -> Command {
+    pub fn command(&self, script: &str) -> Command {
         let mut c = match &self.place {
             Place::Wsl(d) => {
                 let mut c = Command::new("wsl");
@@ -1046,8 +1048,7 @@ pub fn local_path(x: &str) -> Option<PathBuf> {
 /// KI's shim; over SSH the extensions are copied to `~/.ki/extensions` too). Paths are
 /// mapped from then on.
 pub fn server_for(root: &Path, exts: &[Ext]) -> Result<PathBuf, String> {
-    *REMOTE.write().unwrap() = None;
-    let Some(place) = Place::of(root) else {
+    let Some(r) = ensure_remote(root)? else {
         return crate::servers::exthost();
     };
     let v = EXTHOST_VERSION;
@@ -1066,10 +1067,9 @@ mkdir -p "$HOME/.ki/extensions" "$HOME/.ki/data"
 echo "$HOME"
 for f in "$HOME"/.ki/extensions/*/.ki-ok; do [ -f "$f" ] && echo "have $(cat "$f")"; done; true"#
     );
-    let probe = Remote::new(root, place.clone(), "");
-    let mut c = probe.command(&script);
+    let mut c = r.command(&script);
     c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = c.spawn().map_err(|e| format!("could not reach {}: {e}", probe.authority()))?;
+    let mut child = c.spawn().map_err(|e| format!("could not reach {}: {e}", r.authority()))?;
     child.stdin.take().ok_or("no stdin")?.write_all(SHIM.as_bytes()).map_err(|e| e.to_string())?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -1077,16 +1077,44 @@ for f in "$HOME"/.ki/extensions/*/.ki-ok; do [ -f "$f" ] && echo "have $(cat "$f
     let home = lines.next().unwrap_or("").trim().to_string();
     if !out.status.success() || !home.starts_with('/') {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("could not set up the extension host on {}: {}", probe.authority(), err.trim()));
+        return Err(format!("could not set up the extension host on {}: {}", r.authority(), err.trim()));
     }
-    let r = Remote::new(root, place, &home);
     if matches!(r.place, Place::Ssh(_)) {
         let have: Vec<&str> = lines.filter_map(|l| l.strip_prefix("have ")).collect();
         copy_exts(&r, exts, &have)?;
     }
-    let dir = r.here(&format!("{home}/.ki/servers/exthost-{v}"));
-    *REMOTE.write().unwrap() = Some(r);
-    Ok(dir)
+    Ok(r.here(&format!("{home}/.ki/servers/exthost-{v}")))
+}
+
+/// The remote machine of the folder `root` (WSL or SSH), with its paths, asking it for its
+/// home folder the first time; None for a folder on this computer. KI's language servers
+/// and the extension host both run there and share it.
+pub fn ensure_remote(root: &Path) -> Result<Option<Remote>, String> {
+    let Some(place) = Place::of(root) else {
+        *REMOTE.write().unwrap() = None;
+        return Ok(None);
+    };
+    if let Some(r) = REMOTE.read().unwrap().as_ref().filter(|r| r.root == root) {
+        return Ok(Some(r.clone()));
+    }
+    let probe = Remote::new(root, place.clone(), "");
+    let out = probe
+        .command("echo \"$HOME\"")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("could not reach {}: {e}", probe.authority()))?;
+    let home = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !home.starts_with('/') {
+        return Err(format!("could not reach {}: {}", probe.authority(), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let r = Remote::new(root, place, &home);
+    *REMOTE.write().unwrap() = Some(r.clone());
+    Ok(Some(r))
+}
+
+/// The remote machine whose paths are in use, if any (see `ensure_remote`).
+pub fn remote() -> Option<Remote> {
+    REMOTE.read().unwrap().clone()
 }
 
 /// Copies the extensions the SSH host lacks (by folder and version) into `~/.ki/extensions`.

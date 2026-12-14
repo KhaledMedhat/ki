@@ -37,11 +37,24 @@ impl Client {
     /// Starts `program` for the folder `root` and asks it to initialize.
     pub fn start(program: &Path, args: &[String], root: &Path) -> Result<Self, String> {
         let mut cmd = Command::new(program);
+        // A remote server (over wsl or ssh) moves to its folder itself.
+        if crate::exthost::remote().is_none() {
+            cmd.current_dir(root);
+        }
+        // A remote server's setup and errors go to `lsp-remote.log` in the data folder.
+        let err = match crate::exthost::remote() {
+            Some(_) => std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(crate::settings::data_dir().join("lsp-remote.log"))
+                .map(Stdio::from)
+                .unwrap_or(Stdio::null()),
+            None => Stdio::null(),
+        };
         cmd.args(args)
-            .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(err);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -74,7 +87,9 @@ impl Client {
         c.send(&json!({
             "jsonrpc": "2.0", "id": 0, "method": "initialize",
             "params": {
-                "processId": std::process::id(),
+                // Node servers quit when this process is gone, and KI's id means nothing on
+                // another machine.
+                "processId": crate::exthost::remote().is_none().then(std::process::id),
                 "rootUri": uri,
                 "workspaceFolders": [{ "uri": uri, "name": "root" }],
                 "capabilities": {
@@ -221,7 +236,11 @@ fn read_message(r: &mut impl BufRead) -> Option<Value> {
 
 /// `file:///D:/a%20b/c.rs` for `D:\a b\c.rs`.
 pub fn uri(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('\\', "/");
+    // A remote machine's server knows its own paths.
+    let s = match crate::exthost::remote() {
+        Some(r) => r.there(&path.to_string_lossy()),
+        None => path.to_string_lossy().replace('\\', "/"),
+    };
     let mut out = String::from(if s.starts_with('/') {
         "file://"
     } else {
@@ -257,6 +276,11 @@ pub fn path(uri: &str) -> Option<PathBuf> {
         i += 1;
     }
     let s = String::from_utf8(out).ok()?;
+    if s.starts_with('/')
+        && let Some(p) = crate::exthost::local_path(&s)
+    {
+        return Some(p);
+    }
     // "/D:/x" on Windows
     let s = match s.as_bytes() {
         [b'/', _, b':', ..] => &s[1..],

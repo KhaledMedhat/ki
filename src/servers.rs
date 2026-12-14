@@ -18,6 +18,8 @@ enum Get {
         asset: &'static str,
         bin: &'static str,
         args: &'static [&'static str],
+        /// The Linux asset (x86_64, aarch64; "" for none), for a remote machine.
+        linux: (&'static str, &'static str),
     },
     /// npm packages, run with node: the `bin` script of package `pkgs[0]`, or a native
     /// program in them when `bin` ends in .exe.
@@ -36,8 +38,8 @@ const HTML_CSS_JSON: &[&str] = &["vscode-langservers-extracted"];
 
 #[rustfmt::skip]
 pub static SERVERS: &[Server] = &[
-    Server { name: "rust-analyzer", exts: &["rs"], get: Get::Github { repo: "rust-lang/rust-analyzer", asset: "x86_64-pc-windows-msvc.zip", bin: "rust-analyzer", args: &[] } },
-    Server { name: "clangd", exts: &["c", "h", "cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "m", "mm"], get: Get::Github { repo: "clangd/clangd", asset: "clangd-windows-", bin: "clangd", args: &[] } },
+    Server { name: "rust-analyzer", exts: &["rs"], get: Get::Github { repo: "rust-lang/rust-analyzer", asset: "x86_64-pc-windows-msvc.zip", bin: "rust-analyzer", args: &[], linux: ("rust-analyzer-x86_64-unknown-linux-gnu.gz", "rust-analyzer-aarch64-unknown-linux-gnu.gz") } },
+    Server { name: "clangd", exts: &["c", "h", "cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "m", "mm"], get: Get::Github { repo: "clangd/clangd", asset: "clangd-windows-", bin: "clangd", args: &[], linux: ("clangd-linux-", "") } },
     Server { name: "TypeScript", exts: &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"], get: Get::Npm { pkgs: &["typescript"], bin: "tsc.exe", args: &["--lsp", "--stdio"] } },
     Server { name: "Pyright", exts: &["py", "pyi"], get: Get::Npm { pkgs: &["pyright"], bin: "pyright-langserver", args: &["--stdio"] } },
     Server { name: "gopls", exts: &["go"], get: Get::Go },
@@ -47,9 +49,9 @@ pub static SERVERS: &[Server] = &[
     Server { name: "JSON", exts: &["json", "jsonc"], get: Get::Npm { pkgs: HTML_CSS_JSON, bin: "vscode-json-language-server", args: &["--stdio"] } },
     Server { name: "YAML", exts: &["yaml", "yml"], get: Get::Npm { pkgs: &["yaml-language-server"], bin: "yaml-language-server", args: &["--stdio"] } },
     Server { name: "Bash", exts: &["sh", "bash"], get: Get::Npm { pkgs: &["bash-language-server"], bin: "bash-language-server", args: &["start"] } },
-    Server { name: "Lua", exts: &["lua"], get: Get::Github { repo: "LuaLS/lua-language-server", asset: "win32-x64.zip", bin: "lua-language-server", args: &[] } },
-    Server { name: "Taplo", exts: &["toml"], get: Get::Github { repo: "tamasfe/taplo", asset: "taplo-windows-x86_64.zip", bin: "taplo", args: &["lsp", "stdio"] } },
-    Server { name: "Marksman", exts: &["md", "markdown"], get: Get::Github { repo: "artempyanykh/marksman", asset: "marksman.exe", bin: "marksman", args: &["server"] } },
+    Server { name: "Lua", exts: &["lua"], get: Get::Github { repo: "LuaLS/lua-language-server", asset: "win32-x64.zip", bin: "lua-language-server", args: &[], linux: ("linux-x64.tar.gz", "linux-arm64.tar.gz") } },
+    Server { name: "Taplo", exts: &["toml"], get: Get::Github { repo: "tamasfe/taplo", asset: "taplo-windows-x86_64.zip", bin: "taplo", args: &["lsp", "stdio"], linux: ("taplo-linux-x86_64.gz", "taplo-linux-aarch64.gz") } },
+    Server { name: "Marksman", exts: &["md", "markdown"], get: Get::Github { repo: "artempyanykh/marksman", asset: "marksman.exe", bin: "marksman", args: &["server"], linux: ("marksman-linux-x64", "marksman-linux-arm64") } },
 ];
 
 fn ext(p: &Path) -> String {
@@ -161,7 +163,11 @@ impl Server {
     }
 
     /// How to start the server, downloading it first if need be. Blocks: run it on a thread.
+    /// For a folder in WSL or on an SSH host it runs there (see `remote_command`).
     pub fn command(&self, root: &Path) -> Result<Cmd, String> {
+        if let Some(r) = crate::exthost::ensure_remote(root)? {
+            return Ok(self.remote_command(&r, root));
+        }
         let dir = self.dir();
         let strs = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         match &self.get {
@@ -170,6 +176,7 @@ impl Server {
                 asset,
                 bin,
                 args,
+                ..
             } => {
                 let exe = exe(bin);
                 let program = match which(&exe) {
@@ -294,6 +301,137 @@ impl Server {
                     args,
                 })
             }
+        }
+    }
+}
+
+impl Server {
+    /// How to start it on the folder's remote machine: one sh script that gets its Linux build
+    /// there once (into `~/.ki/servers`, unless one is on PATH; npm servers with that machine's
+    /// Node, else a Node of KI's own), writing progress to stderr, then runs it on the pipe.
+    fn remote_command(&self, r: &crate::exthost::Remote, root: &Path) -> Cmd {
+        let q = crate::exthost::sh_quote;
+        let name = self.dir().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let args = |a: &[&str]| a.iter().map(|x| q(x)).collect::<Vec<_>>().join(" ");
+        let missing = format!("echo {} >&2; exit 1", q(&format!("KI can't get {} for this machine", self.name)));
+        let (get, run) = match &self.get {
+            Get::Github { repo, bin, args: a, linux, .. } => (
+                format!(
+                    r#"b=$(command -v {bin} 2>/dev/null || true)
+if [ -z "$b" ]; then
+  if [ ! -f "$d/.ok" ]; then
+    (
+      set -e
+      case "$(uname -m)" in x86_64) p={x64};; aarch64|arm64) p={arm};; *) p=;; esac
+      [ -n "$p" ] || {{ {missing}; }}
+      u=$(dl https://api.github.com/repos/{repo}/releases/latest | grep -o '"browser_download_url": *"[^"]*' | sed 's/.*"//' | grep -F "$p" | grep -v -e indexing -e sha256 | head -1)
+      [ -n "$u" ] || {{ {missing}; }}
+      rm -rf "$d"; mkdir -p "$d"; cd "$d"
+      dl "$u" > dl
+      case "$u" in
+        *.tar.gz) tar xzf dl;;
+        *.zip) python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(".")' dl;;
+        *.gz) gunzip -c dl > {bin};;
+        *) mv dl {bin};;
+      esac
+      rm -f dl
+      touch .ok
+    ) >&2 </dev/null
+    [ $? = 0 ] || exit 1
+  fi
+  b=$(find "$d" -type f -name {bin} | head -1)
+  chmod +x "$b"
+fi"#,
+                    x64 = q(linux.0),
+                    arm = q(linux.1),
+                ),
+                format!(r#"exec "$b" {}"#, args(a)),
+            ),
+            Get::Npm { pkgs, bin, args: a } => (
+                format!(
+                    r#"if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+  n="$HOME/.ki/servers/node"
+  if [ ! -x "$n/bin/node" ]; then
+    (
+      set -e
+      case "$(uname -m)" in x86_64) a=x64;; aarch64|arm64) a=arm64;; *) {missing};; esac
+      v=$(dl https://nodejs.org/dist/index.json | grep '"lts":"' | head -1 | sed 's/.*"version":"\([^"]*\)".*/\1/')
+      rm -rf "$n"; mkdir -p "$n"
+      dl "https://nodejs.org/dist/$v/node-$v-linux-$a.tar.gz" | tar xz -C "$n" --strip-components=1
+    ) >&2 </dev/null
+    [ $? = 0 ] || exit 1
+  fi
+  PATH="$n/bin:$PATH"; export PATH
+fi
+if [ ! -f "$d/.ok" ]; then
+  (
+    set -e
+    rm -rf "$d"; mkdir -p "$d"
+    npm install --no-audit --no-fund --prefix "$d" {pkgs}
+    touch "$d/.ok"
+  ) >&2 </dev/null
+  [ $? = 0 ] || exit 1
+fi"#,
+                    pkgs = args(pkgs),
+                ),
+                format!(r#"exec "$d/node_modules/.bin/{}" {}"#, bin.trim_end_matches(".exe"), args(a)),
+            ),
+            Get::Go => (
+                format!(
+                    r#"b=$(command -v gopls 2>/dev/null || true)
+[ -n "$b" ] || b="$d/gopls"
+if [ ! -x "$b" ]; then
+  (
+    set -e
+    command -v go >/dev/null 2>&1 || {{ echo "Go code needs the Go toolchain on this machine (go.dev/dl)" >&2; exit 1; }}
+    GOBIN="$d" go install golang.org/x/tools/gopls@latest
+  ) >&2 </dev/null
+  [ $? = 0 ] || exit 1
+fi"#
+                ),
+                r#"exec "$b""#.to_string(),
+            ),
+            Get::Java => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                root.hash(&mut h);
+                (
+                    format!(
+                        r#"command -v java >/dev/null 2>&1 || {{ echo "Java code needs Java 21 or newer on this machine" >&2; exit 1; }}
+if [ ! -f "$d/.ok" ]; then
+  (
+    set -e
+    rm -rf "$d"; mkdir -p "$d"
+    dl https://download.eclipse.org/jdtls/snapshots/jdt-language-server-latest.tar.gz | tar xz -C "$d"
+    touch "$d/.ok"
+  ) >&2 </dev/null
+  [ $? = 0 ] || exit 1
+fi
+j=$(ls "$d"/plugins/org.eclipse.equinox.launcher_*.jar | head -1)"#
+                    ),
+                    format!(
+                        r#"exec java -Declipse.application=org.eclipse.jdt.ls.core.id1 -Dosgi.bundles.defaultStartLevel=4 -Declipse.product=org.eclipse.jdt.ls.core.product -Xmx1G --add-modules=ALL-SYSTEM --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.lang=ALL-UNNAMED -jar "$j" -configuration "$d/config_linux" -data "$HOME/.ki/data/jdtls/{:x}""#,
+                        h.finish()
+                    ),
+                )
+            }
+        };
+        let script = format!(
+            // Marksman is .NET, which stops without libicu (not on a fresh Ubuntu) unless told
+            // to do without; nothing else reads this.
+            r#"export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+dl() {{ if command -v curl >/dev/null 2>&1; then curl -fsSL "$1"; else wget -qO- "$1"; fi; }}
+d="$HOME/.ki/servers/{name}"
+mkdir -p "$d"
+{get}
+cd {root} 2>/dev/null
+{run}"#,
+            root = q(&r.there(&root.to_string_lossy())),
+        );
+        let c = r.command(&script);
+        Cmd {
+            program: PathBuf::from(c.get_program()),
+            args: c.get_args().map(|a| a.to_string_lossy().into_owned()).collect(),
         }
     }
 }
