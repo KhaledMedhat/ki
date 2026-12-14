@@ -137,7 +137,13 @@ pub fn codespaces() -> Result<Vec<(String, String)>, String> {
         .map_err(|_| "GitHub CLI (gh) is not installed: winget install GitHub.cli".to_string())?;
     if !out.status.success() {
         let e = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if e.is_empty() { "gh could not list codespaces (gh auth login?)".into() } else { e });
+        return Err(if e.is_empty() {
+            "gh could not list codespaces (gh auth login?)".into()
+        } else if e.contains("\"codespace\" scope") {
+            "gh needs access to codespaces: run gh auth refresh -h github.com -s codespace".into()
+        } else {
+            e.lines().next().unwrap_or_default().to_string()
+        });
     }
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
     Ok(v.as_array()
