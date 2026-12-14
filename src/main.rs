@@ -2206,6 +2206,30 @@ impl Ki {
         ki.apply_all_settings();
         if !no_folder {
             ki.restore_session();
+            // Left in its dev container last time: open it there again, as VS Code does.
+            if remote::container_remembered(&ki.root) && remote::devcontainer(&ki.root).is_some() {
+                ki.container_open(cx);
+            }
+            // A codespace's files show once gh forwards it again.
+            if let Some(c) = remote::codespace_of(&ki.root) {
+                ki.status = Some(format!("Reconnecting to codespace {c}…").into());
+                let task = cx.background_executor().spawn(async move { remote::codespace_forward(&c) });
+                cx.spawn(async move |this, cx| {
+                    let r = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        match r {
+                            Ok(_) => {
+                                this.status = None;
+                                this.tree_refresh();
+                                this.files.clear();
+                            }
+                            Err(e) => this.status = Some(e.into()),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
         }
         ki
     }
@@ -4098,6 +4122,7 @@ impl Ki {
                     // In the container already: the same command reopens it here.
                     self.guard_unsaved(None, window, cx, |this, _, _| {
                         remote::set_container(None);
+                        remote::remember_container(&this.root, false);
                         let root = this.root.clone();
                         this.set_root(root);
                         this.status = Some("Reopened the folder on this computer".into());
@@ -5355,6 +5380,7 @@ impl Ki {
                     Ok(c) => {
                         let user = if c.user.is_empty() { String::new() } else { format!("-u {} ", c.user) };
                         let shell = format!("docker exec -it {user}-w {} {} bash", c.folder, c.id);
+                        remote::remember_container(&c.root, true);
                         remote::set_container(Some(c));
                         this.status = None;
                         let root = this.root.clone();

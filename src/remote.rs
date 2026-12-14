@@ -457,6 +457,27 @@ pub fn set_container(c: Option<Container>) {
     *CONTAINER.write().unwrap() = c;
 }
 
+/// The folders last left open in their dev container (one per line in the data folder's
+/// `containers.txt`), to reopen them there.
+fn containers_file() -> PathBuf {
+    crate::settings::data_dir().join("containers.txt")
+}
+
+pub fn container_remembered(root: &Path) -> bool {
+    let r = root.to_string_lossy();
+    std::fs::read_to_string(containers_file()).unwrap_or_default().lines().any(|l| l == r)
+}
+
+pub fn remember_container(root: &Path, on: bool) {
+    let r = root.to_string_lossy();
+    let mut lines: Vec<String> = std::fs::read_to_string(containers_file()).unwrap_or_default().lines().filter(|l| *l != r).map(String::from).collect();
+    if on {
+        lines.push(r.into_owned());
+    }
+    let _ = std::fs::create_dir_all(crate::settings::data_dir());
+    let _ = std::fs::write(containers_file(), lines.join("\n"));
+}
+
 /// Builds (the first time) and starts `root`'s dev container with the Dev Containers CLI.
 pub fn container_up(root: &Path) -> Result<Container, String> {
     // devcontainer is an npm .cmd script, which only cmd runs.
