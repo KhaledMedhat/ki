@@ -289,6 +289,7 @@ pub fn ext_links(s: &str) -> String {
 }
 
 /// What an extension page asks for: its HTML, or a file under one of its roots.
+#[cfg(any(windows, target_os = "macos"))]
 fn serve(web: &ExtWeb, path: &str) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
     let reply = |status: u16, mime: &str, body: Vec<u8>| {
         wry::http::Response::builder()
@@ -361,6 +362,7 @@ fn mime(p: &std::path::Path) -> &'static str {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn serves_extension_files() {
     assert_eq!(decode("c%3A/Users/a%20b/x.js"), "c:/Users/a b/x.js");
