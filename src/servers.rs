@@ -325,7 +325,8 @@ if [ -z "$b" ]; then
       case "$(uname -m)" in x86_64) p={x64};; aarch64|arm64) p={arm};; *) p=;; esac
       [ -n "$p" ] || {{ {missing}; }}
       u=$(dl https://api.github.com/repos/{repo}/releases/latest | grep -o '"browser_download_url": *"[^"]*' | sed 's/.*"//' | grep -F "$p" | grep -v -e indexing -e sha256 | head -1)
-      [ -n "$u" ] || {{ {missing}; }}
+      # The API turns away shared addresses (codespaces) with 403; the asset's own link still works.
+      [ -n "$u" ] || u=https://github.com/{repo}/releases/latest/download/$p
       rm -rf "$d"; mkdir -p "$d"; cd "$d"
       dl "$u" > dl
       case "$u" in

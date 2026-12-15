@@ -785,6 +785,14 @@ enum Logo {
     Letter(char, u32),
 }
 
+/// A folder's name; a share root such as `\\sshfs\user@host!2222` has none, so its share, as `user@host:2222`.
+fn dir_name(p: &Path) -> String {
+    p.file_name().map_or_else(
+        || p.to_string_lossy().trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or("").replace('!', ":"),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
 /// Finds a project's logo: a favicon, logo or app icon in the usual places (web, Next.js,
 /// Tauri, Electron, Flutter, Android, Expo), the icon an index.html links to, else the
 /// logo of the language its manifest names, else its initial.
@@ -830,7 +838,7 @@ fn project_logo(root: &Path) -> Logo {
     if let Some(l) = project_lang(root) {
         return Logo::Lang(l);
     }
-    let name = root.file_name().unwrap_or_default().to_string_lossy();
+    let name = dir_name(root);
     let letter = name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_ascii_uppercase();
     const TINTS: [u32; 6] = [0x8fa3c4ff, 0x8fb59cff, 0xc9a27eff, 0xd19aa8ff, 0xa99fd6ff, 0x7fb6c9ff];
     let hash = name.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
@@ -2275,7 +2283,7 @@ impl Ki {
         let mut out = vec![];
         for r in self.roots() {
             let open = self.entries.iter().find(|e| e.depth == 0 && e.path == *r).is_none_or(|e| e.expanded);
-            let name = r.file_name().unwrap_or(r.as_os_str()).to_string_lossy().into_owned();
+            let name = dir_name(r);
             out.push(Entry { path: r.clone(), name: name.into(), depth: 0, is_dir: true, expanded: open });
             if open {
                 out.extend(reread_tree(r, &self.entries, 1));
@@ -3570,11 +3578,7 @@ impl Ki {
     }
 
     fn root_name(&self) -> String {
-        self.root
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
+        dir_name(&self.root)
     }
 
     /// The shortcut for `cmd` as a key cap, if it has one.
@@ -14818,6 +14822,13 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn names_share_roots() {
+        assert_eq!(dir_name(Path::new(r"\\sshfs\kitest@localhost!2222")), "kitest@localhost:2222");
+        assert_eq!(dir_name(Path::new(r"\\sshfs\kitest@localhost!2222\")), "kitest@localhost:2222");
+        assert_eq!(dir_name(Path::new(r"C:\code\ki")), "ki");
+    }
 
     #[test]
     fn search_finds_lines_case_insensitively() {

@@ -192,6 +192,9 @@ pub fn ssh(h: &str) -> Command {
     if let Some(p) = port {
         c.args(["-p", p]);
     }
+    // A codespace goes through its ~/.ssh/config entry, for gh's key and changing host keys.
+    let alias = codespace_in(h, &ssh_hosts()).map(|n| format!("codespace@ki-cs-{n}"));
+    let host = alias.as_deref().unwrap_or(host);
     match (password(h), std::env::current_exe()) {
         (Some(pw), Ok(me)) => {
             // ponytail: the password sits in ssh's environment while it runs (readable by your
@@ -290,7 +293,8 @@ pub fn ssh_save(h: &str) {
     let dir = Path::new(&home).join(".ssh");
     let path = dir.join("config");
     let cfg = std::fs::read_to_string(&path).unwrap_or_default();
-    if parse_ssh_hosts(&cfg).iter().any(|x| x == host) {
+    // A `Host localhost` block would catch every local tunnel too.
+    if matches!(host, "localhost" | "127.0.0.1" | "::1") || parse_ssh_hosts(&cfg).iter().any(|x| x == host) {
         return;
     }
     let mut add = format!("{}Host {host}\n  HostName {host}\n  User {user}\n", if cfg.is_empty() || cfg.ends_with('\n') { "" } else { "\n" });
@@ -343,6 +347,9 @@ pub fn codespaces() -> Result<Vec<(String, String)>, String> {
 static FORWARDS: std::sync::Mutex<Vec<(String, std::process::Child)>> = std::sync::Mutex::new(vec![]);
 
 const CODESPACE_HOST: &str = "codespace@ki-cs-";
+/// SSHFS-Win's launcher does not run as you and never sees ~/.ssh/config, so a codespace's
+/// files are mounted by address, with your ~/.ssh/id_rsa: `\\sshfs.kr\codespace@127.0.0.1!port`.
+const CODESPACE_MOUNT: &str = "codespace@127.0.0.1!";
 
 fn codespace_port(name: &str) -> u16 {
     // ponytail: a fixed port per name; if something else holds it, the forward fails.
@@ -352,9 +359,13 @@ fn codespace_port(name: &str) -> u16 {
 
 /// The codespace of a `\\sshfs.kr\codespace@ki-cs-<name>!port\…` folder.
 pub fn codespace_of(root: &Path) -> Option<String> {
-    let h = ssh_host(root)?;
-    let rest = h.strip_prefix(CODESPACE_HOST)?;
-    Some(rest.split('!').next()?.to_string())
+    codespace_in(&ssh_host(root)?, &ssh_hosts())
+}
+
+/// The codespace whose port `h` (`codespace@127.0.0.1!port`) is, from its `ki-cs-<name>` entry.
+fn codespace_in(h: &str, hosts: &[String]) -> Option<String> {
+    let port: u16 = h.strip_prefix(CODESPACE_MOUNT)?.parse().ok()?;
+    hosts.iter().filter_map(|x| x.strip_prefix("ki-cs-")).find(|n| codespace_port(n) == port).map(str::to_string)
 }
 
 /// Makes sure codespace `name` answers on its local port (starting it if it was stopped),
@@ -386,8 +397,10 @@ pub fn codespace_forward(name: &str) -> Result<u16, String> {
         let _ = std::fs::create_dir_all(config.parent().unwrap_or(Path::new(".")));
         let _ = std::fs::OpenOptions::new().create(true).append(true).open(&config).and_then(|mut f| std::io::Write::write_all(&mut f, block.as_bytes()));
     }
+    // gh opens the port before the codespace can take logins; wait for a real one.
+    let h = format!("{CODESPACE_HOST}{name}!{port}");
     for _ in 0..240 {
-        if up() {
+        if up() && matches!(ssh_try(&h), Login::Ok) {
             return Ok(port);
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -403,8 +416,22 @@ pub fn codespace_open(name: &str) -> Result<PathBuf, String> {
         .map(|(_, d)| d.split(" · ").next().unwrap_or("").to_string())
         .unwrap_or_default();
     let port = codespace_forward(name)?;
-    let h = format!("{CODESPACE_HOST}{name}!{port}");
-    let unc = format!(r"\\sshfs.kr\{h}");
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+    let key = Path::new(&home).join(".ssh").join("id_rsa");
+    if !key.exists() {
+        let made = hidden(Command::new("ssh-keygen").args(["-q", "-t", "rsa", "-b", "4096", "-N", "", "-C", "ki", "-f"]).arg(&key)).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return Err("Could not make ~/.ssh/id_rsa, which SSHFS-Win needs (ssh-keygen failed)".into());
+        }
+    }
+    let public = std::fs::read_to_string(key.with_extension("pub")).map_err(|e| format!("Could not read ~/.ssh/id_rsa.pub: {e}"))?;
+    let public = public.trim();
+    let add = format!("grep -qxF '{public}' ~/.ssh/authorized_keys 2>/dev/null || {{ mkdir -p ~/.ssh && echo '{public}' >> ~/.ssh/authorized_keys; }}");
+    let out = ssh(&format!("{CODESPACE_HOST}{name}!{port}")).arg(add).output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("Could not add your key to codespace {name}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let unc = format!(r"\\sshfs.kr\{CODESPACE_MOUNT}{port}");
     add_connection(&unc, None, None)?;
     let dir = repo.rsplit('/').next().filter(|r| !r.is_empty()).unwrap_or("");
     let folder = PathBuf::from(format!(r"{unc}\workspaces\{dir}"));
@@ -531,10 +558,13 @@ mod tests {
         assert_eq!(repo_dir("https://github.com/a/b.git").as_deref(), Some("b"));
         assert_eq!(repo_dir("git@github.com:a/ki").as_deref(), Some("ki"));
         assert_eq!(target_of("user me\nhostname 10.0.0.2\nport 22\n"), "me@10.0.0.2");
-        let cs = Path::new(r"\\sshfs.kr\codespace@ki-cs-fun-name-9x!41234\workspaces\ki");
-        assert_eq!(codespace_of(cs).as_deref(), Some("fun-name-9x"));
-        assert_eq!(label(cs).as_deref(), Some("Codespace: fun-name-9x"));
-        assert!((40000..50000).contains(&codespace_port("fun-name-9x")));
+        let port = codespace_port("fun-name-9x");
+        assert!((40000..50000).contains(&port));
+        let hosts = ["box".to_string(), "ki-cs-other".into(), "ki-cs-fun-name-9x".into()];
+        let cs = ssh_host(Path::new(&format!(r"\\sshfs.kr\codespace@127.0.0.1!{port}\workspaces\ki"))).unwrap();
+        assert_eq!(codespace_in(&cs, &hosts).as_deref(), Some("fun-name-9x"));
+        assert_eq!(codespace_in("codespace@127.0.0.1!1", &hosts), None);
+        assert_eq!(codespace_in("me@box!22", &hosts), None);
         let up = "[1 ms] Start: Run\n{\"outcome\":\"success\",\"containerId\":\"abc\",\"remoteUser\":\"node\",\"remoteWorkspaceFolder\":\"/workspaces/p\"}\n";
         let c = container_from(Path::new(r"D:\p"), up).unwrap();
         assert_eq!((c.id.as_str(), c.user.as_str(), c.folder.as_str()), ("abc", "node", "/workspaces/p"));
