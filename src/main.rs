@@ -8516,8 +8516,15 @@ impl Ki {
                     .into_any_element();
                 let lines = found.iter().map(|(row, col, line)| {
                     k += 1;
-                    let shown = line.trim_start();
-                    let cut = line.len() - shown.len();
+                    // A match far along the line starts the line near it, so it shows.
+                    let indent = line.len() - line.trim_start().len();
+                    let cut = line[..*col]
+                        .char_indices()
+                        .rev()
+                        .nth(11)
+                        .filter(|_| line[indent.min(*col)..*col].chars().count() > 24)
+                        .map_or(indent, |(i, _)| i);
+                    let shown = &line[cut..];
                     let hl: Vec<(Range<usize>, HighlightStyle)> = (*col >= cut)
                         .then(|| {
                             (
@@ -11913,7 +11920,8 @@ impl Ki {
                                                 .top_0()
                                                 .bottom_0()
                                                 .left_0()
-                                                .w(px(x1 - x0 + 1.))
+                                                // Short of x1, where the next row's first letter begins.
+                                                .w(px(x1 - x0 - 1.))
                                                 .overflow_hidden()
                                                 .child(text)
                                         },

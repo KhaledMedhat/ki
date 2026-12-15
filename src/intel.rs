@@ -2002,7 +2002,16 @@ impl Ki {
             pieces.push((t.layout().clone(), text.to_string(), links.to_vec()));
             t
         };
-        let rich = |r: &Rich, color: u32, bold: bool| piece(&r.text, agent_ui::rich_runs(r, color, bold), &r.links);
+        let rich = |r: &Rich, color: u32, bold: bool| {
+            let (mut runs, mut at) = (agent_ui::rich_runs(r, color, bold), 0);
+            for run in &mut runs {
+                if r.links.iter().any(|l| l.0.contains(&at)) {
+                    run.underline = Some(gpui::UnderlineStyle { thickness: px(1.), ..Default::default() });
+                }
+                at += run.len;
+            }
+            piece(&r.text, runs, &r.links)
+        };
         let file_lang = self.active_tab().and_then(Tab::path).and_then(syntax::for_path);
         let card = div()
             .id("hover")
