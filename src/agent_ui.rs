@@ -900,7 +900,7 @@ impl Ki {
     }
 
     /// What an answer's link or file name opens: a web page, or a file at its line.
-    fn agent_follow(&mut self, to: &str, cx: &mut Context<Self>) {
+    pub(crate) fn agent_follow(&mut self, to: &str, cx: &mut Context<Self>) {
         if to.starts_with("https://") || to.starts_with("http://") {
             cx.open_url(to);
             return;
@@ -941,29 +941,7 @@ impl Ki {
 
     /// Text with its bold, code and links. `id` tells its links from the others.
     fn rich(&self, id: String, r: &Rich, color: u32, bold: bool, cx: &mut Context<Self>) -> AnyElement {
-        let run = |len: usize, m: Mark| TextRun {
-            len,
-            font: Font {
-                weight: if bold || m.bold { FontWeight::SEMIBOLD } else { FontWeight::NORMAL },
-                style: if m.italic { FontStyle::Italic } else { FontStyle::Normal },
-                ..font(if m.code { code_font() } else { UI_FONT })
-            },
-            color: rgba(if m.link { FOCUS } else if m.bold { TEXT_STRONG } else { color }).into(),
-            background_color: (m.code && !m.link).then(|| rgba(HOVER).into()),
-            underline: None,
-            strikethrough: m.strike.then(|| gpui::StrikethroughStyle { thickness: px(1.), color: None }),
-        };
-        let (mut runs, mut at) = (vec![], 0);
-        for (range, m) in &r.marks {
-            if range.start > at {
-                runs.push(run(range.start - at, Mark::default()));
-            }
-            runs.push(run(range.len(), *m));
-            at = range.end;
-        }
-        if at < r.text.len() {
-            runs.push(run(r.text.len() - at, Mark::default()));
-        }
+        let runs = rich_runs(r, color, bold);
         let text = StyledText::new(r.text.clone()).with_runs(runs);
         if r.links.is_empty() {
             return text.into_any_element();
@@ -2545,6 +2523,34 @@ impl Ki {
                     ),
             )
     }
+}
+
+/// The fonts and colours of `r`'s text.
+pub(crate) fn rich_runs(r: &Rich, color: u32, bold: bool) -> Vec<TextRun> {
+    let run = |len: usize, m: Mark| TextRun {
+        len,
+        font: Font {
+            weight: if bold || m.bold { FontWeight::SEMIBOLD } else { FontWeight::NORMAL },
+            style: if m.italic { FontStyle::Italic } else { FontStyle::Normal },
+            ..font(if m.code { code_font() } else { UI_FONT })
+        },
+        color: rgba(if m.link { FOCUS } else if m.bold { TEXT_STRONG } else { color }).into(),
+        background_color: (m.code && !m.link).then(|| rgba(HOVER).into()),
+        underline: None,
+        strikethrough: m.strike.then(|| gpui::StrikethroughStyle { thickness: px(1.), color: None }),
+    };
+    let (mut runs, mut at) = (vec![], 0);
+    for (range, m) in &r.marks {
+        if range.start > at {
+            runs.push(run(range.start - at, Mark::default()));
+        }
+        runs.push(run(range.len(), *m));
+        at = range.end;
+    }
+    if at < r.text.len() {
+        runs.push(run(r.text.len() - at, Mark::default()));
+    }
+    runs
 }
 
 #[cfg(test)]

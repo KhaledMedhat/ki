@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::path::Path;
 
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd, TextMergeStream};
 
 use crate::syntax;
 
@@ -23,6 +23,64 @@ pub struct Rich {
     pub text: String,
     pub marks: Vec<(Range<usize>, Mark)>,
     pub links: Vec<(Range<usize>, String)>,
+}
+
+impl Rich {
+    /// `text` as it is, its web addresses as links.
+    pub fn plain(text: &str) -> Rich {
+        let mut r = Rich::default();
+        r.push(text, Mark::default());
+        r
+    }
+
+    fn push(&mut self, t: &str, m: Mark) {
+        let a = self.text.len();
+        self.text.push_str(t);
+        let mut at = a;
+        for u in if m.link || m.code { vec![] } else { urls(t) } {
+            let (s, e) = (a + u.start, a + u.end);
+            if at < s && m != Mark::default() {
+                self.marks.push((at..s, m));
+            }
+            self.marks.push((s..e, Mark { link: true, ..m }));
+            self.links.push((s..e, t[u].to_string()));
+            at = e;
+        }
+        if at < self.text.len() && m != Mark::default() {
+            self.marks.push((at..self.text.len(), m));
+        }
+    }
+}
+
+/// Where the web addresses in `t` are, without the punctuation that ends a sentence or
+/// closes a bracket opened before them.
+pub fn urls(t: &str) -> Vec<Range<usize>> {
+    let (mut out, mut at) = (vec![], 0);
+    while let Some(i) = t[at..].find("http").map(|i| i + at) {
+        at = i + 4;
+        let Some(host) = ["https://", "http://"].iter().find(|p| t[i..].starts_with(**p)).map(|p| i + p.len()) else {
+            continue;
+        };
+        let stop = |c: char| c.is_whitespace() || c.is_control() || "<>\"'`|\\^{}".contains(c);
+        let mut e = t[i..].find(stop).map_or(t.len(), |n| i + n);
+        while let Some(c) = t[host..e].chars().next_back() {
+            let open = match c {
+                ')' => '(',
+                ']' => '[',
+                '.' | ',' | ';' | ':' | '!' | '?' | '*' => '\0',
+                _ => break,
+            };
+            if open != '\0' && t[host..e].matches(open).count() >= t[host..e].matches(c).count() {
+                break;
+            }
+            e -= c.len_utf8();
+        }
+        if e > host {
+            out.push(i..e);
+            at = e;
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,7 +112,8 @@ pub fn parse(src: &str, target: &dyn Fn(&str) -> Option<String>) -> Vec<Block> {
     let (mut rows, mut row) = (vec![], vec![]);
 
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for e in Parser::new_ext(src, opts) {
+    // Merged, or an address with a "_" in it comes in pieces.
+    for e in TextMergeStream::new(Parser::new_ext(src, opts)) {
         let flush = matches!(
             e,
             Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::HtmlBlock)
@@ -70,27 +129,20 @@ pub fn parse(src: &str, target: &dyn Fn(&str) -> Option<String>) -> Vec<Block> {
             };
             out.push(Block::Text(kind, std::mem::take(&mut cur)));
         }
-        let push = |cur: &mut Rich, t: &str, m: Mark| {
-            let a = cur.text.len();
-            cur.text.push_str(t);
-            if m != Mark::default() {
-                cur.marks.push((a..cur.text.len(), m));
-            }
-        };
         match e {
             Event::Text(t) => match &mut code {
                 Some((_, body)) => body.push_str(&t),
-                None => push(&mut cur, &t, mark),
+                None => cur.push(&t, mark),
             },
             Event::Code(t) => {
                 let to = if mark.link { None } else { target(&t) };
                 let a = cur.text.len();
-                push(&mut cur, &t, Mark { code: true, link: mark.link || to.is_some(), ..mark });
+                cur.push(&t, Mark { code: true, link: mark.link || to.is_some(), ..mark });
                 cur.links.extend(to.map(|to| (a..cur.text.len(), to)));
             }
-            Event::Html(t) | Event::InlineHtml(t) => push(&mut cur, &t, mark),
-            Event::SoftBreak => push(&mut cur, " ", mark),
-            Event::HardBreak => push(&mut cur, "\n", mark),
+            Event::Html(t) | Event::InlineHtml(t) => cur.push(&t, mark),
+            Event::SoftBreak => cur.push(" ", mark),
+            Event::HardBreak => cur.push("\n", mark),
             Event::Rule => out.push(Block::Rule),
             Event::TaskListMarker(done) => marker = Some(if done { "[x]" } else { "[ ]" }.into()),
             Event::Start(t) => match t {
@@ -156,7 +208,7 @@ pub fn parse(src: &str, target: &dyn Fn(&str) -> Option<String>) -> Vec<Block> {
 }
 
 /// The highlighter for a fence's language name.
-fn lang_of(name: &str) -> Option<&'static syntax::Lang> {
+pub fn lang_of(name: &str) -> Option<&'static syntax::Lang> {
     let name = name.to_ascii_lowercase();
     let ext = match name.as_str() {
         "rust" => "rs",
@@ -172,7 +224,7 @@ fn lang_of(name: &str) -> Option<&'static syntax::Lang> {
 /// "src/a.rs:12", "src/a.rs:12:5" or "src/a.rs#L12" as the path and the line (from 1).
 pub fn split_line(t: &str) -> (&str, Option<usize>) {
     if let Some((p, l)) = t.rsplit_once("#L") {
-        return (p, l.split('-').next().and_then(|n| n.parse().ok()));
+        return (p, l.split(['-', ',']).next().and_then(|n| n.parse().ok()));
     }
     let mut t = t;
     let mut line = None;
@@ -202,4 +254,15 @@ fn answers_become_blocks() {
     assert_eq!(split_line("a.rs:3-9"), ("a.rs", Some(3)));
     assert_eq!(split_line("a.rs#L7"), ("a.rs", Some(7)));
     assert_eq!(split_line("C:/a.rs"), ("C:/a.rs", None));
+}
+
+#[test]
+fn bare_addresses_are_links() {
+    let of = |t: &str| urls(t).into_iter().map(|r| t[r].to_string()).collect::<Vec<_>>();
+    assert_eq!(of("see https://a.b/c_d. (http://x.y/z), \"https://q.w\""), ["https://a.b/c_d", "http://x.y/z", "https://q.w"]);
+    assert_eq!(of("https://en.wikipedia.org/wiki/Rust_(language) é https://"), ["https://en.wikipedia.org/wiki/Rust_(language)"]);
+    let b = parse("**go** to https://a.b/c_d_e, or [here](https://x.y/z)", &|_| None);
+    let Block::Text(_, r) = &b[0] else { panic!() };
+    assert_eq!(r.links.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["https://a.b/c_d_e", "https://x.y/z"]);
+    assert_eq!(split_line("file:///D:/a.ts#L3,5"), ("file:///D:/a.ts", Some(3)));
 }

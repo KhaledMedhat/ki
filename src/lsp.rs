@@ -8,6 +8,7 @@ use std::{
     sync::mpsc,
 };
 
+use crate::markdown::{self, Block, Rich};
 use serde_json::{Value, json};
 
 pub enum Msg {
@@ -329,36 +330,27 @@ pub fn pos(v: &Value) -> (usize, usize) {
     )
 }
 
-/// Hover text in blocks: (is code, text). Markdown fences and rules are dropped.
-pub fn hover_blocks(result: &Value) -> Vec<(bool, String)> {
-    fn part(v: &Value) -> String {
+/// A hover answer as blocks to draw. Rules between its parts are dropped.
+pub fn hover_blocks(result: &Value) -> Vec<Block> {
+    fn part(v: &Value, out: &mut Vec<Block>) {
+        let text = v["value"].as_str().unwrap_or("").trim();
         match v {
-            Value::String(s) => s.clone(),
-            Value::Object(o) => o.get("value").and_then(Value::as_str).unwrap_or("").into(),
-            Value::Array(a) => a.iter().map(part).collect::<Vec<_>>().join("\n\n"),
-            _ => String::new(),
+            Value::Array(a) => a.iter().for_each(|v| part(v, out)),
+            Value::String(s) => out.extend(markdown::parse(s, &|_| None)),
+            _ if text.is_empty() => {}
+            // The old {language, value} pair is code.
+            _ if v["language"].is_string() => {
+                let lang = v["language"].as_str().unwrap_or("").to_string();
+                let ink = markdown::lang_of(&lang).map_or(vec![], |l| crate::syntax::highlight(l, text));
+                out.push(Block::Code { lang, text: text.into(), ink });
+            }
+            _ if v["kind"] == "plaintext" => out.push(Block::Text(markdown::Kind::Para, Rich::plain(text))),
+            _ => out.extend(markdown::parse(text, &|_| None)),
         }
     }
-    let (mut out, mut cur, mut code) = (vec![], String::new(), false);
-    let mut push = |cur: &mut String, code: bool| {
-        let t = cur.trim();
-        if !t.is_empty() {
-            out.push((code, t.to_string()));
-        }
-        cur.clear();
-    };
-    for l in part(&result["contents"]).lines() {
-        if l.trim_start().starts_with("```") {
-            push(&mut cur, code);
-            code = !code;
-        } else if !code && l.trim() == "---" {
-            push(&mut cur, code);
-        } else {
-            cur.push_str(l);
-            cur.push('\n');
-        }
-    }
-    push(&mut cur, code);
+    let mut out = vec![];
+    part(&result["contents"], &mut out);
+    out.retain(|b| !matches!(b, Block::Rule));
     out
 }
 
@@ -805,16 +797,22 @@ mod tests {
     }
 
     #[test]
-    fn hover_markdown_becomes_plain() {
-        let v = json!({ "contents": { "kind": "markdown", "value": "```rust
-fn main()
-```
----
-Docs" } });
-        assert_eq!(
-            hover_blocks(&v),
-            vec![(true, "fn main()".into()), (false, "Docs".into())]
-        );
+    fn hovers_become_blocks() {
+        let shown = |v: Value| -> Vec<String> {
+            hover_blocks(&v)
+                .iter()
+                .map(|b| match b {
+                    Block::Code { text, .. } => format!("code {text}"),
+                    Block::Text(_, r) => format!("{} {}", r.text, r.links.len()),
+                    _ => "?".into(),
+                })
+                .collect()
+        };
+        let md = "```rust\nfn main()\n```\n---\nDocs at https://a.b";
+        assert_eq!(shown(json!({ "contents": { "kind": "markdown", "value": md } })), ["code fn main()", "Docs at https://a.b 1"]);
+        assert_eq!(shown(json!({ "contents": [{ "language": "ts", "value": "let a" }, "*x*", ""] })), ["code let a", "x 0"]);
+        assert_eq!(shown(json!({ "contents": { "kind": "plaintext", "value": "*a*\nb" } })), ["*a*\nb 0"]);
+        assert!(shown(Value::Null).is_empty());
     }
 
     #[test]

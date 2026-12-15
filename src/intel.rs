@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 
 use super::*;
 use ext_ui::Feature;
+use gpui::TextLayout;
+use markdown::{Block, Kind, Rich};
 
 /// What a row of the status bar's language menu does.
 #[derive(Clone, PartialEq, Debug)]
@@ -20,7 +22,10 @@ pub(crate) enum LangAct {
 
 enum Wait {
     Hover(Pos),
-    Definition,
+    /// Asked from this spot of the open file.
+    Definition(Pos),
+    /// Whether the name under Ctrl and the mouse (row, columns) leads anywhere.
+    Link(usize, (usize, usize)),
     /// Every use of this name.
     References(String),
     /// Parameter hints for the call at the caret.
@@ -51,8 +56,56 @@ pub struct Completion {
 
 pub struct Hover {
     pos: Pos,
-    diags: Vec<(u8, String)>,
-    blocks: Vec<(bool, String)>,
+    diags: Vec<(u8, Rich)>,
+    blocks: Vec<Block>,
+    /// Selected text, from where the drag began to where it is: (piece, byte).
+    sel: Option<((usize, usize), (usize, usize))>,
+    dragging: bool,
+    over_link: bool,
+    /// Every text of the card as last drawn, with its links.
+    pieces: RefCell<Vec<Piece>>,
+}
+
+type Piece = (TextLayout, String, Vec<(Range<usize>, String)>);
+
+impl Hover {
+    /// The selection within piece `i`.
+    fn sel_in(&self, i: usize, len: usize) -> Option<Range<usize>> {
+        let (a, b) = self.sel?;
+        let (a, z) = (a.min(b), a.max(b));
+        let r = if i == a.0 { a.1.min(len) } else { 0 }..if i == z.0 { z.1.min(len) } else { len };
+        (a.0 <= i && i <= z.0 && r.start < r.end).then_some(r)
+    }
+
+    fn selected(&self) -> Option<String> {
+        let parts: Vec<String> = (self.pieces.borrow().iter().enumerate())
+            .filter_map(|(i, (_, t, _))| Some(t[self.sel_in(i, t.len())?].to_string()))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("\n"))
+    }
+
+    /// The piece and byte nearest to `p`, and the link there.
+    fn hit(&self, p: gpui::Point<Pixels>) -> Option<((usize, usize), Option<String>)> {
+        let pieces = self.pieces.borrow();
+        // The line counts first, then how far along it.
+        let off = |b: Bounds<Pixels>| {
+            let out = |v: Pixels, lo: Pixels, hi: Pixels| f32::from((lo - v).max(v - hi).max(px(0.)));
+            out(p.y, b.top(), b.bottom()) * 1000. + out(p.x, b.left(), b.right())
+        };
+        let (i, (layout, text, links)) =
+            pieces.iter().enumerate().min_by(|a, b| off(a.1.0.bounds()).total_cmp(&off(b.1.0.bounds())))?;
+        let at = layout.index_for_position(p);
+        let link = at.ok().and_then(|at| links.iter().find(|l| l.0.contains(&at))).map(|l| l.1.clone());
+        Some(((i, at.unwrap_or_else(|e| e).min(text.len())), link))
+    }
+}
+
+/// A name or web address that Ctrl+click opens, under the mouse while Ctrl is held.
+struct Link {
+    row: usize,
+    cols: (usize, usize),
+    /// It leads somewhere (a name waits for the server to say so).
+    ok: bool,
 }
 
 /// One language server's life.
@@ -89,6 +142,9 @@ pub struct Intel {
     hover_inside: bool,
     /// When the mouse left the card's word; the card goes after a short grace.
     hover_leave: Option<Instant>,
+    /// Where the mouse is over the code (row, x).
+    pub(crate) mouse: Option<(usize, Pixels)>,
+    link: Option<Link>,
     completion: Option<Completion>,
     /// Quick fixes on offer and the highlighted one.
     actions: Option<(Vec<Value>, usize)>,
@@ -226,8 +282,10 @@ impl Ki {
     /// the app tick, so files without a server (problems from extensions) get cards too.
     pub(crate) fn hover_tick(&mut self) -> bool {
         let mut changed = false;
+        // Being read: the mouse is on the card, or text in it is selected.
+        let held = self.intel.hover_inside || self.intel.hover.as_ref().is_some_and(|h| h.dragging || h.sel.is_some());
         if self.intel.hover.is_some()
-            && !self.intel.hover_inside
+            && !held
             && self
                 .intel
                 .hover_leave
@@ -239,7 +297,7 @@ impl Ki {
         }
         if let Some((p, t, false)) = self.intel.hover_at
             && t.elapsed() >= Duration::from_millis(450)
-            && !self.intel.hover_inside
+            && !held
         {
             self.intel.hover_at = Some((p, t, true));
             changed |= self.request_hover(p);
@@ -389,7 +447,14 @@ impl Ki {
                 }
                 Some(Wait::Format(p, at, save)) => self.apply_format(&p, at, save, &result),
                 Some(Wait::References(word)) => self.show_references(word, lsp::locations(&result)),
-                Some(Wait::Definition) => match lsp::location(&result) {
+                Some(Wait::Link(row, cols)) => {
+                    if let Some(l) = self.intel.link.as_mut().filter(|l| l.row == row && l.cols == cols) {
+                        l.ok = lsp::location(&result).is_some();
+                    }
+                }
+                Some(Wait::Definition(at)) => match lsp::location(&result) {
+                    // Already there: what uses it is the useful answer, as in VS Code.
+                    Some((p, (l, c))) if l == at.row && self.is_word(&p, l, c, at) => self.find_references(),
                     Some((p, (l, c))) => self.goto16(p, l, c),
                     None => self.status = Some("No definition found".into()),
                 },
@@ -668,11 +733,14 @@ impl Ki {
         }
         let ctx = json!({ "context": { "includeDeclaration": true } });
         let at = Pos::new(start.row, start.col);
+        let note = format!("Finding references to {word}…");
         if self
             .lsp_at(Wait::References(word), "textDocument/references", at, ctx)
             .is_none()
         {
             self.no_server();
+        } else {
+            self.status = Some(note.into());
         }
     }
 
@@ -708,6 +776,8 @@ impl Ki {
             self.status = Some(format!("No references to {word}").into());
             return;
         }
+        self.status = None;
+        self.search_task = None;
         self.hits_note = Some(format!(
             "{n} {} to {word} in {} {}",
             if n == 1 { "reference" } else { "references" },
@@ -850,14 +920,85 @@ impl Ki {
             return;
         };
         if self
-            .lsp_at(Wait::Definition, "textDocument/definition", cur, json!({}))
+            .lsp_at(Wait::Definition(cur), "textDocument/definition", cur, json!({}))
             .is_none()
         {
             self.no_server();
         }
     }
 
+    /// (l, c16) of `p` is the open file's name at `at`.
+    fn is_word(&self, p: &Path, l: usize, c16: usize, at: Pos) -> bool {
+        let Some(t) = self.active_tab() else { return false };
+        let line = t.buf().and_then(|b| b.lines.get(l));
+        t.path().is_some_and(|q| lsp::same_file(q, p))
+            && line.is_some_and(|x| lsp::col_from16(&x.text, c16) == word_cols(&x.text, at.col).0)
+    }
+
+    // ---------- Ctrl and the mouse ----------
+
+    /// The web address at `p`: its columns and itself.
+    pub(crate) fn url_at(&self, p: Pos) -> Option<((usize, usize), String)> {
+        let t = &self.active_tab()?.buf()?.lines.get(p.row)?.text;
+        let col = |b: usize| t[..b].chars().count();
+        markdown::urls(t)
+            .into_iter()
+            .map(|r| ((col(r.start), col(r.end)), t[r].to_string()))
+            .find(|((a, z), _)| (*a..*z).contains(&p.col))
+    }
+
+    /// The mouse is at `at` over the code, with Ctrl held or not: finds what a click would
+    /// open. True if the underline changed.
+    pub(crate) fn link_move(&mut self, at: Option<(usize, Pixels)>, ctrl: bool, window: &Window) -> bool {
+        self.intel.mouse = at;
+        let found = at.filter(|_| ctrl).and_then(|(row, x)| {
+            let p = self.code_over(row, x, window)?;
+            if let Some((cols, _)) = self.url_at(p) {
+                return Some((row, cols, true));
+            }
+            let cols = word_cols(&self.active_tab()?.buf()?.lines.get(row)?.text, p.col);
+            (cols.0 < cols.1).then_some((row, cols, false))
+        });
+        let Some((row, cols, ok)) = found else {
+            return self.intel.link.take().is_some();
+        };
+        if self.intel.link.as_ref().is_some_and(|l| l.row == row && l.cols == cols) {
+            return false;
+        }
+        self.intel.link = Some(Link { row, cols, ok });
+        if !ok {
+            self.lsp_at(Wait::Link(row, cols), "textDocument/definition", Pos::new(row, cols.0), json!({}));
+        }
+        true
+    }
+
+    /// What to underline on `row`.
+    pub(crate) fn link_on(&self, row: usize) -> Option<(Pos, Pos)> {
+        let l = self.intel.link.as_ref().filter(|l| l.ok && l.row == row)?;
+        Some((Pos::new(row, l.cols.0), Pos::new(row, l.cols.1)))
+    }
+
+    /// The mouse left the code (for the card, or another part of the window).
+    pub(crate) fn mouse_left_code(&mut self) {
+        (self.intel.mouse, self.intel.link) = (None, None);
+        self.intel.hover_at = self.intel.hover_at.filter(|h| h.2);
+        if self.intel.hover.is_some() && self.intel.hover_leave.is_none() {
+            self.intel.hover_leave = Some(Instant::now());
+        }
+    }
+
     // ---------- hover ----------
+
+    pub(crate) fn hover_selection(&self) -> Option<String> {
+        self.intel.hover.as_ref()?.selected()
+    }
+
+    /// The mouse button came up: a drag in the card ends.
+    pub(crate) fn hover_drop(&mut self) {
+        if let Some(h) = &mut self.intel.hover {
+            h.dragging = false;
+        }
+    }
 
     fn request_hover(&mut self, p: Pos) -> bool {
         let Some(path) = self.active_tab().and_then(Tab::path).map(Path::to_path_buf) else {
@@ -877,11 +1018,15 @@ impl Ki {
             pos: p,
             diags,
             blocks: vec![],
+            sel: None,
+            dragging: false,
+            over_link: false,
+            pieces: Default::default(),
         });
         true
     }
 
-    fn diags_at(&self, path: &Path, p: Pos) -> Vec<(u8, String)> {
+    fn diags_at(&self, path: &Path, p: Pos) -> Vec<(u8, Rich)> {
         let Some(line) = self
             .active_tab()
             .and_then(Tab::buf)
@@ -896,7 +1041,7 @@ impl Ki {
             .into_iter()
             .flat_map(|e| e.1.iter().flatten())
             .filter(|d| d.start <= here && here <= d.end)
-            .map(|d| (d.severity, d.message.clone()))
+            .map(|d| (d.severity, Rich::plain(&d.message)))
             .collect()
     }
 
@@ -911,7 +1056,7 @@ impl Ki {
         if !served || !self.settings.on(settings::Key::Hover) {
             return false;
         }
-        let p = self.code_pos(row, x, window);
+        let p = self.code_over(row, x, window);
         if let (Some(p), Some((h, ..))) = (p, self.intel.hover_at)
             && self.same_word(h, p)
         {
@@ -1846,10 +1991,23 @@ impl Ki {
         if h.pos.row != row || (h.diags.is_empty() && h.blocks.is_empty()) {
             return None;
         }
+        // Each text goes through here, so the mouse can find it and a selection shows.
+        h.pieces.borrow_mut().clear();
+        let piece = |text: &str, mut runs: Vec<TextRun>, links: &[(Range<usize>, String)]| {
+            let mut pieces = h.pieces.borrow_mut();
+            if let Some(sel) = h.sel_in(pieces.len(), text.len()) {
+                runs = mark_runs(runs, sel, rgba(CODE_SELECT).into());
+            }
+            let t = StyledText::new(text.to_string()).with_runs(runs);
+            pieces.push((t.layout().clone(), text.to_string(), links.to_vec()));
+            t
+        };
+        let rich = |r: &Rich, color: u32, bold: bool| piece(&r.text, agent_ui::rich_runs(r, color, bold), &r.links);
+        let file_lang = self.active_tab().and_then(Tab::path).and_then(syntax::for_path);
         let card = div()
             .id("hover")
             .occlude()
-            .cursor_default()
+            .map(|d| if h.over_link { d.cursor_pointer() } else { d.cursor_text() })
             .on_hover(cx.listener(|this, inside: &bool, _, cx| {
                 this.intel.hover_inside = *inside;
                 if !*inside {
@@ -1857,8 +2015,50 @@ impl Ki {
                 }
                 cx.notify();
             }))
-            // Clicks and drags inside stay in the card (scrollbar, reading).
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Dragging selects; a plain click follows the link under it.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let Some(h) = &mut this.intel.hover else { return };
+                    let Some(((i, at), _)) = h.hit(ev.position) else { return };
+                    let (a, z) = h.pieces.borrow().get(i).map_or((at, at), |p| match ev.click_count {
+                        1 => (at, at),
+                        2 => word_at(&p.1, at),
+                        _ => (0, p.1.len()),
+                    });
+                    h.sel = Some(((i, a), (i, z)));
+                    h.dragging = ev.click_count == 1;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let Some(h) = &mut this.intel.hover else { return };
+                let Some((at, link)) = h.hit(ev.position) else { return };
+                let was = (h.sel, h.over_link);
+                h.over_link = link.is_some() && !h.dragging;
+                if h.dragging && ev.pressed_button == Some(MouseButton::Left) {
+                    h.sel = h.sel.map(|(a, _)| (a, at));
+                }
+                if was != (h.sel, h.over_link) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    let Some(h) = &mut this.intel.hover else { return };
+                    h.dragging = false;
+                    if h.sel.is_some_and(|(a, b)| a == b) {
+                        h.sel = None;
+                        if let Some((_, Some(to))) = h.hit(ev.position) {
+                            this.hide_hover();
+                            this.agent_follow(&to, cx);
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
             .max_w(u(560.))
             .max_h(u(320.))
             .overflow_y_scroll()
@@ -1886,7 +2086,7 @@ impl Ki {
                             .rounded_full()
                             .bg(rgba(match *sev { 1 => DIAG_ERROR, 2 => DIAG_WARN, _ => DIAG_INFO })),
                     )
-                    .child(div().text_color(rgba(TEXT)).child(m.clone()))
+                    .child(div().flex_1().min_w_0().child(rich(m, TEXT, false)))
             }))
             .when(!h.diags.is_empty(), |d| {
                 let at = h.pos;
@@ -1903,7 +2103,7 @@ impl Ki {
                         .children(self.keys(Cmd::QuickFix).map(|k| div().text_color(rgba(TEXT_3)).child(k)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.intel.hover = None;
+                            this.hide_hover();
                             if let Some(b) = this.buf_mut() {
                                 b.move_to(at, false);
                             }
@@ -1912,21 +2112,47 @@ impl Ki {
                         })),
                 )
             })
-            .children(h.blocks.iter().map(|(code, t)| {
-                let lang = self.active_tab().and_then(Tab::path).and_then(syntax::for_path);
-                let block = div()
-                    .when(*code, |d| {
-                        d.font_family(code_font())
-                            .text_color(rgba(CODE))
-                            .px(u(8.))
-                            .py(u(6.))
-                            .rounded(u(6.))
-                            .bg(rgba(RAISED))
+            .children(h.blocks.iter().map(|b| match b {
+                Block::Text(Kind::Head, r) => div().child(rich(r, TEXT_STRONG, true)),
+                Block::Text(Kind::Item(depth, marker), r) => div()
+                    .flex()
+                    .pl(u(*depth as f32 * 14.))
+                    .child(match marker.as_deref() {
+                        Some("") => div().w(u(14.)).flex_none().pt(u(7.)).child(div().size(u(4.)).rounded_full().bg(rgba(TEXT_3))),
+                        m => div().min_w(u(14.)).flex_none().pr(u(4.)).text_color(rgba(TEXT_3)).child(m.unwrap_or("").to_string()),
                     })
-                    .when(!*code, |d| d.text_color(rgba(TEXT_2)));
-                match lang.filter(|_| *code) {
-                    Some(lang) => block.child(colored_code(lang, t)),
-                    None => block.children(t.lines().map(|l| div().child(l.to_string()))),
+                    .child(div().flex_1().min_w_0().child(rich(r, TEXT_2, false))),
+                Block::Text(_, r) => div().child(rich(r, TEXT_2, false)),
+                Block::Table(rows) => div().flex().flex_col().gap(u(4.)).children(rows.iter().enumerate().map(|(y, row)| {
+                    div().flex().gap(u(12.)).children(row.iter().map(|c| div().flex_1().min_w_0().child(rich(c, TEXT_2, y == 0))))
+                })),
+                Block::Rule => div(),
+                Block::Code { text, ink, .. } => {
+                    let run = |len: usize, color: Option<gpui::Hsla>| TextRun {
+                        len,
+                        font: font(code_font()),
+                        color: color.unwrap_or(rgba(CODE).into()),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    // A fence without a language we know: the file's own.
+                    let ink = match file_lang.filter(|_| ink.is_empty()) {
+                        Some(l) => syntax::highlight(l, text),
+                        None => ink.clone(),
+                    };
+                    let (mut runs, mut at) = (vec![], 0);
+                    for (r, k) in ink {
+                        if r.start > at {
+                            runs.push(run(r.start - at, None));
+                        }
+                        runs.push(run(r.len(), editor::style_for(k).color));
+                        at = r.end;
+                    }
+                    if at < text.len() {
+                        runs.push(run(text.len() - at, None));
+                    }
+                    div().px(u(8.)).py(u(6.)).rounded(u(6.)).bg(rgba(RAISED)).child(piece(text, runs, &[]))
                 }
             }));
         Some((h.pos, card.into_any_element()))
@@ -2054,16 +2280,34 @@ fn kind_look(kind: u8) -> (&'static str, u32) {
     }
 }
 
-/// `src` drawn in the editor's syntax colours.
-fn colored_code(lang: &syntax::Lang, src: &str) -> AnyElement {
-    let runs: Vec<_> = syntax::highlight(lang, src)
-        .into_iter()
-        .map(|(r, k)| (r, editor::style_for(k)))
-        .collect();
-    div()
-        .whitespace_normal()
-        .child(StyledText::new(src.to_string()).with_highlights(runs))
-        .into_any_element()
+/// The columns of the name touching column `col`.
+fn word_cols(text: &str, col: usize) -> (usize, usize) {
+    let c: Vec<char> = text.chars().collect();
+    let (mut a, mut z) = (col.min(c.len()), col.min(c.len()));
+    while a > 0 && ident(c[a - 1]) {
+        a -= 1;
+    }
+    while z < c.len() && ident(c[z]) {
+        z += 1;
+    }
+    (a, z)
+}
+
+/// `runs` with `color` behind the bytes of `sel`.
+fn mark_runs(runs: Vec<TextRun>, sel: Range<usize>, color: gpui::Hsla) -> Vec<TextRun> {
+    let (mut out, mut at) = (vec![], 0);
+    for r in runs {
+        let end = at + r.len;
+        let (a, z) = (sel.start.clamp(at, end), sel.end.clamp(at, end));
+        for (len, on) in [(a - at, false), (z - a, true), (end - z, false)] {
+            if len > 0 {
+                let background_color = if on { Some(color) } else { r.background_color };
+                out.push(TextRun { len, background_color, ..r.clone() });
+            }
+        }
+        at = end;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2081,4 +2325,15 @@ mod tag_tests {
         assert_eq!(t("let v: Vec<u8>"), None);
         assert_eq!(t("a => b"), None);
     }
+}
+
+#[test]
+fn selected_text_is_marked_and_names_found() {
+    let run = |len| TextRun { len, font: font("x"), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+    let out = mark_runs(vec![run(4), run(6)], 2..7, gpui::white());
+    let got: Vec<_> = out.iter().map(|r| (r.len, r.background_color.is_some())).collect();
+    assert_eq!(got, [(2, false), (2, true), (3, true), (3, false)]);
+    assert_eq!(word_cols("<Button a/>", 3), (1, 7));
+    assert_eq!(word_cols("<Button a/>", 7), (1, 7));
+    assert_eq!(word_cols("a + b", 3), (3, 3));
 }

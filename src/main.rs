@@ -49,9 +49,9 @@ use editor::{Buffer, Pos};
 use gpui::{AnimationExt, 
     AnyElement, AnyView, App, AssetSource, Bounds, ClipboardItem, Context, CursorStyle, Div,
     ElementId, ExternalPaths, ElementInputHandler, EntityInputHandler, FocusHandle, Font, FontWeight,
-    HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions,
+    HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
     Pixels, Point, PromptLevel, ScrollEvent, ScrollHandle, ScrollStrategy, ShapedLine,
-    SharedString, Stateful, StyledText, Svg, TextLayout, TextRun, TitlebarOptions, UTF16Selection,
+    SharedString, Stateful, StyledText, Svg, Task, TextLayout, TextRun, TitlebarOptions, UTF16Selection,
     UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, anchored,
     canvas, deferred, div, font, img, point, prelude::*, px, size, svg, uniform_list,
 };
@@ -1302,7 +1302,7 @@ const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("Go", &[Some(Cmd::QuickOpen), None, Some(Cmd::GoToSymbol), Some(Cmd::ProjectSymbol), None, Some(Cmd::GoToDefinition), Some(Cmd::FindReferences), None, Some(Cmd::GoToLine), None, Some(Cmd::NextProblem), Some(Cmd::PrevProblem), Some(Cmd::QuickFix), None, Some(Cmd::Complete), Some(Cmd::SignatureHelp), None, Some(Cmd::SwitchBranch)]),
     ("Run", &[Some(Cmd::StartDebug), Some(Cmd::CargoRun), Some(Cmd::StopDebug), None, Some(Cmd::StepOver), Some(Cmd::StepInto), Some(Cmd::StepOut), Some(Cmd::PauseDebug), None, Some(Cmd::ToggleBreakpoint)]),
     ("Terminal", &[Some(Cmd::NewTerminal), Some(Cmd::Terminal), None, Some(Cmd::NextTerminal), Some(Cmd::PrevTerminal), Some(Cmd::CloseTerminal), None, Some(Cmd::CargoRun), Some(Cmd::ExternalTerminal)]),
-    ("Help", &[Some(Cmd::Palette), Some(Cmd::Shortcuts), Some(Cmd::Settings), None, Some(Cmd::CheckUpdates), Some(Cmd::InstallKi), None, Some(Cmd::About)]),
+    ("Help", &[Some(Cmd::Palette), Some(Cmd::Shortcuts), Some(Cmd::Settings), None, Some(Cmd::CheckUpdates), None, Some(Cmd::About)]),
 ];
 
 /// The comment token for a file name, for Toggle line comment.
@@ -1466,6 +1466,10 @@ struct Ki {
     /// bytes of each hit to highlight.
     hits_note: Option<String>,
     hit_len: usize,
+    /// The search box changed: the next frame starts a search. Replacing the task drops
+    /// the search before it.
+    search_due: bool,
+    search_task: Option<Task<()>>,
     git: git::Status,
     commit_msg: String,
     profile: git::Profile,
@@ -2089,6 +2093,8 @@ impl Ki {
             hits: None,
             hits_note: None,
             hit_len: 0,
+            search_due: false,
+            search_task: None,
             git,
             commit_msg: String::new(),
             profile,
@@ -3698,12 +3704,6 @@ impl Ki {
             }
             Cmd::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
             Cmd::SwitchBranch => self.open_branches(),
-            Cmd::InstallKi => {
-                self.status = Some(match update::install() {
-                    Ok(p) => format!("Installed to {}; KI is in the Start menu", p.display()).into(),
-                    Err(e) => e.into(),
-                })
-            }
             Cmd::CheckUpdates => {
                 self.update_loud = true;
                 self.update_rx = Some(Self::check_updates());
@@ -4150,7 +4150,6 @@ impl Ki {
             | Cmd::Copy
             | Cmd::Paste
             | Cmd::SelectAll => file,
-            Cmd::InstallKi => !update::is_installed(),
             Cmd::ReopenWith => self.ext_reopen_choices().is_some_and(|v| v.len() > 1),
             Cmd::SaveAs
             | Cmd::RevertFile
@@ -4331,6 +4330,35 @@ impl Ki {
         if f == Field::Agent {
             self.agent_at();
         }
+        self.search_due |= f == Field::Search;
+    }
+
+    /// Searches the project for what is in the search box, once typing rests.
+    fn start_search(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.search_due) {
+            return;
+        }
+        if self.query.trim().is_empty() {
+            (self.hits, self.hits_note, self.search_task) = (None, None, None);
+            return;
+        }
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(120)).await;
+            let Ok((root, files, q)) = this.update(cx, |this, _| {
+                if this.files.is_empty() {
+                    this.files = this.walk_all();
+                }
+                (this.root.clone(), this.files.clone(), this.query.clone())
+            }) else {
+                return;
+            };
+            let n = q.len();
+            let hits = cx.background_executor().spawn(async move { search_files(&root, &files, &q) }).await;
+            let _ = this.update(cx, |this, cx| {
+                (this.hits, this.hits_note, this.hit_len) = (Some(hits), None, n);
+                cx.notify();
+            });
+        }));
     }
 
     /// The find bar, floating at the top right of the code.
@@ -6328,17 +6356,7 @@ impl Ki {
     fn submit_field(&mut self, f: Field) {
         match f {
             Field::Search => {
-                if self.query.trim().is_empty() {
-                    self.hits = None;
-                    return;
-                }
-                if self.files.is_empty() {
-                    self.files = self.walk_all();
-                }
-                // ponytail: searches on the UI thread; fine up to MAX_FILES, move to a task if it lags.
-                self.hits = Some(search_files(&self.root, &self.files, &self.query));
-                self.hits_note = None;
-                self.hit_len = self.query.len();
+                self.search_due = true;
             }
             Field::Commit => self.commit(),
             Field::Agent => self.agent_send(),
@@ -6586,6 +6604,14 @@ impl Ki {
     /// shortcuts from the keymap, then the shortcuts list or the editor.
     /// Unhandled presses that type a character go on to the input handler.
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.modifiers.secondary(cx)
+            && ev.keystroke.key == "c"
+            && let Some(t) = self.hover_selection()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(t));
+            cx.stop_propagation();
+            return;
+        }
         self.hide_hover();
         let handled = if self.shortcuts.recording && self.on_shortcuts_tab() {
             self.record_key(ev);
@@ -6989,7 +7015,28 @@ impl Ki {
         Some(Pos::new(row, l.col_at_dbyte(caret(window, l).index_at(x))))
     }
 
-    fn code_mouse_down(&mut self, row: usize, ev: &MouseDownEvent, dx: Pixels, window: &Window) {
+    /// Like `code_pos`, but None in the gutter and past the end of the line.
+    fn code_over(&self, row: usize, x: Pixels, window: &Window) -> Option<Pos> {
+        let t = self.active_tab()?;
+        let in_line = x - self.code_bounds.get().origin.x - self.gutter_w() + t.hscroll;
+        let end = caret(window, t.buf()?.lines.get(row)?).width();
+        (in_line >= px(0.) && in_line <= end).then(|| self.code_pos(row, x, window))?
+    }
+
+    /// Right click: the caret goes there, so the menu acts on what was clicked. A selection
+    /// under the mouse stays.
+    fn code_right_down(&mut self, row: usize, x: Pixels, window: &Window) {
+        self.hide_hover();
+        self.intel_close_completion();
+        let Some(p) = self.code_pos(row, x, window) else { return };
+        let Some(b) = self.buf_mut() else { return };
+        if !b.sel().is_some_and(|(a, z)| a <= p && p <= z) {
+            b.extra.clear();
+            b.move_to(p, false);
+        }
+    }
+
+    fn code_mouse_down(&mut self, row: usize, ev: &MouseDownEvent, dx: Pixels, window: &Window, cx: &mut Context<Self>) {
         self.field = None;
         self.hide_hover();
         self.intel_close_completion();
@@ -7003,9 +7050,12 @@ impl Ki {
             return;
         }
         b.extra.clear();
-        if ev.modifiers.control && ev.click_count == 1 {
+        if ev.modifiers.secondary(cx) && ev.click_count == 1 {
             b.move_to(p, false);
-            self.go_to_definition();
+            match self.url_at(p) {
+                Some((_, url)) => cx.open_url(&url),
+                None => self.go_to_definition(),
+            }
             return;
         }
         match ev.click_count {
@@ -8418,7 +8468,8 @@ impl Ki {
     fn search_panel(&self, d: Div, cx: &mut Context<Self>) -> Div {
         let summary = match &self.hits {
             _ if self.hits_note.is_some() => self.hits_note.clone().unwrap_or_default(),
-            None => "Type, then press Enter".to_string(),
+            None if self.query.trim().is_empty() => "Results appear as you type".to_string(),
+            None => "Searching…".to_string(),
             Some((h, cut)) => {
                 let n: usize = h.iter().map(|f| f.1.len()).sum();
                 match n {
@@ -11405,6 +11456,13 @@ impl Ki {
             .min_h_0()
             .flex()
             .flex_col()
+            .id(("code", ti))
+            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                if !*inside {
+                    this.mouse_left_code();
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -11500,6 +11558,7 @@ impl Ki {
                                 let foldable = folded || b.fold_end(ix).is_some();
                                 let l = &b.lines[ix];
                                 let on = ix == b.cur.row;
+                                let link = this.link_on(ix).filter(|_| focused);
                                 let band =
                                     |(s, e): (Pixels, Pixels)| div().absolute().left(s).w(e - s);
                                 let text = div()
@@ -11612,6 +11671,11 @@ impl Ki {
                                             })
                                             .collect::<Vec<_>>(),
                                     )
+                                    .children(
+                                        link.map_or(vec![], |r| span(ix, l, r))
+                                            .into_iter()
+                                            .map(|r| band(r).bottom(u(2.)).h(px(1.)).bg(rgba(FOCUS))),
+                                    )
                                     .when_some(
                                         (on && focused && here(l.dbyte(b.cur.col)))
                                             .then(|| this.completion_card(cx))
@@ -11710,7 +11774,7 @@ impl Ki {
                                     .h(u(code_line()))
                                     .flex()
                                     .whitespace_nowrap()
-                                    .cursor_text()
+                                    .cursor(if link.is_some() { CursorStyle::PointingHand } else { CursorStyle::IBeam })
                                     .when(on && sel.is_none() && current_line, |d| {
                                         d.bg(rgba(CODE_ROW))
                                     })
@@ -11859,10 +11923,17 @@ impl Ki {
                                         cx.listener(
                                             move |this, ev: &MouseDownEvent, window, cx| {
                                                 this.focus_pane(ti);
-                                                this.code_mouse_down(ix, ev, dx, window);
+                                                this.code_mouse_down(ix, ev, dx, window, cx);
                                                 cx.notify();
                                             },
                                         ),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &MouseDownEvent, window, _| {
+                                            this.focus_pane(ti);
+                                            this.code_right_down(ix, ev.position.x + dx, window);
+                                        }),
                                     )
                                     .on_mouse_move(cx.listener(
                                         move |this, ev: &MouseMoveEvent, window, cx| {
@@ -11870,9 +11941,12 @@ impl Ki {
                                             } else if this.dragging {
                                                 this.code_mouse_drag(ix, ev, dx, window);
                                                 cx.notify();
-                                            } else if this.hover_move(ix, ev.position.x + dx, window)
-                                            {
-                                                cx.notify();
+                                            } else {
+                                                let at = Some((ix, ev.position.x + dx));
+                                                let link = this.link_move(at, ev.modifiers.secondary(cx), window);
+                                                if this.hover_move(ix, ev.position.x + dx, window) || link {
+                                                    cx.notify();
+                                                }
                                             }
                                         },
                                     ))
@@ -13724,6 +13798,7 @@ impl Render for Ki {
         {
             t.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
         }
+        self.start_search(cx);
         self.ensure_lsp(cx);
         self.refresh_marks();
         self.save_session();
@@ -13733,10 +13808,17 @@ impl Render for Ki {
             .on_key_down(
                 cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)),
             )
+            .on_modifiers_changed(cx.listener(|this, ev: &gpui::ModifiersChangedEvent, window, cx| {
+                let at = this.intel.mouse;
+                if this.link_move(at, ev.modifiers.secondary(cx), window) {
+                    cx.notify();
+                }
+            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
                     this.dragging = false;
+                    this.hover_drop();
                     this.term_drag = None;
                     if this.side_drag.take().is_some() {
                         this.change_setting(settings::Key::SidebarWidth, this.sidebar_w);

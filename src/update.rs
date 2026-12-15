@@ -1,7 +1,4 @@
-//! Installing KI for the user, and updating it from the project's GitHub releases.
-
-use std::path::{Path, PathBuf};
-use std::process::Command;
+//! Updating KI from the project's GitHub releases.
 
 /// Where releases come from. Updates are found only while its releases are public.
 const REPO: &str = "KhaledMedhat/ki";
@@ -58,55 +55,6 @@ pub fn apply(url: &str) -> Result<(), String> {
 pub fn cleanup() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::fs::remove_file(exe.with_file_name("ki.old.exe"));
-    }
-}
-
-/// Where Install puts KI: the per-user programs folder, no admin rights needed.
-pub fn install_dir() -> PathBuf {
-    crate::settings::data_dir().with_file_name("Programs").join("KI")
-}
-
-/// True when this KI is the installed one.
-pub fn is_installed() -> bool {
-    std::env::current_exe().is_ok_and(|e| e.parent() == Some(install_dir().as_path()))
-}
-
-/// Copies this KI into `install_dir` and adds it to the Start menu. Returns the new exe.
-pub fn install() -> Result<PathBuf, String> {
-    if !cfg!(windows) {
-        return Err("on this system, install KI from its disk image or package".into());
-    }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let dir = install_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let to = dir.join("ki.exe");
-    std::fs::copy(&exe, &to).map_err(|e| format!("could not copy KI: {e}"))?;
-    shortcut(&to)?;
-    Ok(to)
-}
-
-/// A Start menu entry for `exe`, made with the shell's own COM object.
-fn shortcut(exe: &Path) -> Result<(), String> {
-    let q = |p: &Path| p.display().to_string().replace('\'', "''");
-    let ps = format!(
-        "$l = Join-Path ([Environment]::GetFolderPath('Programs')) 'KI.lnk'; \
-         $s = (New-Object -ComObject WScript.Shell).CreateShortcut($l); \
-         $s.TargetPath = '{}'; $s.WorkingDirectory = '{}'; $s.Description = 'KI code editor'; $s.Save()",
-        q(exe),
-        q(exe.parent().unwrap_or(exe))
-    );
-    let mut c = Command::new("powershell");
-    c.args(["-NoProfile", "-NonInteractive", "-Command", &ps]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000);
-    }
-    let out = c.output().map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err("could not add KI to the Start menu".into())
     }
 }
 
