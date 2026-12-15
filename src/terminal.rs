@@ -478,6 +478,10 @@ pub struct Shell {
     master: Box<dyn MasterPty + Send>,
     _child: Box<dyn Child + Send + Sync>,
     pub exited: bool,
+    /// A command sent before the shell's first prompt; typed then (a fresh PowerShell drops
+    /// or mangles input that arrives while it is still starting).
+    queued: Option<String>,
+    born: std::time::Instant,
 }
 
 impl Drop for Shell {
@@ -559,6 +563,8 @@ impl Shell {
                         master: pty.master,
                         _child: child,
                         exited: false,
+                        queued: None,
+                        born: std::time::Instant::now(),
                     });
                 }
                 Err(e) => last_err = e.to_string(),
@@ -588,6 +594,11 @@ impl Shell {
         for r in replies {
             self.write(r.as_bytes());
         }
+        if self.queued.is_some() && self.started() {
+            let c = self.queued.take().unwrap();
+            self.run(&c);
+            got = true;
+        }
         got
     }
 
@@ -597,7 +608,16 @@ impl Shell {
     }
 
     /// Runs a command typed in the input box as a new block.
+    /// The shell has shown its first prompt (cwd comes with it), or had 5 s to.
+    fn started(&self) -> bool {
+        !self.screen.cwd.is_empty() || self.born.elapsed() > std::time::Duration::from_secs(5)
+    }
+
     pub fn run(&mut self, command: &str) {
+        if !self.started() {
+            self.queued = Some(command.to_string());
+            return;
+        }
         self.screen.begin(command);
         self.write(format!("{command}\r").as_bytes());
     }
