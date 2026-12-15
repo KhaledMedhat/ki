@@ -5413,7 +5413,8 @@ impl Ki {
                         this.status = None;
                         this.set_root(folder);
                         this.term_new(cx);
-                        this.term_run(&format!("gh codespace ssh -c {name}"), cx);
+                        // Through the forward KI already runs: `gh codespace ssh` drops its session in a KI tab.
+                        this.term_run(&format!("ssh -p {} ki-cs-{name}", remote::codespace_port(&name)), cx);
                     }
                     Err(e) => this.status = Some(e.into()),
                 }

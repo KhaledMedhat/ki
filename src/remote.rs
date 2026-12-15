@@ -351,7 +351,7 @@ const CODESPACE_HOST: &str = "codespace@ki-cs-";
 /// files are mounted by address, with your ~/.ssh/id_rsa: `\\sshfs.kr\codespace@127.0.0.1!port`.
 const CODESPACE_MOUNT: &str = "codespace@127.0.0.1!";
 
-fn codespace_port(name: &str) -> u16 {
+pub fn codespace_port(name: &str) -> u16 {
     // ponytail: a fixed port per name; if something else holds it, the forward fails.
     let h = name.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
     40000 + (h % 10000) as u16
