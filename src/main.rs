@@ -200,6 +200,7 @@ macro_rules! embed {
     ($($p:literal),* $(,)?) => { &[$(($p, include_bytes!(concat!("../assets/", $p)) as &[u8])),*] };
 }
 const ASSETS: &[(&str, &[u8])] = embed!(
+    "brand/ki.svg",
     "icons/account.svg",
     "icons/arrow-down.svg",
     "icons/arrow-left.svg",
@@ -792,6 +793,9 @@ fn dir_name(p: &Path) -> String {
         |n| n.to_string_lossy().into_owned(),
     )
 }
+
+/// Room the Mac's close, minimize and zoom buttons take at the window's top left.
+const MAC_LIGHTS: Pixels = px(if cfg!(target_os = "macos") { 70. } else { 0. });
 
 /// Finds a project's logo: a favicon, logo or app icon in the usual places (web, Next.js,
 /// Tauri, Electron, Flutter, Android, Expo), the icon an index.html links to, else the
@@ -7330,6 +7334,7 @@ impl Ki {
                     .flex_none()
                     .items_center()
                     .gap(u(2.))
+                    .pl(MAC_LIGHTS)
                     .child(self.menu_button(cx))
                     .child(
                         bar_button("toggle-sidebar", "panel-left")
@@ -8259,7 +8264,7 @@ impl Ki {
             .whitespace_nowrap()
             .items_center()
             .gap(u(6.))
-            .pl(u(8.))
+            .pl(if self.show_sidebar { u(8.) } else { u(8.) + MAC_LIGHTS })
             .pr(u(6.))
             .when(!self.show_sidebar, |d| {
                 d.child(self.menu_button(cx)).child(
@@ -8401,10 +8406,13 @@ impl Ki {
                         cx.notify();
                     })),
             )
-            .child(div().w(u(8.)))
-            .child(control("win-min", "minus", WindowControlArea::Min, false))
-            .child(control("win-max", "square", WindowControlArea::Max, false))
-            .child(control("win-close", "x", WindowControlArea::Close, true))
+            // A Mac has its own buttons at the top left; KI draws these elsewhere.
+            .when(!cfg!(target_os = "macos"), |d| {
+                d.child(div().w(u(8.)))
+                    .child(control("win-min", "minus", WindowControlArea::Min, false))
+                    .child(control("win-max", "square", WindowControlArea::Max, false))
+                    .child(control("win-close", "x", WindowControlArea::Close, true))
+            })
     }
 
     /// A one-line text box in the sidebar. Click to type; Enter submits, Esc leaves.
@@ -9028,7 +9036,8 @@ impl Ki {
         div()
             .absolute()
             .bottom(u(STATUS_H + 14.))
-            .right(u(18.))
+            // Over the editor, never over the agent panel's message box.
+            .right(u(18. + if self.show_agent { AGENT_W } else { 0. }))
             .w(u(400.))
             .occlude()
             .child(
@@ -10063,7 +10072,12 @@ impl Ki {
                     .gap(u(10.))
                     .border_b_1()
                     .border_color(rgba(LINE))
-                    .child(account_pic(&initial_of, acc.and_then(|a| a.avatar.as_ref()), 32.))
+                    .child(if acc.is_none() && self.profile.name.is_none() {
+                        // Signed out: a person, not the "N" of "Not signed in".
+                        div().size(u(32.)).flex_none().rounded_full().bg(rgba(RAISED)).flex().items_center().justify_center().child(icon_sized("account", TEXT_2, 18.)).into_any_element()
+                    } else {
+                        account_pic(&initial_of, acc.and_then(|a| a.avatar.as_ref()), 32.)
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -11248,14 +11262,34 @@ impl Ki {
                     .child(ki_mark(56., TEXT_STRONG))
                     .child(div().text_size(u(17.)).text_color(rgba(TEXT_2)).child("Open a folder to start working."))
                     .child(
-                        div().flex().gap(u(8.)).child(
-                            pill_button("welcome-open", "Open folder…", true)
-                                .child(div().text_color(rgba(ON_ACCENT)).opacity(0.7).children(self.keys(Cmd::OpenFolder)))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.run(Cmd::OpenFolder, window, cx);
-                                    cx.notify();
-                                })),
-                        ),
+                        div()
+                            .flex()
+                            .gap(u(8.))
+                            .child(
+                                pill_button("welcome-open", "Open folder…", true)
+                                    .child(div().text_color(rgba(ON_ACCENT)).opacity(0.7).children(self.keys(Cmd::OpenFolder)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run(Cmd::OpenFolder, window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            // A new user's other ways in: a repository, or another machine.
+                            .children([("welcome-clone", "Clone repository…", Some(Cmd::RemoteClone)), ("welcome-remote", "Connect to…", None)].map(
+                                |(id, label, cmd)| {
+                                    pill_button(id, label, false)
+                                        .text_color(rgba(TEXT_STRONG))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(HOVER)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            match cmd {
+                                                Some(c) => this.run(c, window, cx),
+                                                // WSL, SSH, dev container, codespace: the status bar's list.
+                                                None => this.open_quick_open(">Remote: "),
+                                            }
+                                            cx.notify();
+                                        }))
+                                },
+                            )),
                     )
                     .when(!recent.is_empty(), |d| {
                         d.child(
@@ -14738,7 +14772,9 @@ fn start_folder() -> Option<PathBuf> {
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    // Home is where Terminal and many launchers start; nobody means it as a project.
     let launched = cwd.parent().is_none()
+        || cwd == home_dir()
         || Some(&cwd) == exe_dir.as_ref()
         || cwd.to_string_lossy().to_lowercase().ends_with("system32");
     if !launched {
@@ -14788,7 +14824,8 @@ fn main() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("KI".into()),
                     appears_transparent: true,
-                    ..Default::default()
+                    // The Mac's own buttons, centred in KI's top bar.
+                    traffic_light_position: Some(point(px(14.), px(9.))),
                 }),
                 ..Default::default()
             },
