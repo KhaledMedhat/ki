@@ -1945,12 +1945,22 @@ fn open_terminal(dir: &Path, run: Option<&str>) {
         ps = format!("{ps}; {cmd}");
     }
     if cfg!(windows) {
-        spawn_free(Command::new("cmd").args(["/C", "start", "", "powershell", "-NoExit", "-Command", &ps]));
-    } else if cfg!(target_os = "macos") {
-        // ponytail: the command is not run here; Terminal opens in the folder.
-        spawn_free(Command::new("open").args(["-a", "Terminal"]).arg(dir));
+        // PATH as it is now (an agent installed since KI started is on it), not KI's copy.
+        spawn_free(Command::new("cmd").args(["/C", "start", "", "powershell", "-NoExit", "-Command", &ps]).env("PATH", agent::path_env()));
+        return;
+    }
+    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let sh = match run {
+        Some(cmd) => format!("cd {} && {cmd}", q(&dir.to_string_lossy())),
+        None => format!("cd {}", q(&dir.to_string_lossy())),
+    };
+    if cfg!(target_os = "macos") {
+        // Terminal runs it in a new window: AppleScript's string, so \ and " are escaped.
+        let script = format!("tell application \"Terminal\" to do script \"{}\"", sh.replace('\\', "\\\\").replace('"', "\\\""));
+        spawn_free(Command::new("osascript").args(["-e", &script, "-e", "tell application \"Terminal\" to activate"]));
     } else {
-        spawn_free(Command::new("x-terminal-emulator").current_dir(dir));
+        // The shell stays open after the command, to read what it said.
+        spawn_free(Command::new("x-terminal-emulator").args(["-e", "sh", "-c", &format!("{sh}; exec \"${{SHELL:-sh}}\"")]).current_dir(dir));
     }
 }
 
@@ -13195,7 +13205,7 @@ impl Ki {
                         pill_button(("agent-fix", i), if p.find().is_some() { format!("Sign in to {}", p.name()) } else { "Install in a terminal".into() }, true)
                             .h(u(26.))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.agent_terminal(if p.find().is_some() { p.login() } else { p.install() });
+                                this.agent_terminal(&if p.find().is_some() { p.login().to_string() } else { p.install() });
                                 cx.notify();
                             })),
                     ),
@@ -13702,7 +13712,7 @@ impl Ki {
                             .h(u(28.))
                             .tooltip(tip(p.install(), None))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.agent_terminal(p.install());
+                                this.agent_terminal(&p.install());
                                 cx.notify();
                             }))
                             .into_any_element(),

@@ -34,6 +34,35 @@ fn home() -> PathBuf {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default()
 }
 
+/// Where agents land that KI's own PATH (from when it started) may not list yet: the
+/// native installers' ~/.local/bin, npm's global folder and Node itself.
+fn extra_dirs() -> Vec<PathBuf> {
+    let mut d = vec![home().join(".local").join("bin")];
+    if cfg!(windows) {
+        d.extend(std::env::var_os("APPDATA").map(|a| Path::new(&a).join("npm")));
+        d.extend(std::env::var_os("ProgramFiles").map(|a| Path::new(&a).join("nodejs")));
+    }
+    d
+}
+
+fn on_path(name: &str) -> bool {
+    let exts: &[&str] = if cfg!(windows) { &["exe", "cmd"] } else { &[""] };
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(extra_dirs())
+        .any(|d| exts.iter().any(|e| d.join(name).with_extension(e).is_file()))
+}
+
+/// KI's PATH plus `extra_dirs`, for agents (and the `node` an npm shim runs) installed
+/// after KI started.
+pub fn path_env() -> std::ffi::OsString {
+    let mut all: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    all.extend(extra_dirs());
+    std::env::join_paths(all).unwrap_or_default()
+}
+
 fn has_env(k: &str) -> bool {
     std::env::var_os(k).is_some_and(|v| !v.is_empty())
 }
@@ -89,17 +118,34 @@ impl Provider {
         }
     }
 
-    /// How to get it: a command run in a terminal window.
-    pub fn install(self) -> &'static str {
+    /// How to get it: a command run in a terminal window. npm packages need Node.js; a
+    /// machine without it gets Node first (winget on Windows), else is told where to find it.
+    pub fn install(self) -> String {
+        let npm = |pkg: &str| {
+            if on_path("npm") {
+                format!("npm install -g {pkg}")
+            } else if cfg!(windows) {
+                // A fresh PATH after winget, so this same window finds npm.
+                format!(
+                    "winget install -e --id OpenJS.NodeJS.LTS --accept-source-agreements --accept-package-agreements; \
+                     $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User'); \
+                     npm install -g {pkg}"
+                )
+            } else {
+                format!("echo 'Install Node.js first (https://nodejs.org), then: npm install -g {pkg}'")
+            }
+        };
         match self {
-            Provider::Claude => "npm install -g @anthropic-ai/claude-code",
-            Provider::Codex => "npm install -g @openai/codex",
-            Provider::Gemini => "npm install -g @google/gemini-cli",
-            Provider::Cursor if cfg!(windows) => "powershell -NoProfile -Command \"irm 'https://cursor.com/install?win32=true' | iex\"",
-            Provider::Cursor => "curl https://cursor.com/install -fsS | bash",
-            Provider::Qwen => "npm install -g @qwen-code/qwen-code",
-            Provider::Amp => "npm install -g @sourcegraph/amp",
-            Provider::OpenCode => "npm install -g opencode-ai",
+            // Anthropic's own installer: no Node needed.
+            Provider::Claude if cfg!(windows) => "irm https://claude.ai/install.ps1 | iex".into(),
+            Provider::Claude => "curl -fsSL https://claude.ai/install.sh | bash".into(),
+            Provider::Codex => npm("@openai/codex"),
+            Provider::Gemini => npm("@google/gemini-cli"),
+            Provider::Cursor if cfg!(windows) => "irm 'https://cursor.com/install?win32=true' | iex".into(),
+            Provider::Cursor => "curl https://cursor.com/install -fsS | bash".into(),
+            Provider::Qwen => npm("@qwen-code/qwen-code"),
+            Provider::Amp => npm("@sourcegraph/amp"),
+            Provider::OpenCode => npm("opencode-ai"),
         }
     }
 
@@ -182,11 +228,10 @@ impl Provider {
     /// The installed program: a real .exe is run directly, an npm shim through cmd.
     pub fn find(self) -> Option<PathBuf> {
         let name = self.exe();
-        let h = home();
         let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
             .map(|p| std::env::split_paths(&p).collect())
             .unwrap_or_default();
-        dirs.push(h.join(".local").join("bin"));
+        dirs.extend(extra_dirs());
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             let local = Path::new(&local);
             // The Codex desktop app keeps its own codex.exe, one folder per version.
@@ -454,6 +499,7 @@ pub fn start(p: Provider, exe: &Path, root: &Path, mode: usize, session: Option<
         c
     };
     c.current_dir(root)
+        .env("PATH", path_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

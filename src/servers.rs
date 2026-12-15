@@ -210,7 +210,11 @@ impl Server {
                         .parent()
                         .unwrap_or(Path::new(""))
                         .join(if cfg!(windows) { "node_modules/npm/bin/npm-cli.js" } else { "../lib/node_modules/npm/bin/npm-cli.js" });
+                    // Packages' install scripts run `node`: KI's own when the machine has none.
+                    let mut path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
+                    path.insert(0, node.parent().unwrap_or(Path::new("")).to_path_buf());
                     run(Command::new(&node)
+                        .env("PATH", std::env::join_paths(path).unwrap_or_default())
                         .arg(npm)
                         .args(["install", "--no-audit", "--no-fund", "--prefix"])
                         .arg(d)
