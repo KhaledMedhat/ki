@@ -191,7 +191,6 @@ pub const ACCENT_SOFT: u32 = 0x8fa3c41f;
 pub const ACCENT_LINE: u32 = 0x8fa3c44d;
 /// A row under the pointer: a breath of the accent, so hovering has some colour.
 pub const ACCENT_HOVER: u32 = 0x8fa3c414;
-pub const CLOSE_HOVER: u32 = 0xe81123ff;
 // Source control letters (VS Code's)
 pub const GIT_ADDED: u32 = 0x81b88bff;
 pub const GIT_MODIFIED: u32 = 0xe2c08dff;
@@ -238,7 +237,7 @@ pub const ROW_H: f32 = 30.; // tree, open editors, menu rows: big enough to hit
 pub const ITEM_H: f32 = 36.; // popover items
 pub const TAB_H: f32 = 32.;
 pub const STATUS_H: f32 = 32.;
-pub const AGENT_W: f32 = 380.;
+pub const AGENT_W: f32 = 400.;
 pub const SIDEBAR_W: f32 = 280.;
 pub const GUTTER_W: f32 = 64.;
 pub const ICON: f32 = 18.;
@@ -576,7 +575,6 @@ mod tests {
         assert_eq!(map(1, 0, ON_ACCENT), 0xffffffff); // white on light themes' dark accents
         assert_eq!(map(2, 0, ON_ACCENT), ON_ACCENT);
         assert_eq!(map(0, 2, ACCENT_SOFT), 0x8fb59c1f);
-        assert_eq!(map(1, 0, CLOSE_HOVER), CLOSE_HOVER);
         assert_eq!(map(0, 2, FOCUS), 0x8fb59cff); // Sage accent on Dark
         assert_eq!(map(5, 2, FOCUS), 0x4f7a5cff); // its light shade on Paper
         assert_eq!(map(0, 2, CODE_SELECT), 0x8fb59c40);

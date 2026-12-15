@@ -18,12 +18,17 @@ pub struct Session {
     pub ext: Value,
 }
 
-fn file(root: &Path) -> PathBuf {
+/// The name a project's own files go by in KI's folder.
+pub fn project_key(root: &Path) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     root.to_string_lossy().to_lowercase().hash(&mut h);
+    format!("{:x}", h.finish())
+}
+
+fn file(root: &Path) -> PathBuf {
     crate::settings::config_dir()
         .join("sessions")
-        .join(format!("{:x}.json", h.finish()))
+        .join(format!("{}.json", project_key(root)))
 }
 
 impl Session {

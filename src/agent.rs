@@ -255,7 +255,7 @@ impl Provider {
         let mut add = |xs: &[&str]| a.extend(xs.iter().map(|x| x.to_string()));
         match self {
             Provider::Claude => {
-                add(&["-p", "--output-format", "stream-json", "--verbose", "--permission-mode"]);
+                add(&["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode"]);
                 add(&[["plan", "acceptEdits", "bypassPermissions"][mode]]);
                 if let Some(m) = model {
                     add(&["--model", m]);
@@ -338,6 +338,23 @@ impl Provider {
     }
 }
 
+/// One tool call: what it worked on and what came of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Step {
+    pub id: String,
+    pub name: String,
+    /// The gist of its input (a file, a command).
+    pub gist: String,
+    /// Its output, or the lines it changed (each starting with +, - or a space).
+    pub body: String,
+    pub adds: u32,
+    pub dels: u32,
+    pub failed: bool,
+}
+
+/// How much of one of the plan's limits is used: (name, percent, when it resets in unix seconds).
+pub type Limit = (String, u32, u64);
+
 /// What happened during a turn.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -346,8 +363,16 @@ pub enum Event {
     Text(String),
     /// More of the text being written (agents that stream it in pieces).
     Delta(String),
-    /// A tool call: its name and the gist (a file, a command).
-    Tool(String, String),
+    /// A tool call starting.
+    Tool(Step),
+    /// What came of the tool call with this id (name and gist are empty).
+    Output(Step),
+    /// The model answering.
+    Model(String),
+    /// Tokens the conversation takes of the model's context, and that context's size;
+    /// 0 for the one not reported.
+    Context(u64, u64),
+    Limits(Vec<Limit>),
     /// A file the agent wrote.
     File(String),
     /// The turn ended; with an error message if it failed.
@@ -360,7 +385,7 @@ fn s(v: &Value) -> String {
 
 /// The gist of a tool call's input: the file, command, pattern or address it works on.
 fn gist(i: &Value) -> String {
-    ["file_path", "path", "absolute_path", "filePath", "command", "pattern", "url", "query", "description"]
+    ["file_path", "absolute_path", "filePath", "command", "pattern", "url", "query", "path", "description"]
         .iter()
         .map(|k| s(&i[*k]))
         .find(|x| !x.is_empty())
@@ -371,6 +396,46 @@ fn writes(tool: &str) -> bool {
     matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "write_file" | "replace" | "edit" | "write" | "edit_file" | "editToolCall" | "writeToolCall")
 }
 
+/// Keeps a tool's output to a size worth showing.
+fn short(t: &str) -> String {
+    match t.char_indices().nth(8000) {
+        Some((i, _)) => format!("{}\n…", &t[..i]),
+        None => t.trim_end().to_string(),
+    }
+}
+
+/// A tool result's text: a string, or a list of {text} parts.
+fn result_text(v: &Value) -> String {
+    match v.as_array() {
+        Some(parts) => parts.iter().map(|p| s(&p["text"])).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n"),
+        None => s(v),
+    }
+}
+
+/// What an edit changed, from Claude Code's `structuredPatch`; a new file is all added lines.
+fn patch(r: &Value) -> Option<(String, u32, u32)> {
+    let mut lines: Vec<String> = vec![];
+    for (i, h) in r["structuredPatch"].as_array()?.iter().enumerate() {
+        if i > 0 {
+            lines.push(" …".into());
+        }
+        lines.extend(h["lines"].as_array().into_iter().flatten().map(s));
+    }
+    if lines.is_empty() && r["type"] == "create" {
+        lines.extend(r["content"].as_str()?.lines().map(|l| format!("+{l}")));
+    }
+    let n = |c: char| lines.iter().filter(|l| l.starts_with(c)).count() as u32;
+    (!lines.is_empty()).then(|| (short(&lines.join("\n")), n('+'), n('-')))
+}
+
+/// The tokens one request held: what went in, cached or not, and what came out.
+fn tokens(u: &Value) -> u64 {
+    ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"]
+        .iter()
+        .filter_map(|k| u[*k].as_u64())
+        .sum()
+}
+
 /// Events in one line of the stream-json the Claude family speaks (Claude Code, Cursor
 /// Agent, Amp) and of Gemini CLI / Qwen Code's, and of OpenCode's `--format json`.
 pub fn parse_claude(line: &str) -> Vec<Event> {
@@ -378,23 +443,57 @@ pub fn parse_claude(line: &str) -> Vec<Event> {
         return vec![];
     };
     let mut out = vec![];
-    let tool = |out: &mut Vec<Event>, name: String, input: &Value| {
-        let g = gist(input);
+    let tool = |out: &mut Vec<Event>, id: String, name: String, input: &Value| {
+        let gist = gist(input);
         if writes(&name) {
-            out.push(Event::File(g.clone()));
+            out.push(Event::File(gist.clone()));
         }
-        out.push(Event::Tool(name, g));
+        out.push(Event::Tool(Step { id, name, gist, ..Default::default() }));
     };
+    // A helper agent's own talk is not the answer; its tool calls still show.
+    let helper = v["parent_tool_use_id"].is_string();
     match v["type"].as_str() {
-        Some("system") if v["subtype"] == "init" => out.push(Event::Session(s(&v["session_id"]))),
-        Some("init") => out.push(Event::Session(s(&v["session_id"]))),
+        Some("system") if v["subtype"] != "init" => {}
+        Some("system" | "init") => {
+            out.push(Event::Session(s(&v["session_id"])));
+            out.push(Event::Model(s(&v["model"])));
+        }
+        Some("stream_event") if !helper => {
+            if v["event"]["delta"]["type"] == "text_delta" {
+                out.push(Event::Delta(s(&v["event"]["delta"]["text"])));
+            }
+        }
+        Some("rate_limit_event") => {
+            let w = &v["rate_limit_info"]["unifiedWindows"];
+            let l = [("5-hour limit", "five_hour"), ("Weekly limit", "seven_day")]
+                .iter()
+                .filter_map(|(name, k)| {
+                    let used = w[*k]["utilization"].as_f64()?;
+                    Some((name.to_string(), (used * 100.).round() as u32, w[*k]["resetsAt"].as_u64().unwrap_or(0)))
+                })
+                .collect::<Vec<_>>();
+            if !l.is_empty() {
+                out.push(Event::Limits(l));
+            }
+        }
         Some("assistant") => {
             for c in v["message"]["content"].as_array().into_iter().flatten() {
                 match c["type"].as_str() {
-                    Some("text") => out.push(Event::Text(s(&c["text"]))),
-                    Some("tool_use") => tool(&mut out, s(&c["name"]), &c["input"]),
+                    Some("text") if !helper => out.push(Event::Text(s(&c["text"]))),
+                    Some("tool_use") => tool(&mut out, s(&c["id"]), s(&c["name"]), &c["input"]),
                     _ => {}
                 }
+            }
+            let used = tokens(&v["message"]["usage"]);
+            if used > 0 && !helper {
+                out.push(Event::Context(used, 0));
+            }
+        }
+        Some("user") => {
+            for c in v["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_result") {
+                let failed = c["is_error"].as_bool().unwrap_or(false);
+                let (body, adds, dels) = patch(&v["tool_use_result"]).unwrap_or_else(|| (short(&result_text(&c["content"])), 0, 0));
+                out.push(Event::Output(Step { id: s(&c["tool_use_id"]), body, adds, dels, failed, ..Default::default() }));
             }
         }
         // Gemini: {"type":"message","role":"assistant","content":"…","delta":true}
@@ -403,11 +502,15 @@ pub fn parse_claude(line: &str) -> Vec<Event> {
             out.push(if v["delta"].as_bool().unwrap_or(false) { Event::Delta(t) } else { Event::Text(t) });
         }
         // Gemini: {"type":"tool_use","tool_name":"…","parameters":{…}}
-        Some("tool_use") if v["tool_name"].is_string() => tool(&mut out, s(&v["tool_name"]), &v["parameters"]),
+        Some("tool_use") if v["tool_name"].is_string() => tool(&mut out, s(&v["tool_id"]), s(&v["tool_name"]), &v["parameters"]),
+        Some("tool_result") if v["tool_id"].is_string() => {
+            let body = [s(&v["output"]), s(&v["error"]["message"])].into_iter().find(|b| !b.is_empty()).unwrap_or_default();
+            out.push(Event::Output(Step { id: s(&v["tool_id"]), body: short(&body), failed: v["status"] == "error", ..Default::default() }));
+        }
         // Cursor: {"type":"tool_call","subtype":"started","tool_call":{"readToolCall":{"args":{…}}}}
         Some("tool_call") if v["subtype"] == "started" => {
             if let Some((name, call)) = v["tool_call"].as_object().and_then(|o| o.iter().next()) {
-                tool(&mut out, name.clone(), &call["args"]);
+                tool(&mut out, s(&v["call_id"]), name.clone(), &call["args"]);
             }
         }
         // OpenCode: {"type":"text","sessionID":"…","part":{"text":"…"}}
@@ -417,9 +520,17 @@ pub fn parse_claude(line: &str) -> Vec<Event> {
         }
         Some("tool_use") if v["part"].is_object() => {
             out.push(Event::Session(s(&v["sessionID"])));
-            tool(&mut out, s(&v["part"]["tool"]), &v["part"]["state"]["input"]);
+            let (id, state) = (s(&v["part"]["callID"]), &v["part"]["state"]);
+            tool(&mut out, id.clone(), s(&v["part"]["tool"]), &state["input"]);
+            // OpenCode reports a call once it is over, its output included.
+            out.push(Event::Output(Step { id, body: short(&s(&state["output"])), failed: state["status"] == "error", ..Default::default() }));
         }
         Some("result") => {
+            // The window of the model that did the talking, not of a small helper model.
+            let window = v["modelUsage"].as_object().into_iter().flatten().max_by_key(|(_, m)| m["cacheReadInputTokens"].as_u64()).and_then(|(_, m)| m["contextWindow"].as_u64());
+            if let Some(w) = window {
+                out.push(Event::Context(0, w));
+            }
             let failed = v["is_error"].as_bool().unwrap_or(false) || v["status"] == "error";
             let msg = [s(&v["result"]), s(&v["error"]["message"]), s(&v["error"])].into_iter().find(|m| !m.is_empty());
             out.push(Event::Done(failed.then(|| msg.unwrap_or_else(|| "The agent stopped".into()))));
@@ -430,7 +541,7 @@ pub fn parse_claude(line: &str) -> Vec<Event> {
         }
         _ => {}
     }
-    out.retain(|e| !matches!(e, Event::Session(x) if x.is_empty()));
+    out.retain(|e| !matches!(e, Event::Session(x) | Event::Model(x) if x.is_empty()));
     out
 }
 
@@ -445,14 +556,20 @@ pub fn parse_codex(line: &str) -> Vec<Event> {
     match v["type"].as_str() {
         Some("thread.started") => out.push(Event::Session(s(&v["thread_id"]))),
         Some("item.started") if item["type"] == "command_execution" => {
-            out.push(Event::Tool("Run".into(), s(&item["command"])))
+            out.push(Event::Tool(Step { id: s(&item["id"]), name: "Run".into(), gist: s(&item["command"]), ..Default::default() }))
         }
         Some("item.completed") => match item["type"].as_str() {
             Some("agent_message") => out.push(Event::Text(s(&item["text"]))),
+            Some("command_execution") => out.push(Event::Output(Step {
+                id: s(&item["id"]),
+                body: short(&s(&item["aggregated_output"])),
+                failed: item["exit_code"].as_i64().is_some_and(|c| c != 0),
+                ..Default::default()
+            })),
             Some("file_change") => {
                 for c in item["changes"].as_array().into_iter().flatten() {
                     out.push(Event::File(s(&c["path"])));
-                    out.push(Event::Tool("Edit".into(), s(&c["path"])));
+                    out.push(Event::Tool(Step { name: "Edit".into(), gist: s(&c["path"]), ..Default::default() }));
                 }
             }
             _ => {}
@@ -471,15 +588,24 @@ pub struct Run {
     pub events: Receiver<Event>,
 }
 
-impl Run {
-    pub fn stop(&mut self) {
-        let _ = self.child.kill();
-    }
-}
-
 impl Drop for Run {
+    /// Stops the agent: the whole tree, as npm's shim is a cmd with the agent under it.
     fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return; // already over
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &self.child.id().to_string()])
+                .creation_flags(0x0800_0000)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -558,12 +684,16 @@ pub fn start(p: Provider, exe: &Path, root: &Path, mode: usize, session: Option<
 mod tests {
     use super::*;
 
+    fn step(id: &str, name: &str, gist: &str) -> Event {
+        Event::Tool(Step { id: id.into(), name: name.into(), gist: gist.into(), ..Default::default() })
+    }
+
     #[test]
     fn claude_stream_becomes_events() {
         let lines = [
             r#"{"type":"system","subtype":"init","session_id":"abc","tools":[]}"#,
             r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Looking."},{"type":"tool_use","name":"Edit","input":{"file_path":"src/a.rs","old_string":"x"}}]}}"#,
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e","content":"ok"}]},"tool_use_result":{"structuredPatch":[{"lines":[" a","-b","+c","+d"]}]}}"#,
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}"#,
             r#"{"type":"result","subtype":"success","is_error":false,"result":"Done."}"#,
             "not json",
@@ -575,14 +705,42 @@ mod tests {
                 Event::Session("abc".into()),
                 Event::Text("Looking.".into()),
                 Event::File("src/a.rs".into()),
-                Event::Tool("Edit".into(), "src/a.rs".into()),
-                Event::Tool("Bash".into(), "cargo test".into()),
+                step("", "Edit", "src/a.rs"),
+                Event::Output(Step { id: "e".into(), body: " a\n-b\n+c\n+d".into(), adds: 2, dels: 1, ..Default::default() }),
+                step("", "Bash", "cargo test"),
                 Event::Done(None),
             ]
         );
         assert_eq!(
             parse_claude(r#"{"type":"result","is_error":true,"result":"Invalid API key"}"#),
             vec![Event::Done(Some("Invalid API key".into()))]
+        );
+    }
+
+    #[test]
+    fn claude_reports_context_limits_and_failures() {
+        let ev: Vec<Event> = [
+            r#"{"type":"system","subtype":"hook_started","session_id":"x"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.39,"resetsAt":9},"seven_day":{"utilization":0.93,"resetsAt":7}}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"t","message":{"content":[{"type":"text","text":"helper"}],"usage":{"input_tokens":9}}}"#,
+            r#"{"type":"assistant","message":{"content":[],"usage":{"input_tokens":2,"cache_read_input_tokens":40,"output_tokens":8}}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","is_error":true,"content":[{"type":"text","text":"no"}]}]}}"#,
+            r#"{"type":"result","modelUsage":{"small":{"cacheReadInputTokens":0,"contextWindow":1},"big":{"cacheReadInputTokens":5,"contextWindow":200000}}}"#,
+        ]
+        .iter()
+        .flat_map(|l| parse_claude(l))
+        .collect();
+        assert_eq!(
+            ev,
+            vec![
+                Event::Limits(vec![("5-hour limit".into(), 39, 9), ("Weekly limit".into(), 93, 7)]),
+                Event::Delta("Hi".into()),
+                Event::Context(50, 0),
+                Event::Output(Step { id: "b".into(), body: "no".into(), failed: true, ..Default::default() }),
+                Event::Context(0, 200000),
+                Event::Done(None),
+            ]
         );
     }
 
@@ -601,9 +759,10 @@ mod tests {
             ev,
             vec![
                 Event::Session("g1".into()),
+                Event::Model("gemini-2.5-pro".into()),
                 Event::Delta("Hel".into()),
                 Event::File("a.ts".into()),
-                Event::Tool("write_file".into(), "a.ts".into()),
+                step("t", "write_file", "a.ts"),
                 Event::Done(None),
             ]
         );
@@ -614,7 +773,7 @@ mod tests {
         // Cursor Agent
         assert_eq!(
             parse_claude(r#"{"type":"tool_call","subtype":"started","tool_call":{"editToolCall":{"args":{"path":"b.rs"}}}}"#),
-            vec![Event::File("b.rs".into()), Event::Tool("editToolCall".into(), "b.rs".into())]
+            vec![Event::File("b.rs".into()), step("", "editToolCall", "b.rs")]
         );
         // OpenCode
         assert_eq!(
@@ -637,9 +796,9 @@ mod tests {
             ev,
             vec![
                 Event::Session("t1".into()),
-                Event::Tool("Run".into(), "ls".into()),
+                step("1", "Run", "ls"),
                 Event::File("a.py".into()),
-                Event::Tool("Edit".into(), "a.py".into()),
+                step("", "Edit", "a.py"),
                 Event::Text("Fixed.".into()),
                 Event::Done(None),
             ]

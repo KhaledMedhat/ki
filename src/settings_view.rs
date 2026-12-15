@@ -155,6 +155,7 @@ impl Ki {
             }
             Key::AutoClose => editor::set_auto_close(s.on(Key::AutoClose)),
             Key::SidebarWidth => self.sidebar_w = s.get(Key::SidebarWidth),
+            Key::AgentWidth => self.agent_w = s.get(Key::AgentWidth),
             Key::Exclude => {
                 set_exclude(s.text_of(Key::Exclude));
                 self.tree_refresh();
