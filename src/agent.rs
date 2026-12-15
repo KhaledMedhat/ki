@@ -1,17 +1,20 @@
 //! The agent panel's engine. KI hosts no AI: it runs the coding agent the user already
-//! has (Claude Code, Codex, Gemini CLI, Cursor, Qwen Code, Amp, OpenCode) in its headless
+//! has (Claude Code, Codex, Antigravity, Gemini CLI, Cursor, Qwen Code, Amp, OpenCode) in its headless
 //! JSON mode, signed in with their own account, and turns the event stream into chat messages.
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Provider {
     Claude,
     Codex,
+    Antigravity,
     Gemini,
     Cursor,
     Qwen,
@@ -19,8 +22,8 @@ pub enum Provider {
     OpenCode,
 }
 
-pub const PROVIDERS: [Provider; 7] =
-    [Provider::Claude, Provider::Codex, Provider::Gemini, Provider::Cursor, Provider::Qwen, Provider::Amp, Provider::OpenCode];
+pub const PROVIDERS: [Provider; 8] =
+    [Provider::Claude, Provider::Codex, Provider::Antigravity, Provider::Gemini, Provider::Cursor, Provider::Qwen, Provider::Amp, Provider::OpenCode];
 
 /// How much the agent may do without asking (headless runs cannot ask).
 pub const MODES: [&str; 3] = ["Plan", "Edit files", "Full access"];
@@ -40,6 +43,7 @@ fn extra_dirs() -> Vec<PathBuf> {
     let mut d = vec![home().join(".local").join("bin")];
     if cfg!(windows) {
         d.extend(std::env::var_os("APPDATA").map(|a| Path::new(&a).join("npm")));
+        d.extend(std::env::var_os("LOCALAPPDATA").map(|a| Path::new(&a).join("agy").join("bin")));
         d.extend(std::env::var_os("ProgramFiles").map(|a| Path::new(&a).join("nodejs")));
     }
     d
@@ -73,6 +77,7 @@ impl Provider {
         match self {
             Provider::Claude => "claude",
             Provider::Codex => "codex",
+            Provider::Antigravity => "antigravity",
             Provider::Gemini => "gemini",
             Provider::Cursor => "cursor",
             Provider::Qwen => "qwen",
@@ -85,6 +90,7 @@ impl Provider {
         match self {
             Provider::Claude => "Claude Code",
             Provider::Codex => "Codex",
+            Provider::Antigravity => "Antigravity",
             Provider::Gemini => "Gemini CLI",
             Provider::Cursor => "Cursor Agent",
             Provider::Qwen => "Qwen Code",
@@ -98,7 +104,9 @@ impl Provider {
         match self {
             Provider::Claude => "Anthropic",
             Provider::Codex => "OpenAI",
-            Provider::Gemini => "Google",
+            Provider::Antigravity => "Google, works with a free account",
+            // Google ended free and personal accounts here in June 2026.
+            Provider::Gemini => "Google, needs a Gemini API key",
             Provider::Cursor => "Cursor",
             Provider::Qwen => "Alibaba Qwen",
             Provider::Amp => "Sourcegraph",
@@ -110,6 +118,7 @@ impl Provider {
         match self {
             Provider::Claude => "claude",
             Provider::Codex => "codex",
+            Provider::Antigravity => "agy",
             Provider::Gemini => "gemini",
             Provider::Cursor => "cursor-agent",
             Provider::Qwen => "qwen",
@@ -140,6 +149,8 @@ impl Provider {
             Provider::Claude if cfg!(windows) => "irm https://claude.ai/install.ps1 | iex".into(),
             Provider::Claude => "curl -fsSL https://claude.ai/install.sh | bash".into(),
             Provider::Codex => npm("@openai/codex"),
+            Provider::Antigravity if cfg!(windows) => "irm https://antigravity.google/cli/install.ps1 | iex".into(),
+            Provider::Antigravity => "curl -fsSL https://antigravity.google/cli/install.sh | bash".into(),
             Provider::Gemini => npm("@google/gemini-cli"),
             Provider::Cursor if cfg!(windows) => "irm 'https://cursor.com/install?win32=true' | iex".into(),
             Provider::Cursor => "curl https://cursor.com/install -fsS | bash".into(),
@@ -154,6 +165,7 @@ impl Provider {
         match self {
             Provider::Claude => "claude /login",
             Provider::Codex => "codex login",
+            Provider::Antigravity => "agy login",
             Provider::Gemini => "gemini",
             Provider::Cursor => "cursor-agent login",
             Provider::Qwen => "qwen",
@@ -167,6 +179,7 @@ impl Provider {
         match self {
             Provider::Claude => Some("claude /logout"),
             Provider::Codex => Some("codex logout"),
+            Provider::Antigravity => Some("agy logout"),
             Provider::Cursor => Some("cursor-agent logout"),
             Provider::Amp => Some("amp logout"),
             Provider::OpenCode => Some("opencode auth logout"),
@@ -186,7 +199,9 @@ impl Provider {
         match self {
             Provider::Claude => file(&[".claude", ".credentials.json"]) || has_env("ANTHROPIC_API_KEY"),
             Provider::Codex => file(&[".codex", "auth.json"]) || has_env("OPENAI_API_KEY"),
-            Provider::Gemini => file(&[".gemini", "oauth_creds.json"]) || has_env("GEMINI_API_KEY") || has_env("GOOGLE_API_KEY"),
+            Provider::Antigravity => agy_state().0,
+            // Its sign-in page leaves the key in the system's keyring and the choice here.
+            Provider::Gemini => std::fs::read_to_string(h.join(".gemini").join("settings.json")).is_ok_and(|t| t.contains("selectedType")) || has_env("GEMINI_API_KEY") || has_env("GOOGLE_API_KEY"),
             Provider::Cursor => std::fs::read_to_string(h.join(".cursor").join("cli-config.json")).is_ok_and(|t| t.contains("authInfo")) || has_env("CURSOR_API_KEY"),
             Provider::Qwen => file(&[".qwen", "oauth_creds.json"]) || has_env("DASHSCOPE_API_KEY"),
             Provider::Amp => data("amp/secrets.json") || has_env("AMP_API_KEY"),
@@ -218,7 +233,8 @@ impl Provider {
                     }
                 }
             }
-            Provider::Gemini => named(&mut v, &[("Gemini 2.5 Pro", "gemini-2.5-pro"), ("Gemini 2.5 Flash", "gemini-2.5-flash")]),
+            Provider::Antigravity => v.extend(agy_state().1),
+            Provider::Gemini => named(&mut v, &[("Gemini 3.1 Pro", "gemini-3.1-pro-preview"), ("Gemini 3 Flash", "gemini-3-flash-preview"), ("Gemini 2.5 Pro", "gemini-2.5-pro"), ("Gemini 2.5 Flash", "gemini-2.5-flash")]),
             Provider::Cursor => named(&mut v, &[("GPT-5", "gpt-5"), ("Sonnet 4.5", "sonnet-4.5"), ("Opus 4.1", "opus-4.1")]),
             Provider::Qwen | Provider::Amp | Provider::OpenCode => {}
         }
@@ -279,9 +295,21 @@ impl Provider {
                 }
                 a.push("-".into()); // read the prompt from stdin
             }
+            // No -p: it would take the next argument as the prompt.
+            Provider::Antigravity => {
+                add(&["--input-format", "stream-json", "--output-format", "stream-json"]);
+                add([&["--mode", "plan"][..], &["--mode", "accept-edits"], &["--dangerously-skip-permissions"]][mode]);
+                if let Some(m) = model {
+                    add(&["--model", m]);
+                }
+                if let Some(s) = session {
+                    add(&["--conversation", s]);
+                }
+            }
             // Gemini CLI and its fork Qwen Code read a piped prompt and stream JSON.
             Provider::Gemini | Provider::Qwen => {
-                add(&["--output-format", "stream-json", "--approval-mode", ["default", "auto_edit", "yolo"][mode]]);
+                add(&["--output-format", "stream-json", "--approval-mode"]);
+                add(&[["plan", if self == Provider::Qwen { "auto-edit" } else { "auto_edit" }, "yolo"][mode]]);
                 if let Some(m) = model {
                     add(&["-m", m]);
                 }
@@ -338,6 +366,43 @@ impl Provider {
     }
 }
 
+/// Antigravity's account and models, asked of `agy` itself as it keeps its sign-in in the
+/// system's keyring. Answers with what is known and looks again in the background.
+fn agy_state() -> (bool, Vec<(String, String)>) {
+    type State = (Option<Instant>, bool, Vec<(String, String)>);
+    static STATE: Mutex<State> = Mutex::new((None, false, vec![]));
+    let mut st = STATE.lock().unwrap();
+    let stale = st.0.is_none_or(|t| t.elapsed() > Duration::from_secs(if st.1 { 60 } else { 5 }));
+    if stale && let Some(exe) = Provider::Antigravity.find() {
+        st.0 = Some(Instant::now());
+        std::thread::spawn(move || {
+            let ask = |args: &[&str]| {
+                let mut c = Command::new(&exe);
+                c.args(args).stdin(Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    c.creation_flags(0x0800_0000);
+                }
+                c.output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            };
+            let signed = ask(&["login", "--status"]).is_some();
+            let models = if signed { agy_models(&ask(&["models"]).unwrap_or_default()) } else { vec![] };
+            *STATE.lock().unwrap() = (Some(Instant::now()), signed, models);
+        });
+    }
+    (st.1, st.2.clone())
+}
+
+/// `agy models`: a name for --model, spaces, then its label, a line each.
+fn agy_models(out: &str) -> Vec<(String, String)> {
+    out.lines()
+        .filter_map(|l| l.trim().split_once("  "))
+        .filter(|(slug, _)| plain(slug))
+        .map(|(slug, label)| (label.trim().to_string(), slug.to_string()))
+        .collect()
+}
+
 /// One tool call: what it worked on and what came of it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Step {
@@ -385,7 +450,7 @@ fn s(v: &Value) -> String {
 
 /// The gist of a tool call's input: the file, command, pattern or address it works on.
 fn gist(i: &Value) -> String {
-    ["file_path", "absolute_path", "filePath", "command", "pattern", "url", "query", "path", "description"]
+    ["file_path", "absolute_path", "filePath", "command", "pattern", "url", "query", "path", "description", "CommandLine", "TargetFile", "AbsolutePath", "Pattern", "Query", "SearchPath", "DirectoryPath", "Url"]
         .iter()
         .map(|k| s(&i[*k]))
         .find(|x| !x.is_empty())
@@ -393,7 +458,7 @@ fn gist(i: &Value) -> String {
 }
 
 fn writes(tool: &str) -> bool {
-    matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "write_file" | "replace" | "edit" | "write" | "edit_file" | "editToolCall" | "writeToolCall")
+    matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "write_file" | "replace" | "edit" | "write" | "edit_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" | "editToolCall" | "writeToolCall")
 }
 
 /// Keeps a tool's output to a size worth showing.
@@ -545,8 +610,117 @@ pub fn parse_claude(line: &str) -> Vec<Event> {
     out
 }
 
+/// Events in one line of Antigravity's `--output-format stream-json`.
+// ponytail: from its documentation; its tool steps have not been seen live (needs an account).
+pub fn parse_agy(line: &str) -> Vec<Event> {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    match v["event"].as_str() {
+        Some("init") => {
+            out.push(Event::Session(s(&v["conversation_id"])));
+            out.push(Event::Model(s(&v["init"]["model"])));
+        }
+        Some("step_update") => {
+            let u = &v["step_update"];
+            if u["step_type"] == "agent_response" {
+                out.push(Event::Delta(s(&u["text_delta"])));
+                out.push(Event::Context(u["usage"]["total_tokens"].as_u64().unwrap_or(0), 0));
+            } else if u["step_type"] == "tool" {
+                let (id, info) = (u["step_index"].to_string(), &u["tool_info"]);
+                let name = [s(&u["tool_name"]), s(&info["name"])].into_iter().find(|n| !n.is_empty()).unwrap_or_default();
+                let gist = gist(&info["parameters"]);
+                if writes(&name) && !gist.is_empty() {
+                    out.push(Event::File(gist.clone()));
+                }
+                // Sent again when it ends; `Chat::take` keeps one step.
+                out.push(Event::Tool(Step { id: id.clone(), name, gist, ..Default::default() }));
+                if u["state"] == "DONE" {
+                    let failed = info["error"].is_object();
+                    let body = if failed { s(&info["error"]["message"]) } else { s(&info["output"]) };
+                    out.push(Event::Output(Step { id, body: short(&body), failed, ..Default::default() }));
+                }
+            }
+        }
+        Some("result") => {
+            let r = &v["result"];
+            let msg = [s(&r["error"]), s(&r["error"]["message"])].into_iter().find(|m| !m.is_empty());
+            out.push(Event::Done((r["status"] != "SUCCESS").then(|| msg.unwrap_or_else(|| "The agent stopped".into()))));
+        }
+        _ => {}
+    }
+    out.retain(|e| !matches!(e, Event::Session(x) | Event::Model(x) | Event::Delta(x) if x.is_empty()) && *e != Event::Context(0, 0));
+    out
+}
+
+/// The command inside `"…\powershell.exe" -Command '…'` or `bash -lc '…'`, as Codex wraps
+/// what it runs (quoted the POSIX way, on Windows too).
+fn unwrap_shell(c: &str) -> String {
+    let Some((head, rest)) = c.split_once(" -Command ").or_else(|| c.split_once(" -lc ")) else {
+        return c.into();
+    };
+    let head = head.to_ascii_lowercase();
+    if !head.contains("powershell") && !head.contains("pwsh") && !head.trim_end_matches('"').ends_with("sh") {
+        return c.into();
+    }
+    let (mut out, mut quote, mut it) = (String::new(), None, rest.chars().peekable());
+    while let Some(ch) = it.next() {
+        match (quote, ch) {
+            (Some(q), _) if ch == q => quote = None,
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, '\\') => out.extend(it.next()),
+            (Some('"'), '\\') if it.peek().is_some_and(|n| "\\\"$`".contains(*n)) => out.extend(it.next()),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// What Codex's own record of a session says it does not put in the stream: the model, the
+/// context it fills and the plan's limits.
+fn codex_record(text: &str) -> Vec<Event> {
+    let last = |kind: &str| {
+        text.lines().rev().filter(|l| l.contains(kind)).find_map(|l| {
+            let v: Value = serde_json::from_str(l).ok()?;
+            (v["type"] == kind || v["payload"]["type"] == kind).then(|| v["payload"].clone())
+        })
+    };
+    let mut out = vec![];
+    if let Some(m) = last("turn_context").and_then(|p| p["model"].as_str().map(String::from)) {
+        out.push(Event::Model(m));
+    }
+    let Some(p) = last("token_count") else { return out };
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    out.push(Event::Context(n(&p["info"]["last_token_usage"]["total_tokens"]), n(&p["info"]["model_context_window"])));
+    let limits: Vec<Limit> = ["primary", "secondary"]
+        .iter()
+        .filter_map(|k| {
+            let l = &p["rate_limits"][*k];
+            let name = match n(&l["window_minutes"]) {
+                0 => return None,
+                10080 => "Weekly limit".into(),
+                40000..=45000 => "Monthly limit".into(),
+                m if m >= 2880 => format!("{}-day limit", m / 1440),
+                m => format!("{}-hour limit", m.div_ceil(60)),
+            };
+            Some((name, l["used_percent"].as_f64()?.round() as u32, n(&l["resets_at"])))
+        })
+        .collect();
+    if !limits.is_empty() {
+        out.push(Event::Limits(limits));
+    }
+    out
+}
+
+/// The file under `dir` whose name ends with `end`, newest folders first.
+fn file_ending(dir: &Path, end: &str) -> Option<PathBuf> {
+    let mut all: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
+    all.sort();
+    all.into_iter().rev().find_map(|p| if p.is_dir() { file_ending(&p, end) } else { p.to_string_lossy().ends_with(end).then_some(p) })
+}
+
 /// Events in one line of `codex exec --json`.
-// ponytail: written from Codex's documented event shapes; Codex was not installed to check.
 pub fn parse_codex(line: &str) -> Vec<Event> {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return vec![];
@@ -556,7 +730,7 @@ pub fn parse_codex(line: &str) -> Vec<Event> {
     match v["type"].as_str() {
         Some("thread.started") => out.push(Event::Session(s(&v["thread_id"]))),
         Some("item.started") if item["type"] == "command_execution" => {
-            out.push(Event::Tool(Step { id: s(&item["id"]), name: "Run".into(), gist: s(&item["command"]), ..Default::default() }))
+            out.push(Event::Tool(Step { id: s(&item["id"]), name: "Run".into(), gist: unwrap_shell(&s(&item["command"])), ..Default::default() }))
         }
         Some("item.completed") => match item["type"].as_str() {
             Some("agent_message") => out.push(Event::Text(s(&item["text"]))),
@@ -569,14 +743,15 @@ pub fn parse_codex(line: &str) -> Vec<Event> {
             Some("file_change") => {
                 for c in item["changes"].as_array().into_iter().flatten() {
                     out.push(Event::File(s(&c["path"])));
-                    out.push(Event::Tool(Step { name: "Edit".into(), gist: s(&c["path"]), ..Default::default() }));
+                    out.push(Event::Tool(Step { name: if c["kind"] == "add" { "Write" } else { "Edit" }.into(), gist: s(&c["path"]), ..Default::default() }));
                 }
             }
             _ => {}
         },
         Some("turn.completed") => out.push(Event::Done(None)),
         Some("turn.failed") => out.push(Event::Done(Some(s(&v["error"]["message"])))),
-        Some("error") => out.push(Event::Done(Some(s(&v["message"])))),
+        // "Reconnecting... 1/5": it carries on by itself.
+        Some("error") if !s(&v["message"]).starts_with("Reconnecting") => out.push(Event::Done(Some(s(&v["message"])))),
         _ => {}
     }
     out
@@ -614,6 +789,10 @@ impl Drop for Run {
 pub fn start(p: Provider, exe: &Path, root: &Path, mode: usize, session: Option<&str>, model: &str, prompt: &str, images: &[PathBuf]) -> Result<Run, String> {
     let args = p.args(mode, session, model, images);
     let prompt = format!("{prompt}{}", p.image_note(images));
+    let prompt = match p {
+        Provider::Antigravity => format!("{}\n", serde_json::json!({ "event": "user", "message": { "content": prompt } })),
+        _ => prompt,
+    };
     let mut c = if exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd")) {
         // npm installs a .cmd shim; cmd finds it by name. Every argument is fixed text.
         let mut c = Command::new("cmd");
@@ -629,6 +808,10 @@ pub fn start(p: Provider, exe: &Path, root: &Path, mode: usize, session: Option<
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if p == Provider::Gemini && mode > 0 {
+        // In a folder it was never told to trust it drops "Edit files" back to asking.
+        c.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -643,13 +826,25 @@ pub fn start(p: Provider, exe: &Path, root: &Path, mode: usize, session: Option<
     let err = child.stderr.take().unwrap();
     let parse = match p {
         Provider::Codex => parse_codex,
+        Provider::Antigravity => parse_agy,
         _ => parse_claude,
     };
     std::thread::spawn(move || {
         let mut done = false;
         let mut any = false;
+        let mut session = String::new();
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             for e in parse(&line) {
+                if let Event::Session(id) = &e {
+                    session = id.clone();
+                }
+                if p == Provider::Codex && matches!(e, Event::Done(_)) && !session.is_empty() {
+                    let dir = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"));
+                    let text = file_ending(&dir.join("sessions"), &format!("-{session}.jsonl")).and_then(|f| std::fs::read_to_string(f).ok());
+                    for e in codex_record(&text.unwrap_or_default()) {
+                        let _ = tx.send(e);
+                    }
+                }
                 done |= matches!(e, Event::Done(_));
                 any = true;
                 if tx.send(e).is_err() {
@@ -803,6 +998,47 @@ mod tests {
                 Event::Done(None),
             ]
         );
+    }
+
+    #[test]
+    fn codex_commands_and_record_are_read() {
+        let ps = r#""C:\\WINDOWS\\powershell.exe" -Command '$p='"'src/cart.ts'; "'$c -replace '"'\\bsku\\b','id'""#;
+        assert_eq!(unwrap_shell(ps), r"$p='src/cart.ts'; $c -replace '\bsku\b','id'");
+        assert_eq!(unwrap_shell("/bin/bash -lc 'ls -la'"), "ls -la");
+        assert_eq!(unwrap_shell("git log -lc x"), "git log -lc x");
+        assert!(parse_codex(r#"{"type":"error","message":"Reconnecting... 1/5"}"#).is_empty());
+        let rec = r#"{"type":"turn_context","payload":{"model":"gpt-x"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":17824},"model_context_window":258400},"rate_limits":{"primary":{"used_percent":12.4,"window_minutes":43200,"resets_at":9},"secondary":null}}}"#;
+        assert_eq!(
+            codex_record(rec),
+            vec![Event::Model("gpt-x".into()), Event::Context(17824, 258400), Event::Limits(vec![("Monthly limit".into(), 12, 9)])]
+        );
+    }
+
+    #[test]
+    fn antigravity_stream_becomes_events() {
+        let ev: Vec<Event> = [
+            r#"{"event":"init","conversation_id":"c1","init":{"cwd":"/x"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hi"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"write_to_file","tool_info":{"name":"write_to_file","parameters":{"TargetFile":"a.ts"},"output":"ok"}}}"#,
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"Hi"}}"#,
+        ]
+        .iter()
+        .flat_map(|l| parse_agy(l))
+        .collect();
+        assert_eq!(
+            ev,
+            vec![
+                Event::Session("c1".into()),
+                Event::Delta("Hi".into()),
+                Event::File("a.ts".into()),
+                step("2", "write_to_file", "a.ts"),
+                Event::Output(Step { id: "2".into(), body: "ok".into(), ..Default::default() }),
+                Event::Done(None),
+            ]
+        );
+        assert_eq!(parse_agy(r#"{"event":"result","result":{"status":"ERROR","error":"not signed in"}}"#), vec![Event::Done(Some("not signed in".into()))]);
+        assert_eq!(agy_models("gemini-4-x      Gemini 4 (High)\nnot a model\n"), vec![("Gemini 4 (High)".to_string(), "gemini-4-x".to_string())]);
     }
 
     #[test]

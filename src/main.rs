@@ -558,6 +558,8 @@ fn pill_button(id: impl Into<ElementId>, label: impl Into<SharedString>, on: boo
         .text_size(u(SMALL_SIZE))
         .font_weight(FontWeight::SEMIBOLD)
         .bg(rgba(if on { FOCUS } else { RAISED }))
+        .border_1()
+        .border_color(rgba(if on { FOCUS } else { LINE_STRONG }))
         .text_color(rgba(if on { ON_ACCENT } else { TEXT_3 }))
         .when(on, |d| d.cursor_pointer().hover(|s| s.opacity(0.88)))
         .child(label.into())
@@ -6668,6 +6670,9 @@ impl Ki {
     ) -> bool {
         let key = ev.keystroke.key.as_str();
         let plain = !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt;
+        if key == "escape" && self.agent_pick_shut() {
+            return true;
+        }
         if key == "escape" && self.popover != Popover::None {
             self.popover = Popover::None;
             return true;

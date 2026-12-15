@@ -183,13 +183,13 @@ fn step_look(name: &str) -> (&'static str, String) {
         ("edit", "Edited".into())
     } else if has(&["write"]) {
         ("file-plus", "Wrote".into())
-    } else if has(&["fetch", "web"]) {
+    } else if has(&["fetch", "web", "url"]) {
         ("globe", "Web".into())
     } else if has(&["bash", "shell", "run", "command"]) {
         ("terminal", "Ran".into())
-    } else if has(&["read"]) {
+    } else if has(&["read", "view"]) {
         ("file", "Read".into())
-    } else if has(&["grep", "glob", "search", "list"]) || n.starts_with("ls") {
+    } else if has(&["grep", "glob", "search", "list", "find"]) || n.starts_with("ls") {
         ("search", "Searched".into())
     } else if has(&["agent", "task"]) {
         ("sparkles", "Helper".into())
@@ -201,7 +201,7 @@ fn step_look(name: &str) -> (&'static str, String) {
 /// The agent was not allowed to do this step.
 fn needs_ok(s: &Step) -> bool {
     let b = s.body.to_ascii_lowercase();
-    s.failed && ["require approval", "requires approval", "requested permission", "permission denied by"].iter().any(|w| b.contains(w))
+    s.failed && ["require approval", "requires approval", "requested permission", "permission denied by", "run_shell_command\" not found"].iter().any(|w| b.contains(w))
 }
 
 impl AgentMsg {
@@ -334,6 +334,21 @@ impl Chat {
         format!("# {}\n\n{}\n", self.title, parts.collect::<Vec<_>>().join("\n\n"))
     }
 
+    /// Adds the files this turn's commands changed, which the agent does not report.
+    // ponytail: by git and file times, so a file you save yourself while a command runs counts too.
+    fn shell_files(&mut self, root: &Path) {
+        let ran = self.msgs.iter().rev().take_while(|m| !matches!(m, AgentMsg::User(_)));
+        if !ran.into_iter().any(|m| matches!(m, AgentMsg::Tool(s) if step_look(&s.name).0 == "terminal")) {
+            return;
+        }
+        for c in git::status(root).changes.into_iter().take(500) {
+            let at = std::fs::metadata(root.join(&c.path)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+            if at.is_some_and(|t| t.as_secs() >= self.at) && !self.files.iter().any(|f| f.0 == c.path) {
+                self.files.push((c.path, 0, 0));
+            }
+        }
+    }
+
     /// Takes in one event of the turn in progress. `rel` makes a path relative to the project.
     fn take(&mut self, e: agent::Event, rel: &dyn Fn(&str) -> String) {
         use agent::Event;
@@ -365,7 +380,16 @@ impl Chat {
             },
             Event::Tool(mut s) => {
                 s.gist = rel(&s.gist);
-                self.msgs.push(AgentMsg::Tool(s));
+                // Some agents report a step again as it goes on.
+                let same = self.msgs.iter_mut().rev().take_while(|m| !matches!(m, AgentMsg::User(_))).find_map(|m| match m {
+                    AgentMsg::Tool(o) if !s.id.is_empty() && o.id == s.id => Some(o),
+                    _ => None,
+                });
+                match same {
+                    Some(o) if s.gist.is_empty() => o.name = s.name,
+                    Some(o) => (o.name, o.gist) = (s.name, s.gist),
+                    None => self.msgs.push(AgentMsg::Tool(s)),
+                }
             }
             Event::Output(o) => {
                 let step = self.msgs.iter_mut().rev().find_map(|m| match m {
@@ -429,6 +453,11 @@ impl Ki {
             *c = Some((Instant::now(), v));
         }
         c.as_ref().unwrap().1.clone()
+    }
+
+    /// Shuts the panel's open menu or card. False when none was open.
+    pub(crate) fn agent_pick_shut(&mut self) -> bool {
+        self.show_agent && self.agent.pick.take().is_some()
     }
 
     /// Opens `cmd` (an agent's install or sign-in) in a terminal, and looks again soon.
@@ -686,9 +715,10 @@ impl Ki {
 
     /// Stops the turn in progress of the thread showing.
     fn agent_stop(&mut self) {
-        let i = self.agent.cur;
+        let (i, root) = (self.agent.cur, self.root.clone());
         if let Some(c) = self.chat_mut().filter(|c| c.run.is_some()) {
             c.stopped = true;
+            c.shell_files(&root);
             c.take(agent::Event::Done(None), &|f| f.to_string());
             self.agent_ended(i);
         }
@@ -736,6 +766,9 @@ impl Ki {
                 }
                 if matches!(e, agent::Event::Done(None)) && !c.stopped {
                     worked.push(c.provider);
+                }
+                if matches!(e, agent::Event::Done(_)) {
+                    c.shell_files(&root);
                 }
                 c.take(e, &rel);
             }
@@ -1532,7 +1565,11 @@ impl Ki {
         // Group headings are rows with no action: (name, "", false, None-like no-op), marked by a leading NUL.
         match pick {
             AgentPick::Model => {
-                let cur = self.chat().map(|c| (c.provider, c.model.clone()));
+                // With no thread yet, what the first message will start with.
+                let cur = self.chat().map(|c| (c.provider, c.model.clone())).or_else(|| {
+                    let p = *self.agents_on().first()?;
+                    Some((p, self.settings.text(&format!("agents.{}.model", p.id())).to_string()))
+                });
                 for p in self.agents_on() {
                     items.push((format!("\0{}", p.name()), p.maker().into(), false, Box::new(|_| {})));
                     for (label, name) in p.models() {
@@ -2311,7 +2348,7 @@ impl Ki {
                         .text_center()
                         .text_size(u(SMALL_SIZE))
                         .text_color(rgba(TEXT_3))
-                        .child("KI runs the coding agents you already pay for, on your own sign-in: Claude Code, Codex, Gemini CLI, Cursor and more."),
+                        .child("KI runs the coding agents you already use, on your own sign-in: Claude Code, Codex, Antigravity, Cursor and more."),
                 )
                 .child(pill_button("agent-settings", "Choose an agent", true).on_click(cx.listener(|this, _, _, cx| {
                     this.open_settings(Some(settings::Cat::Agents));
@@ -2568,7 +2605,7 @@ mod tests {
 
     #[test]
     fn steps_read_the_same_for_every_agent() {
-        for (name, verb) in [("Edit", "Edited"), ("write_file", "Wrote"), ("readToolCall", "Read"), ("run_shell_command", "Ran"), ("WebFetch", "Web"), ("TodoWrite", "Plan"), ("mcp__git__log", "log")] {
+        for (name, verb) in [("Edit", "Edited"), ("write_file", "Wrote"), ("readToolCall", "Read"), ("view_file", "Read"), ("run_shell_command", "Ran"), ("WebFetch", "Web"), ("TodoWrite", "Plan"), ("mcp__git__log", "log")] {
             assert_eq!(step_look(name).1, verb, "{name}");
         }
         assert_eq!((span(72), rough(7300), count(48_900)), ("1m 12s".into(), "2 h".into(), "49k".into()));
