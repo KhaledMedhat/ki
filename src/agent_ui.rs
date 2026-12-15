@@ -201,7 +201,7 @@ fn step_look(name: &str) -> (&'static str, String) {
 /// The agent was not allowed to do this step.
 fn needs_ok(s: &Step) -> bool {
     let b = s.body.to_ascii_lowercase();
-    s.failed && ["require approval", "requires approval", "requested permission", "permission denied by", "run_shell_command\" not found"].iter().any(|w| b.contains(w))
+    s.failed && ["require approval", "requires approval", "requested permission", "permission denied by", "denied permission", "run_shell_command\" not found"].iter().any(|w| b.contains(w))
 }
 
 impl AgentMsg {
@@ -534,6 +534,8 @@ impl Ki {
     /// Reads this project's threads, newest last, and shows none of them yet.
     // ponytail: reads every thread at once; load on demand if someone keeps thousands.
     pub(crate) fn agent_load(&mut self) {
+        // Asks ahead, so its models are there when the menu first opens.
+        agent::Provider::Antigravity.signed_in();
         for i in 0..self.agent.chats.len() {
             if self.agent.chats[i].run.is_some() {
                 self.agent_save(i);
@@ -904,7 +906,8 @@ impl Ki {
             return;
         }
         let (path, line) = markdown::split_line(to);
-        let path = self.root.join(path);
+        // Antigravity links files as file:///D:/…, the rest by their path in the project.
+        let path = lsp::path(path).unwrap_or_else(|| self.root.join(path));
         if path.is_file() {
             self.open_at(path, line.unwrap_or(1).saturating_sub(1), 0);
         } else {
@@ -1544,19 +1547,6 @@ impl Ki {
         )
     }
 
-    /// "Opus", "Default", or a Codex model's own name.
-    pub(crate) fn model_label(m: &str) -> String {
-        match m {
-            "" => "Default".into(),
-            m if m.chars().all(|c| c.is_ascii_lowercase()) => {
-                let mut s = m.to_string();
-                s[..1].make_ascii_uppercase();
-                s
-            }
-            m => m.into(),
-        }
-    }
-
     /// The open model or access menu, floating over the panel.
     fn agent_menu(&self, pick: AgentPick, cx: &mut Context<Self>) -> impl IntoElement {
         // (label, detail, chosen, what a click does)
@@ -1951,7 +1941,7 @@ impl Ki {
         let (used, size) = c.context;
         let t = now().as_secs();
         let limits: Vec<&Limit> = self.agent.limits.iter().filter(|l| l.0 == c.provider).flat_map(|l| &l.1).filter(|l| l.2 > t).collect();
-        let model = if c.answering.is_empty() { Self::model_label(&c.model) } else { c.answering.clone() };
+        let model = if c.answering.is_empty() { c.provider.label(&c.model) } else { c.provider.label(&c.answering) };
         let copied = self.agent.copied.as_ref().is_some_and(|c| c.0 == "agent-thread-copy");
         Self::popover_card()
             .id("agent-info-card")
@@ -2136,6 +2126,7 @@ impl Ki {
         // What this thread uses; with no thread yet, the first signed-in agent.
         let p = chat.map(|c| c.provider).or_else(|| on.first().copied());
         let model = chat.map_or_else(|| p.map_or(String::new(), |p| self.settings.text(&format!("agents.{}.model", p.id())).to_string()), |c| c.model.clone());
+        let label = p.map_or(String::new(), |p| p.label(&model));
         let mode = chat.map_or(self.settings.get(settings::Key::AgentAccess) as usize, |c| c.mode);
         let focused = self.field == Some(Field::Agent);
         let running = chat.is_some_and(|c| c.run.is_some());
@@ -2266,9 +2257,9 @@ impl Ki {
                                 .when(self.agent.pick == Some(AgentPick::Model), |d| d.child(self.agent_menu(AgentPick::Model, cx)))
                                 .tooltip(tip("Agent and model", None))
                                 .child(icon_sized("sparkles", FOCUS, 13.))
-                                // A narrow panel has room for the model only.
-                                .when(self.agent_w >= 380. || p.is_none(), |d| d.child(clip(p.map_or("No agent".to_string(), |p| p.name().to_string())).text_color(rgba(TEXT))))
-                                .when(p.is_some(), |d| d.child(div().flex_none().text_color(rgba(TEXT_3)).child(Self::model_label(&model))))
+                                // A narrow panel, or a long model name, leaves room for the model only.
+                                .when(self.agent_w >= 380. && label.chars().count() < 16 || p.is_none(), |d| d.child(clip(p.map_or("No agent".to_string(), |p| p.name().to_string())).text_color(rgba(TEXT))))
+                                .when(p.is_some(), |d| d.child(clip(label.clone()).text_color(rgba(TEXT_3))))
                                 .child(icon_sized("chevron-down", TEXT_3, 12.))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();

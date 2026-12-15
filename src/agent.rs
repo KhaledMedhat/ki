@@ -241,6 +241,16 @@ impl Provider {
         v
     }
 
+    /// A model's name to show. Read for every frame, so nothing here opens a file.
+    pub fn label(self, model: &str) -> String {
+        let known = if self == Provider::Antigravity { agy_state().1 } else { vec![] };
+        match model {
+            "" => "Default".into(),
+            m if m.chars().all(|c| c.is_ascii_lowercase()) => m[..1].to_ascii_uppercase() + &m[1..],
+            m => known.into_iter().find(|k| k.1 == m).map_or(m.into(), |k| k.0),
+        }
+    }
+
     /// The installed program: a real .exe is run directly, an npm shim through cmd.
     pub fn find(self) -> Option<PathBuf> {
         let name = self.exe();
@@ -394,10 +404,10 @@ fn agy_state() -> (bool, Vec<(String, String)>) {
     (st.1, st.2.clone())
 }
 
-/// `agy models`: a name for --model, spaces, then its label, a line each.
+/// `agy models`: a name for --model, a tab, then its label, a line each.
 fn agy_models(out: &str) -> Vec<(String, String)> {
     out.lines()
-        .filter_map(|l| l.trim().split_once("  "))
+        .filter_map(|l| l.trim().split_once('\t'))
         .filter(|(slug, _)| plain(slug))
         .map(|(slug, label)| (label.trim().to_string(), slug.to_string()))
         .collect()
@@ -450,7 +460,7 @@ fn s(v: &Value) -> String {
 
 /// The gist of a tool call's input: the file, command, pattern or address it works on.
 fn gist(i: &Value) -> String {
-    ["file_path", "absolute_path", "filePath", "command", "pattern", "url", "query", "path", "description", "CommandLine", "TargetFile", "AbsolutePath", "Pattern", "Query", "SearchPath", "DirectoryPath", "Url"]
+    ["file_path", "absolute_path", "filePath", "command", "pattern", "url", "query", "path", "description", "CommandLine", "Path", "TargetFile", "AbsolutePath", "Pattern", "Query", "SearchPath", "DirectoryPath", "Url"]
         .iter()
         .map(|k| s(&i[*k]))
         .find(|x| !x.is_empty())
@@ -611,7 +621,6 @@ pub fn parse_claude(line: &str) -> Vec<Event> {
 }
 
 /// Events in one line of Antigravity's `--output-format stream-json`.
-// ponytail: from its documentation; its tool steps have not been seen live (needs an account).
 pub fn parse_agy(line: &str) -> Vec<Event> {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return vec![];
@@ -626,7 +635,9 @@ pub fn parse_agy(line: &str) -> Vec<Event> {
             let u = &v["step_update"];
             if u["step_type"] == "agent_response" {
                 out.push(Event::Delta(s(&u["text_delta"])));
-                out.push(Event::Context(u["usage"]["total_tokens"].as_u64().unwrap_or(0), 0));
+                // Its total leaves out what came from the cache.
+                let n = |k: &str| u["usage"][k].as_u64().unwrap_or(0);
+                out.push(Event::Context(n("total_tokens") + n("cache_read_tokens"), 0));
             } else if u["step_type"] == "tool" {
                 let (id, info) = (u["step_index"].to_string(), &u["tool_info"]);
                 let name = [s(&u["tool_name"]), s(&info["name"])].into_iter().find(|n| !n.is_empty()).unwrap_or_default();
@@ -636,7 +647,7 @@ pub fn parse_agy(line: &str) -> Vec<Event> {
                 }
                 // Sent again when it ends; `Chat::take` keeps one step.
                 out.push(Event::Tool(Step { id: id.clone(), name, gist, ..Default::default() }));
-                if u["state"] == "DONE" {
+                if u["state"] != "ACTIVE" {
                     let failed = info["error"].is_object();
                     let body = if failed { s(&info["error"]["message"]) } else { s(&info["output"]) };
                     out.push(Event::Output(Step { id, body: short(&body), failed, ..Default::default() }));
@@ -790,7 +801,11 @@ pub fn start(p: Provider, exe: &Path, root: &Path, mode: usize, session: Option<
     let args = p.args(mode, session, model, images);
     let prompt = format!("{prompt}{}", p.image_note(images));
     let prompt = match p {
-        Provider::Antigravity => format!("{}\n", serde_json::json!({ "event": "user", "message": { "content": prompt } })),
+        Provider::Antigravity => {
+            // It drops the whole turn at the first command it is refused.
+            let prompt = if mode < 2 { format!("{prompt}\n\n(Shell commands are off in this mode and end your turn: use your file tools. If only a command will do, say which.)") } else { prompt };
+            format!("{}\n", serde_json::json!({ "event": "user", "message": { "content": prompt } }))
+        }
         _ => prompt,
     };
     let mut c = if exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd")) {
@@ -1020,7 +1035,8 @@ mod tests {
         let ev: Vec<Event> = [
             r#"{"event":"init","conversation_id":"c1","init":{"cwd":"/x"}}"#,
             r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hi"}}"#,
-            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"write_to_file","tool_info":{"name":"write_to_file","parameters":{"TargetFile":"a.ts"},"output":"ok"}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"a.ts"},"output":"ok"}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":3,"state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"ls"},"error":{"type":"TOOL_ERROR","message":"user denied permission to run command"}}}}"#,
             r#"{"event":"result","result":{"status":"SUCCESS","response":"Hi"}}"#,
         ]
         .iter()
@@ -1032,13 +1048,15 @@ mod tests {
                 Event::Session("c1".into()),
                 Event::Delta("Hi".into()),
                 Event::File("a.ts".into()),
-                step("2", "write_to_file", "a.ts"),
+                step("2", "write_file", "a.ts"),
                 Event::Output(Step { id: "2".into(), body: "ok".into(), ..Default::default() }),
+                step("3", "run_command", "ls"),
+                Event::Output(Step { id: "3".into(), body: "user denied permission to run command".into(), failed: true, ..Default::default() }),
                 Event::Done(None),
             ]
         );
         assert_eq!(parse_agy(r#"{"event":"result","result":{"status":"ERROR","error":"not signed in"}}"#), vec![Event::Done(Some("not signed in".into()))]);
-        assert_eq!(agy_models("gemini-4-x      Gemini 4 (High)\nnot a model\n"), vec![("Gemini 4 (High)".to_string(), "gemini-4-x".to_string())]);
+        assert_eq!(agy_models("Fetching available models...\ngemini-4-x\tGemini 4 (High)\n"), vec![("Gemini 4 (High)".to_string(), "gemini-4-x".to_string())]);
     }
 
     #[test]

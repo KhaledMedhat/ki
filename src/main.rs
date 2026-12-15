@@ -12744,7 +12744,7 @@ impl Ki {
                                                 .text_color(rgba(TEXT_2))
                                                 .hover(|s| s.bg(rgba(ACCENT_HOVER)).text_color(rgba(TEXT)))
                                                 .tooltip(tip("Model for new chats (click for the next)", None))
-                                                .child(Self::model_label(&model))
+                                                .child(p.label(&model))
                                                 .child(icon_sized("chevron-down", TEXT_3, 10.))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     let models = p.models();
