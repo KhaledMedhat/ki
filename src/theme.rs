@@ -220,8 +220,16 @@ pub const SYN_SELF: u32 = 0xaa9bf5ff;
 pub const SYN_COMMENT: u32 = 0x7a7a7aff;
 
 // Type
+// Each system's own fonts: Segoe UI and Cascadia Mono aren't on a Mac, where GPUI would
+// fall back to Helvetica for both (proportional code).
+#[cfg(not(target_os = "macos"))]
 pub const UI_FONT: &str = "Segoe UI";
+#[cfg(not(target_os = "macos"))]
 pub const CODE_FONT: &str = "Cascadia Mono";
+#[cfg(target_os = "macos")]
+pub const UI_FONT: &str = ".SystemUIFont"; // San Francisco
+#[cfg(target_os = "macos")]
+pub const CODE_FONT: &str = "Menlo";
 pub const UI_SIZE: f32 = 14.;
 pub const SMALL_SIZE: f32 = 13.;
 pub const TINY_SIZE: f32 = 12.;
@@ -282,7 +290,7 @@ pub fn set_line_height(pct: f32) {
     LINE_PCT.store(pct as u32, Ordering::Relaxed);
 }
 static CODE_FAMILY: std::sync::RwLock<Option<&'static str>> = std::sync::RwLock::new(None);
-/// The code font: the Settings one, else Cascadia Mono.
+/// The code font: the Settings one, else CODE_FONT (Cascadia Mono; Menlo on a Mac).
 pub fn code_font() -> &'static str {
     CODE_FAMILY.read().ok().and_then(|f| *f).unwrap_or(CODE_FONT)
 }
