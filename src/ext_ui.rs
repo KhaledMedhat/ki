@@ -3060,7 +3060,7 @@ fn ext_look(sidebar: bool) -> String {
         r.r + r.g + r.b > 1.5
     };
     let bg = if sidebar { CANVAS } else { CARD };
-    let code = format!("\"{}\", Consolas, monospace", code_font());
+    let code = format!("\"{}\", Consolas, Menlo, monospace", code_font());
     let vars: Vec<(&str, String)> = vec![
         ("--vscode-font-family", format!("\"{UI_FONT}\", system-ui, sans-serif")),
         ("--vscode-font-size", "13px".into()),
