@@ -516,7 +516,7 @@ impl Buffer {
         (self.cur != self.anchor).then(|| (self.cur.min(self.anchor), self.cur.max(self.anchor)))
     }
 
-    fn slice(&self, a: Pos, b: Pos) -> String {
+    pub fn slice(&self, a: Pos, b: Pos) -> String {
         if a.row == b.row {
             let t = &self.lines[a.row].text;
             return t[byte(t, a.col)..byte(t, b.col)].to_string();

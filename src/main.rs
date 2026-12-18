@@ -1388,6 +1388,8 @@ enum Field {
     BpEdit,
     WatchAdd,
     DebugEval,
+    /// Ctrl+I: the change to ask the agent for.
+    AiEdit,
     /// A text setting being edited (its draft is `set_draft`).
     SetText(settings::Key),
 }
@@ -1399,7 +1401,7 @@ type Hits = Vec<(String, Vec<(usize, Vec<Range<usize>>, String)>)>;
 #[rustfmt::skip]
 const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("File", &[Some(Cmd::NewFile), Some(Cmd::NewWindow), None, Some(Cmd::OpenFile), Some(Cmd::OpenFolder), Some(Cmd::OpenRecent), None, Some(Cmd::AddFolder), Some(Cmd::OpenWorkspace), Some(Cmd::SaveWorkspace), None, Some(Cmd::RemoteClone), Some(Cmd::RemoteWsl), Some(Cmd::RemoteSsh), Some(Cmd::RemoteContainer), Some(Cmd::RemoteCodespace), None, Some(Cmd::Save), Some(Cmd::SaveAs), Some(Cmd::SaveAll), None, Some(Cmd::Settings), Some(Cmd::Shortcuts), None, Some(Cmd::RevertFile), Some(Cmd::CloseTab), Some(Cmd::CloseAll), Some(Cmd::Reveal), None, Some(Cmd::Quit)]),
-    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::ShowSearch), None, Some(Cmd::ToggleComment), Some(Cmd::Format), Some(Cmd::Rename), None, Some(Cmd::Fold), Some(Cmd::Unfold), Some(Cmd::FoldAll), Some(Cmd::UnfoldAll)]),
+    ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::ShowSearch), None, Some(Cmd::ToggleComment), Some(Cmd::Format), Some(Cmd::Rename), Some(Cmd::AiEdit), None, Some(Cmd::Fold), Some(Cmd::Unfold), Some(Cmd::FoldAll), Some(Cmd::UnfoldAll)]),
     ("Selection", &[Some(Cmd::SelectAll), None, Some(Cmd::CopyLineUp), Some(Cmd::CopyLineDown), Some(Cmd::MoveLineUp), Some(Cmd::MoveLineDown), Some(Cmd::Duplicate), None, Some(Cmd::CaretAbove), Some(Cmd::CaretBelow), Some(Cmd::AddNextOccurrence), Some(Cmd::SelectAllOccurrences)]),
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::SplitEditor), Some(Cmd::SingleEditor), None, Some(Cmd::ShowFiles), Some(Cmd::ShowSearch), Some(Cmd::ShowGit), Some(Cmd::ShowDebug), Some(Cmd::ShowExtensions), Some(Cmd::Browser), None, Some(Cmd::Problems), Some(Cmd::Terminal), None, Some(Cmd::ToggleWordWrap), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
     ("Go", &[Some(Cmd::QuickOpen), None, Some(Cmd::GoToSymbol), Some(Cmd::ProjectSymbol), None, Some(Cmd::GoToDefinition), Some(Cmd::GoToTypeDefinition), Some(Cmd::GoToImplementation), Some(Cmd::FindReferences), Some(Cmd::ShowCallers), None, Some(Cmd::GoToLine), None, Some(Cmd::NextProblem), Some(Cmd::PrevProblem), Some(Cmd::QuickFix), None, Some(Cmd::Complete), Some(Cmd::SignatureHelp), None, Some(Cmd::SwitchBranch)]),
@@ -1513,6 +1515,9 @@ struct Ki {
     notes_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     /// The AI commit message being written.
     commit_ai: Option<Task<()>>,
+    /// Ctrl+I: what to change, and the agent working on it.
+    ai_edit: String,
+    ai_edit_task: Option<Task<()>>,
     /// The check was asked for by hand: say what it found even when nothing.
     update_loud: bool,
     /// The new KI is in place; it runs after a restart.
@@ -2229,6 +2234,8 @@ impl Ki {
                 rx
             }),
             commit_ai: None,
+            ai_edit: String::new(),
+            ai_edit_task: None,
             update_loud: false,
             updating: false,
             update_checked: std::time::Instant::now(),
@@ -4455,6 +4462,7 @@ impl Ki {
             Cmd::CopilotSignIn => self.copilot_sign_in(),
             Cmd::CopilotSignOut => self.copilot_sign_out(),
             Cmd::CopilotToggle => self.copilot_toggle(),
+            Cmd::AiEdit => self.ai_edit_open(),
             Cmd::DeleteLine => {
                 if let Some(b) = self.buf_mut() {
                     b.delete_lines();
@@ -4618,6 +4626,7 @@ impl Ki {
             | Cmd::FoldAll
             | Cmd::UnfoldAll
             | Cmd::Complete
+            | Cmd::AiEdit
             | Cmd::Rename => file,
             Cmd::Save
             | Cmd::Undo
@@ -6733,6 +6742,7 @@ impl Ki {
             Field::BpEdit => &mut self.bp_draft,
             Field::WatchAdd => &mut self.watch_draft,
             Field::DebugEval => &mut self.dbg_eval,
+            Field::AiEdit => &mut self.ai_edit,
             Field::SetText(_) => &mut self.set_draft,
         }
     }
@@ -6757,6 +6767,7 @@ impl Ki {
             Field::BpEdit => &self.bp_draft,
             Field::WatchAdd => &self.watch_draft,
             Field::DebugEval => &self.dbg_eval,
+            Field::AiEdit => &self.ai_edit,
             Field::SetText(_) => &self.set_draft,
         }
     }
@@ -6968,6 +6979,7 @@ impl Ki {
             Field::Find => self.find_step(1, false),
             Field::Replace => self.replace_one(),
             Field::Rename => self.do_rename(),
+            Field::AiEdit => {}
             Field::Settings | Field::ExtQuery | Field::RepoQuery => self.field = None,
             Field::WebUrl => self.web_submit(),
             Field::TreeName => self.tree_commit(),
@@ -7089,6 +7101,10 @@ impl Ki {
                 self.set_sel = 0;
             }
             "escape" if finding => self.close_find(),
+            "escape" if f == Field::AiEdit => {
+                self.field = None;
+                self.ai_edit_task = None;
+            }
             "escape" if f == Field::TreeName => {
                 self.field = None;
                 self.tree_edit = None;
@@ -7105,6 +7121,7 @@ impl Ki {
             }
             "enter" if f == Field::Agent && shift => self.field_insert(f, "\n"),
             "enter" if f == Field::Find && ks.modifiers.shift => self.find_step(-1, false),
+            "enter" if f == Field::AiEdit => self.ai_edit_run(cx),
             "enter" => self.submit_field(f),
             "tab" if finding && self.find_replace => {
                 self.field = Some(if f == Field::Find {
@@ -7175,7 +7192,7 @@ impl Ki {
             let prompt = format!(
                 "Write a git commit message for the diff below. Reply with the message only: a subject line of at most 72 characters in the imperative mood, then, only if the change needs it, a blank line and a short body. No quotes, no code fences, no preamble. Match the style of these recent subjects:\n{recent}\nDiff:\n{diff}"
             );
-            agent::ask(p, &exe, &root, &model, &prompt)
+            agent::ask(p, &exe, &root, &model, &prompt).map(|s| agent::unfence(&s))
         });
         self.commit_ai = Some(cx.spawn(async move |this, cx| {
             let r = task.await;
@@ -7193,6 +7210,108 @@ impl Ki {
                 cx.notify();
             });
         }));
+    }
+
+    /// Ctrl+I: asks what to change in the selection, or what to write at the caret.
+    fn ai_edit_open(&mut self) {
+        if self.active_tab().and_then(Tab::buf).is_none_or(|b| b.readonly) {
+            return;
+        }
+        self.ai_edit.clear();
+        self.field = Some(Field::AiEdit);
+    }
+
+    /// Sends the Ctrl+I request with the file around it; the answer replaces the
+    /// selection as one undo step.
+    fn ai_edit_run(&mut self, cx: &mut Context<Self>) {
+        let ask = self.ai_edit.trim().to_string();
+        if ask.is_empty() || self.ai_edit_task.is_some() {
+            return;
+        }
+        let Some((p, exe, model)) = self.ai_agent() else {
+            self.status = Some("AI edits come from your coding agent: install and sign in to one in Settings, Agents".into());
+            return;
+        };
+        let (Some(path), Some(b)) = (self.active_tab().and_then(Tab::path).map(Path::to_path_buf), self.active_tab().and_then(Tab::buf)) else {
+            return;
+        };
+        let (a, z) = b.sel().unwrap_or((b.cur, b.cur));
+        let last = b.lines.len() - 1;
+        let end = Pos { row: last, col: b.lines[last].text.chars().count() };
+        let picked = b.slice(a, z);
+        let before = b.slice(Pos { row: 0, col: 0 }, a);
+        let after = b.slice(z, end);
+        let edits = b.edits;
+        // ponytail: 12k characters before and 8k after; enough for most files.
+        let before: String = before.chars().rev().take(12_000).collect::<Vec<_>>().into_iter().rev().collect();
+        let after: String = after.chars().take(8_000).collect();
+        let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        let prompt = if a == z {
+            format!("You are editing {name}. Write the code to insert at <cursor/>: {ask}\nReply with only that code, ready to insert, indented to fit: no explanation, no code fences. Do not change or repeat any other code.\n\n{before}<cursor/>{after}")
+        } else {
+            format!("You are editing {name}. Change the code between <selection> and </selection>: {ask}\nReply with only the new code that replaces the selection, indented like it: no explanation, no code fences. Do not repeat code outside the selection.\n\n{before}<selection>{picked}</selection>{after}")
+        };
+        let root = self.root.clone();
+        let task = cx.background_executor().spawn(async move { agent::ask(p, &exe, &root, &model, &prompt).map(|s| agent::code_reply(&s)) });
+        self.ai_edit_task = Some(cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.ai_edit_task = None;
+                this.field = None;
+                let mut code = match r {
+                    Ok(c) if !c.trim().is_empty() => c,
+                    Ok(_) => return this.status = Some("The agent gave no code".into()),
+                    Err(e) => return this.status = Some(format!("No AI edit: {e}").into()),
+                };
+                if picked.ends_with('\n') && !code.ends_with('\n') {
+                    code.push('\n');
+                }
+                let buf = this.tabs.iter_mut().find(|t| t.path() == Some(&path)).and_then(|t| match &mut t.doc {
+                    Doc::File { buf, .. } => Some(buf),
+                    _ => None,
+                });
+                let Some(b) = buf.filter(|b| b.edits == edits) else {
+                    return this.status = Some("The file changed while the agent worked, so nothing was replaced".into());
+                };
+                b.replace_text(a, z, &code);
+                let n = code.split('\n').count();
+                let tail = code.rsplit('\n').next().unwrap_or("").chars().count();
+                let to = if n == 1 { Pos { row: a.row, col: a.col + tail } } else { Pos { row: a.row + n - 1, col: tail } };
+                b.select(a, to);
+                this.status = Some("AI edit done; Ctrl+Z undoes it".into());
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The box Ctrl+I opens.
+    fn ai_edit_bar(&self, cx: &mut Context<Self>) -> Div {
+        let label = if self.ai_edit_task.is_some() {
+            let who = self.ai_agent().map_or("The agent", |(p, ..)| p.name());
+            format!("{who} is working on it · Esc to stop")
+        } else if self.active_tab().and_then(Tab::buf).is_some_and(|b| b.sel().is_some()) {
+            "Edit the selection with AI · Enter to send, Esc to cancel".to_string()
+        } else {
+            "Write code at the cursor with AI · Enter to send, Esc to cancel".to_string()
+        };
+        div()
+            .absolute()
+            .top(u(8.))
+            .right(u(16.))
+            .w(u(420.))
+            .p(u(8.))
+            .flex()
+            .flex_col()
+            .gap(u(6.))
+            .rounded(u(R_CARD))
+            .bg(rgba(OVERLAY))
+            .border_1()
+            .border_color(rgba(LINE_STRONG))
+            .shadow_md()
+            .text_size(u(TINY_SIZE))
+            .text_color(rgba(TEXT_3))
+            .child(label)
+            .child(self.text_field("ai-edit", Field::AiEdit, "Describe the change", cx))
     }
 
     fn commit(&mut self) {
@@ -13308,6 +13427,7 @@ impl Ki {
             .when(focused && self.field == Some(Field::Rename), |d| {
                 d.child(self.rename_bar(cx))
             })
+            .when(focused && self.field == Some(Field::AiEdit), |d| d.child(self.ai_edit_bar(cx)))
             .into_any_element()
     }
 

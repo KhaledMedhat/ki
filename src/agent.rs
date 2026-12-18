@@ -904,11 +904,24 @@ pub fn ask(p: Provider, exe: &Path, root: &Path, model: &str, prompt: &str) -> R
         }
     }
     let out = if text.trim().is_empty() { delta } else { text };
-    Ok(unfence(&out))
+    Ok(out)
+}
+
+/// Code from an answer: what is inside the first code fence, or the whole answer,
+/// without blank lines around it (indentation kept).
+pub fn code_reply(s: &str) -> String {
+    let body = match s.find("```") {
+        Some(i) => {
+            let r = s[i + 3..].split_once('\n').map_or("", |x| x.1);
+            r.find("```").map_or(r, |j| &r[..j])
+        }
+        None => s,
+    };
+    body.trim_start_matches(['\n', '\r']).trim_end().to_string()
 }
 
 /// An answer without the code fence or quotes a model may wrap it in.
-fn unfence(s: &str) -> String {
+pub fn unfence(s: &str) -> String {
     let s = s.trim();
     let s = s.strip_prefix("```").map_or(s, |r| r.split_once('\n').map_or(r, |x| x.1));
     let s = s.strip_suffix("```").unwrap_or(s).trim();
@@ -918,6 +931,12 @@ fn unfence(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_keeps_its_indent() {
+        assert_eq!(code_reply("\n    let a = 1;\n    b();\n"), "    let a = 1;\n    b();");
+        assert_eq!(code_reply("Here:\n```rust\n  x\n```\nDone"), "  x");
+    }
 
     #[test]
     fn answers_lose_their_fences() {
