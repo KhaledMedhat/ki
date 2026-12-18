@@ -1459,6 +1459,9 @@ struct Ki {
     pending_chord: Option<String>,
     panel: Panel,
     field: Option<Field>,
+    /// Earlier and undone states of the text boxes: (box, text, caret and anchor).
+    field_undo: Vec<(Field, String, (usize, usize))>,
+    field_redo: Vec<(Field, String, (usize, usize))>,
     query: String,
     /// Results of the last search, and whether it stopped at the cap.
     hits: Option<(Hits, bool)>,
@@ -2089,6 +2092,8 @@ impl Ki {
             debug_at: None,
             panel: Panel::Files,
             field: None,
+            field_undo: vec![],
+            field_redo: vec![],
             query: String::new(),
             hits: None,
             hits_note: None,
@@ -3781,6 +3786,15 @@ impl Ki {
                 self.term_switch((self.term_ix + step) % n);
             }
             Cmd::NextTerminal | Cmd::PrevTerminal => {}
+            Cmd::NextTab | Cmd::PrevTab => {
+                if let Some(a) = self.active {
+                    let g = self.tabs[a].group;
+                    let v: Vec<usize> = (0..self.tabs.len()).filter(|&i| self.tabs[i].group == g).collect();
+                    let p = v.iter().position(|&i| i == a).unwrap_or(0) as isize;
+                    let d = if cmd == Cmd::NextTab { 1 } else { -1 };
+                    self.show_tab(v[(p + d).rem_euclid(v.len() as isize) as usize]);
+                }
+            }
             Cmd::CloseTerminal => self.term_close(self.term_ix, cx),
             Cmd::ExternalTerminal => open_terminal(&self.root, None),
             Cmd::CargoRun => self.term_run("cargo run", cx),
@@ -6224,6 +6238,19 @@ impl Ki {
     fn field_insert(&mut self, f: Field, t: &str) {
         let (c, a) = self.fc_get();
         let (lo, hi) = (c.min(a), c.max(a));
+        // A word typed letter by letter is one undo step.
+        let word = t.chars().count() == 1 && t.chars().all(char::is_alphanumeric) && lo == hi;
+        let last_word = self.field_undo.last().is_some_and(|u| u.0 == f && u.2.0 + 1 == c && self.field_str(f)[..c].ends_with(char::is_alphanumeric));
+        if !(word && last_word) {
+            let old = self.field_str(f).to_string();
+            self.field_undo.push((f, old, (c, a)));
+            if self.field_undo.len() > 200 {
+                self.field_undo.remove(0);
+            }
+        } else if let Some(u) = self.field_undo.last_mut() {
+            u.2.0 += 1; // where the word has got to
+        }
+        self.field_redo.clear();
         self.field_text(f).replace_range(lo..hi, t);
         self.fc_set(lo + t.len(), lo + t.len());
         self.field_changed(f);
@@ -6438,8 +6465,20 @@ impl Ki {
                     self.field_insert(f, "");
                     Some(true)
                 }
-                // Editing keys would act on the hidden file: keep them here.
-                "z" | "y" => Some(true),
+                "z" | "y" => {
+                    let undo = key == "z" && !shift;
+                    let from = if undo { &mut self.field_undo } else { &mut self.field_redo };
+                    if let Some(i) = from.iter().rposition(|u| u.0 == f) {
+                        let (_, text, (c2, a2)) = from.remove(i);
+                        let now = std::mem::replace(self.field_text(f), text);
+                        let len = self.field_str(f).len();
+                        let to = if undo { &mut self.field_redo } else { &mut self.field_undo };
+                        to.push((f, now, (c, a)));
+                        self.fc_set(c2.min(len), a2.min(len));
+                        self.field_changed(f);
+                    }
+                    Some(true)
+                }
                 _ => None,
             };
         }
@@ -6699,6 +6738,10 @@ impl Ki {
         if key == "escape" && self.agent_pick_shut() {
             return true;
         }
+        if key == "escape" && (self.ctx_menu.is_some() || self.dock_more) {
+            (self.ctx_menu, self.dock_more) = (None, false);
+            return true;
+        }
         if key == "escape" && self.popover != Popover::None {
             self.popover = Popover::None;
             return true;
@@ -6888,7 +6931,7 @@ impl Ki {
             "backspace" => b.backspace(ctrl),
             "delete" => b.delete(ctrl),
             "enter" => b.newline(),
-            "tab" => b.tab(),
+            "tab" => b.tab_key(shift),
             _ => b.move_to(b.cur, false), // escape
         });
         if b.dirty() {
@@ -12956,7 +12999,7 @@ impl Ki {
                             }))
                             .child(format!("Ln {}, Col {}", b.cur.row + 1, b.cur.col + 1)),
                     )
-                    .child(format!("{} lines", b.lines.len()))
+                    .child(match b.lines.len() { 1 => "1 line".to_string(), n => format!("{n} lines") })
                     .when(b.readonly, |d| d.child("Read only"))
                     .child("UTF-8")
                     .child(

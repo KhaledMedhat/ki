@@ -1226,15 +1226,64 @@ impl Buffer {
     }
 
     /// Enter: a new line that keeps the current indentation.
+    /// Enter keeps the line's indent, one step deeper after an opening bracket or a
+    /// colon; between a bracket pair the closer goes to its own line below.
     pub fn newline(&mut self) {
-        let (a, _) = self.sel().unwrap_or((self.cur, self.cur));
-        let indent: String = self.lines[a.row]
-            .text
-            .chars()
-            .take(a.col)
-            .take_while(|c| *c == ' ' || *c == '\t')
+        let (a, b) = self.sel().unwrap_or((self.cur, self.cur));
+        let line: Vec<char> = self.lines[a.row].text.chars().collect();
+        let indent: String = line.iter().take(a.col).take_while(|c| **c == ' ' || **c == '\t').collect();
+        let before = line[..a.col.min(line.len())].iter().rev().find(|c| !c.is_whitespace()).copied();
+        let after = self.char_at(b);
+        let unit = if indent.contains('\t') { "\t".to_string() } else { " ".repeat(tab()) };
+        let deeper = matches!(before, Some('{' | '[' | '(' | ':'));
+        let pair = matches!((before, after), (Some('{'), Some('}')) | (Some('['), Some(']')) | (Some('('), Some(')')));
+        if pair {
+            self.replace_sel(&format!("\n{indent}{unit}\n{indent}"), false);
+            self.cur = Pos::new(a.row + 1, (indent.chars().count() + unit.chars().count()).min(self.lines[a.row + 1].len()));
+            self.anchor = self.cur;
+        } else if deeper {
+            self.replace_sel(&format!("\n{indent}{unit}"), false);
+        } else {
+            self.replace_sel(&format!("\n{indent}"), false);
+        }
+    }
+
+    /// Tab: spaces at the caret, or with lines selected (or `out`, Shift+Tab) the
+    /// lines go one step in or out.
+    pub fn tab_key(&mut self, out: bool) {
+        if !out && !self.sel().is_some_and(|(a, b)| a.row != b.row) {
+            return self.tab();
+        }
+        let (r0, r1) = self.sel_rows();
+        let mut moved = vec![];
+        let out_rows: Vec<String> = self.lines[r0..=r1]
+            .iter()
+            .map(|l| {
+                let t = l.text.to_string();
+                if out {
+                    let n = if t.starts_with('\t') { 1 } else { t.chars().take(tab()).take_while(|c| *c == ' ').count() };
+                    moved.push(-(n as isize));
+                    t[n..].to_string()
+                } else if t.trim().is_empty() {
+                    moved.push(0);
+                    t
+                } else {
+                    moved.push(tab() as isize);
+                    format!("{}{t}", " ".repeat(tab()))
+                }
+            })
             .collect();
-        self.replace_sel(&format!("\n{indent}"), false);
+        if moved.iter().all(|&m| m == 0) {
+            return;
+        }
+        let (cur, anchor) = (self.cur, self.anchor);
+        let e = Pos::new(r1, self.lines[r1].len());
+        self.replace(Pos::new(r0, 0), e, &out_rows.join("\n"), false);
+        let shift = |p: Pos| match p.row.checked_sub(r0).and_then(|i| moved.get(i)) {
+            Some(&m) => Pos::new(p.row, (p.col as isize + m).max(0) as usize),
+            None => p,
+        };
+        self.caret_back(shift(cur), shift(anchor), 0);
     }
 
     pub fn tab(&mut self) {
@@ -1519,6 +1568,26 @@ impl Buffer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tab_indents_lines_and_enter_follows_brackets() {
+        let mut b = Buffer::from_text("a\n  b\nc", None);
+        b.select_all();
+        b.tab_key(false);
+        assert_eq!(b.text(), format!("{0}a\n{0}  b\n{0}c", " ".repeat(tab())));
+        b.tab_key(true);
+        b.tab_key(true);
+        assert_eq!(b.text(), "a\nb\nc");
+        let mut b = Buffer::from_text("  if (x) {}", None);
+        b.move_to(Pos::new(0, 10), false);
+        b.newline();
+        assert_eq!(b.text(), format!("  if (x) {{\n  {}\n  }}", " ".repeat(tab())));
+        assert_eq!(b.cur, Pos::new(1, 2 + tab()));
+        let mut b = Buffer::from_text("x = 1", None);
+        b.doc_edge(true, false);
+        b.newline();
+        assert_eq!(b.text(), "x = 1\n");
+    }
+
     fn buf(t: &str) -> Buffer {
         Buffer::from_text(t, None)
     }
@@ -1720,13 +1789,14 @@ bar FOO"
         let mut b = buf("    fn x() {}\n");
         b.move_to(Pos::new(0, 12), false);
         b.newline();
-        assert_eq!(b.text(), "    fn x() {\n    }\n");
-        assert_eq!(b.cur, Pos::new(1, 4));
+        let pad = " ".repeat(4 + tab());
+        assert_eq!(b.text(), format!("    fn x() {{\n{pad}\n    }}\n"));
+        assert_eq!(b.cur, Pos::new(1, 4 + tab()));
         b.input(None, "ok", false, None);
-        assert_eq!(b.lines[1].text.as_ref(), "    ok}");
+        assert_eq!(b.lines[1].text.as_ref(), format!("{pad}ok"));
         b.move_to(Pos::new(1, 0), false);
         b.backspace(false);
-        assert_eq!(b.text(), "    fn x() {    ok}\n");
+        assert_eq!(b.text(), format!("    fn x() {{{pad}ok\n    }}\n"));
         assert!(b.dirty());
     }
 
