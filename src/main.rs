@@ -1225,6 +1225,9 @@ struct Tab {
     hscroll: Pixels,
     /// A markdown file shown rendered instead of as text.
     preview: bool,
+    /// A preview tab (italic): a single click in the files opens it, and the next one
+    /// replaces it, until it is edited or double-clicked.
+    transient: bool,
 }
 
 impl Tab {
@@ -1605,6 +1608,10 @@ struct Ki {
     /// Who last changed the caret line: ((file, row, edits), text once git answered).
     blame: Option<((PathBuf, usize, u64), Option<String>)>,
     blame_task: Option<Task<()>>,
+    /// Where the cursor was before jumps (Alt Left / Right), and tabs closed (Ctrl Shift T).
+    nav_back: Vec<(PathBuf, Pos)>,
+    nav_fwd: Vec<(PathBuf, Pos)>,
+    closed: Vec<(PathBuf, Pos)>,
     /// Each tab's first screen row drawn last frame (sticky scroll reads it).
     top_rows: HashMap<usize, usize>,
     /// The pull request or issue a GitHub row's menu is for: (url, number).
@@ -2267,6 +2274,9 @@ impl Ki {
             history_file: None,
             blame: None,
             blame_task: None,
+            nav_back: vec![],
+            nav_fwd: vec![],
+            closed: vec![],
             top_rows: HashMap::new(),
             gh_target: None,
             profile,
@@ -2913,7 +2923,82 @@ impl Ki {
         if self.entries[ix].is_dir {
             toggle_dir(&mut self.entries, ix);
         } else {
-            self.open(self.entries[ix].path.clone());
+            self.remember();
+            self.open_preview(self.entries[ix].path.clone());
+        }
+    }
+
+    /// Opens `path` in the preview tab: the unedited preview tab of this pane, if
+    /// there is one, shows it instead of what it showed.
+    fn open_preview(&mut self, path: PathBuf) {
+        if self.tabs.iter().any(|t| t.path() == Some(&path)) {
+            return self.open(path);
+        }
+        let group = self.panes.get(self.focus_at).map_or(0, |p| p.id);
+        let spare = self.tabs.iter().position(|t| t.transient && t.group == group && t.buf().is_some_and(|b| b.edits == 0));
+        match spare {
+            Some(i) => {
+                let t = &mut self.tabs[i];
+                t.title = path.file_name().unwrap_or_default().to_string_lossy().into_owned().into();
+                t.doc = Doc::File { buf: Buffer::load(&path), path };
+                t.scroll = UniformListScrollHandle::new();
+                t.hscroll = px(0.);
+                t.preview = false;
+                self.show_tab(i);
+            }
+            None => {
+                self.open(path);
+                if let Some(a) = self.active {
+                    self.tabs[a].transient = true;
+                }
+            }
+        }
+    }
+
+    /// Where the cursor is: the file and position.
+    fn here(&self) -> Option<(PathBuf, Pos)> {
+        let t = self.active_tab()?;
+        Some((t.path()?.to_path_buf(), t.buf()?.cur))
+    }
+
+    /// Notes where the cursor is before a jump, for Go back.
+    fn remember(&mut self) {
+        if let Some(h) = self.here() {
+            if self.nav_back.last() != Some(&h) {
+                self.nav_back.push(h);
+                if self.nav_back.len() > 50 {
+                    self.nav_back.remove(0);
+                }
+            }
+            self.nav_fwd.clear();
+        }
+    }
+
+    /// Go back (or forward): to the last place noted, noting this one the other way.
+    fn nav(&mut self, back: bool) {
+        let here = self.here();
+        let (from, to) = if back { (&mut self.nav_back, &mut self.nav_fwd) } else { (&mut self.nav_fwd, &mut self.nav_back) };
+        // Places in files since closed or deleted are skipped.
+        while let Some((p, pos)) = from.pop() {
+            if Some((&p, pos)) == here.as_ref().map(|h| (&h.0, h.1)) || !p.is_file() {
+                continue;
+            }
+            if let Some(h) = here {
+                to.push(h);
+            }
+            self.go_to(p, pos);
+            return;
+        }
+    }
+
+    /// Shows `path` with the cursor at `pos` (kept inside the file).
+    fn go_to(&mut self, path: PathBuf, pos: Pos) {
+        self.open(path);
+        if let Some(b) = self.buf_mut() {
+            let row = pos.row.min(b.lines.len() - 1);
+            let col = pos.col.min(b.lines[row].len());
+            b.move_to(Pos::new(row, col), false);
+            self.reveal_cursor();
         }
     }
 
@@ -3048,11 +3133,18 @@ impl Ki {
             scroll: UniformListScrollHandle::new(),
             hscroll: px(0.),
             preview: false,
+            transient: false,
         });
         self.active = Some(self.tabs.len() - 1);
     }
 
     fn close(&mut self, i: usize) {
+        if let (Some(p), Some(b)) = (self.tabs[i].path(), self.tabs[i].buf()) {
+            self.closed.push((p.to_path_buf(), b.cur));
+            if self.closed.len() > 30 {
+                self.closed.remove(0);
+            }
+        }
         let was_active = self.active == Some(i);
         // Split: the pane showing it moves to the nearest other tab of its own group.
         let g = self.tabs[i].group;
@@ -4300,6 +4392,13 @@ impl Ki {
                     b.toggle_comment(tok);
                 }
             }
+            Cmd::ReopenClosed => {
+                if let Some((p, pos)) = self.closed.pop() {
+                    self.go_to(p, pos);
+                }
+            }
+            Cmd::NavBack => self.nav(true),
+            Cmd::NavForward => self.nav(false),
             Cmd::DeleteLine => {
                 if let Some(b) = self.buf_mut() {
                     b.delete_lines();
@@ -6962,6 +7061,7 @@ impl Ki {
 
     /// Opens a file with the cursor at `row` and byte column `col`.
     fn open_at(&mut self, path: PathBuf, row: usize, col: usize) {
+        self.remember();
         self.open(path);
         self.field = None;
         if let Some(b) = self.buf_mut() {
@@ -8439,14 +8539,21 @@ impl Ki {
                                             },
                                         ))
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
                                         if this.field == Some(Field::TreeName) {
                                             this.field = None;
                                             this.tree_edit = None;
                                         }
                                         this.tree_sel = Some(this.entries[ix].path.clone());
                                         this.tree_focus = true;
-                                        this.click_entry(ix);
+                                        if ev.click_count() >= 2 {
+                                            // A double click keeps the file's tab.
+                                            if let Some(a) = this.active {
+                                                this.tabs[a].transient = false;
+                                            }
+                                        } else {
+                                            this.click_entry(ix);
+                                        }
                                         cx.notify();
                                     }))
                                     .into_any_element()
@@ -12134,7 +12241,13 @@ impl Ki {
                     }))
                     .when(t.path().is_some(), |d| d.child(file_mark(&t.title, TEXT_3)))
                     .when_some(self.ext_tab_icon(&t.doc), |d, ic| d.child(ic))
-                    .child(clip(t.title.clone()).max_w(u(200.)))
+                    .child(clip(t.title.clone()).max_w(u(200.)).when(t.transient && t.buf().is_some_and(|b| b.edits == 0), |d| d.italic()))
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                        if ev.click_count() >= 2 {
+                            this.tabs[i].transient = false;
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         div()
                             .id(ElementId::NamedInteger("close".into(), i as u64))
