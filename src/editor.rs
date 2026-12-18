@@ -666,6 +666,110 @@ impl Buffer {
         self.folds.iter().any(|f| f.0 == row)
     }
 
+    /// The word the caret is in or touching (letters, digits, _).
+    pub fn word_here(&self) -> Option<String> {
+        let chars: Vec<char> = self.lines[self.cur.row].text.chars().collect();
+        let (mut a, mut z) = (self.cur.col.min(chars.len()), self.cur.col.min(chars.len()));
+        while a > 0 && is_word(chars[a - 1]) {
+            a -= 1;
+        }
+        while z < chars.len() && is_word(chars[z]) {
+            z += 1;
+        }
+        (z > a).then(|| chars[a..z].iter().collect())
+    }
+
+    /// Whole-word uses of `word` on `rows`.
+    pub fn word_hits(&self, word: &str, rows: Range<usize>) -> Vec<(Pos, Pos)> {
+        let n = word.chars().count();
+        let mut v = vec![];
+        for r in rows.start..rows.end.min(self.lines.len()) {
+            let t = &self.lines[r].text;
+            let chars: Vec<char> = t.chars().collect();
+            for (bi, _) in t.match_indices(word) {
+                let c = t[..bi].chars().count();
+                if (c == 0 || !is_word(chars[c - 1])) && chars.get(c + n).is_none_or(|&ch| !is_word(ch)) {
+                    v.push((Pos::new(r, c), Pos::new(r, c + n)));
+                }
+            }
+        }
+        v
+    }
+
+    /// For each of `rows`, its brackets outside strings and comments (anything the
+    /// highlighter coloured): (display byte, nesting depth).
+    /// ponytail: counts from the top of the file on every paint; cache per edit if huge files lag.
+    pub fn bracket_levels(&self, rows: Range<usize>) -> Vec<Vec<(usize, usize)>> {
+        let mut depth = 0usize;
+        let mut out = vec![];
+        for r in 0..rows.end.min(self.lines.len()) {
+            let l = &self.lines[r];
+            let mut row = vec![];
+            for (i, ch) in l.display.char_indices() {
+                let open = matches!(ch, '(' | '[' | '{');
+                if !(open || matches!(ch, ')' | ']' | '}')) || l.highlights.iter().any(|(h, _)| h.contains(&i)) {
+                    continue;
+                }
+                if !open {
+                    depth = depth.saturating_sub(1);
+                }
+                if r >= rows.start {
+                    row.push((i, depth));
+                }
+                if open {
+                    depth += 1;
+                }
+            }
+            if r >= rows.start {
+                out.push(row);
+            }
+        }
+        out
+    }
+
+    /// Display columns of indentation on `row`; a blank row takes the next filled one's.
+    pub fn indent_cols(&self, row: usize) -> usize {
+        let lead = |r: usize| {
+            let d = &self.lines[r].display;
+            (!d.trim().is_empty()).then(|| d.chars().take_while(|c| *c == ' ').count())
+        };
+        (row..self.lines.len().min(row + 200)).find_map(lead).unwrap_or(0)
+    }
+
+    /// The rows that open the blocks `top` sits in, outermost first (at most `max`).
+    pub fn scopes_above(&self, top: usize, max: usize) -> Vec<usize> {
+        let Some(mut min) = (top..self.lines.len().min(top + 200)).find_map(|r| self.indent(r)) else { return vec![] };
+        let mut v = vec![];
+        for r in (top.saturating_sub(5000)..top).rev() {
+            if min == 0 {
+                break;
+            }
+            if let Some(i) = self.indent(r).filter(|&i| i < min) {
+                v.push(r);
+                min = i;
+            }
+        }
+        v.reverse();
+        let skip = v.len().saturating_sub(max);
+        v.split_off(skip)
+    }
+
+    /// Ctrl+Shift+K: deletes the selected lines (or the caret's).
+    pub fn delete_lines(&mut self) {
+        let (r0, r1) = self.sel_rows();
+        let col = self.cur.col;
+        let (a, b) = if r1 + 1 < self.lines.len() {
+            (Pos::new(r0, 0), Pos::new(r1 + 1, 0))
+        } else if r0 > 0 {
+            (Pos::new(r0 - 1, self.lines[r0 - 1].len()), Pos::new(r1, self.lines[r1].len()))
+        } else {
+            (Pos::new(0, 0), Pos::new(r1, self.lines[r1].len()))
+        };
+        self.replace(a, b, "", false);
+        let row = r0.min(self.lines.len() - 1);
+        self.move_to(Pos::new(row, col.min(self.lines[row].len())), false);
+    }
+
     fn indent(&self, row: usize) -> Option<usize> {
         let t = &self.lines[row].text;
         (!t.trim().is_empty()).then(|| t.chars().take_while(|c| c.is_whitespace()).count())
@@ -1656,6 +1760,10 @@ pub fn pattern(q: &str, case: bool, word: bool, re: bool) -> Option<regex::Regex
 }
 
 /// `text` with every match of `re` replaced, line by line (line endings kept), and how many.
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 pub fn replace_lines(text: &str, re: &regex::Regex, with: &str, expand: bool) -> (String, usize) {
     let (mut out, mut n) = (String::with_capacity(text.len()), 0);
     for part in text.split_inclusive('\n') {
@@ -1716,6 +1824,23 @@ mod tests {
         let re = pattern(r"(\w+)=(\w+)", true, false, true).unwrap();
         assert_eq!(replace_lines("a=b\r\nc=d\n", &re, "$2=$1", true), ("b=a\r\nd=c\n".into(), 2));
         assert_eq!(replace_lines("a=b", &re, "$2", false).0, "$2");
+    }
+
+    #[test]
+    fn words_brackets_scopes_and_delete_line() {
+        let mut b = Buffer::from_text("fn main() {\n    let a = (1);\n    let ab = a;\n}\n", None);
+        b.cur = Pos::new(1, 8);
+        assert_eq!(b.word_here().as_deref(), Some("a"));
+        assert_eq!(b.word_hits("a", 0..4), vec![(Pos::new(1, 8), Pos::new(1, 9)), (Pos::new(2, 13), Pos::new(2, 14))]);
+        let lv = b.bracket_levels(1..2);
+        assert_eq!(lv[0], vec![(12, 1), (14, 1)]);
+        assert_eq!(b.scopes_above(2, 4), vec![0]);
+        assert_eq!(b.indent_cols(1), 4);
+        b.cur = Pos::new(1, 3);
+        b.anchor = b.cur;
+        b.delete_lines();
+        assert_eq!(b.lines.len(), 3);
+        assert_eq!(b.lines[1].text.as_ref(), "    let ab = a;");
     }
 
     #[test]

@@ -533,6 +533,18 @@ fn shape(window: &Window, l: &editor::Line) -> ShapedLine {
         .shape_line(l.display.clone(), u(code_size()), &[run], None)
 }
 
+/// A line's highlights with its brackets coloured by depth (gold, purple, blue).
+fn with_brackets(hl: &[(Range<usize>, HighlightStyle)], levels: Option<&Vec<(usize, usize)>>) -> Vec<(Range<usize>, HighlightStyle)> {
+    let Some(levels) = levels.filter(|v| !v.is_empty()) else { return hl.to_vec() };
+    let mut v = hl.to_vec();
+    for &(i, d) in levels {
+        let c = [SYN_NUMBER, SYN_SELF, DIAG_INFO][d % 3];
+        v.push((i..i + 1, HighlightStyle { color: Some(rgba(c).into()), ..Default::default() }));
+    }
+    v.sort_by_key(|(r, _)| r.start);
+    v
+}
+
 /// Caret positions on a code line, measured from its layout.
 fn caret(window: &Window, l: &editor::Line) -> Caret {
     Caret::new(&shape(window, l), &l.display)
@@ -1593,6 +1605,8 @@ struct Ki {
     /// Who last changed the caret line: ((file, row, edits), text once git answered).
     blame: Option<((PathBuf, usize, u64), Option<String>)>,
     blame_task: Option<Task<()>>,
+    /// Each tab's first screen row drawn last frame (sticky scroll reads it).
+    top_rows: HashMap<usize, usize>,
     /// The pull request or issue a GitHub row's menu is for: (url, number).
     gh_target: Option<(String, u64)>,
     profile: git::Profile,
@@ -2253,6 +2267,7 @@ impl Ki {
             history_file: None,
             blame: None,
             blame_task: None,
+            top_rows: HashMap::new(),
             gh_target: None,
             profile,
             hub: None,
@@ -4285,6 +4300,11 @@ impl Ki {
                     b.toggle_comment(tok);
                 }
             }
+            Cmd::DeleteLine => {
+                if let Some(b) = self.buf_mut() {
+                    b.delete_lines();
+                }
+            }
             Cmd::MoveLineUp | Cmd::MoveLineDown | Cmd::CopyLineUp | Cmd::CopyLineDown => {
                 if let Some(b) = self.buf_mut() {
                     let down = matches!(cmd, Cmd::MoveLineDown | Cmd::CopyLineDown);
@@ -4452,6 +4472,7 @@ impl Ki {
             Cmd::SaveAs
             | Cmd::RevertFile
             | Cmd::MoveLineUp
+            | Cmd::DeleteLine
             | Cmd::MoveLineDown
             | Cmd::CopyLineUp
             | Cmd::CopyLineDown
@@ -12381,6 +12402,9 @@ impl Ki {
                     len,
                     cx.processor(move |this, screen: Range<usize>, window, cx| {
                         let blame = this.blame_for(ti, cx);
+                        if this.top_rows.insert(ti, screen.start) != Some(screen.start) {
+                            cx.notify();
+                        }
                         let Some(t) = this.tabs.get(ti) else { return vec![] };
                         let Some(b) = t.buf() else { return vec![] };
                         let focused = this.active == Some(ti);
@@ -12449,6 +12473,15 @@ impl Ki {
                             v
                         };
                         let brackets = b.matching_bracket();
+                        // Other uses of the word under the caret, when nothing is selected
+                        // and Find isn't showing its own.
+                        let word_hits: Vec<(Pos, Pos)> = (focused && sel.is_none() && matches.is_empty())
+                            .then(|| b.word_here())
+                            .flatten()
+                            .map_or(vec![], |w| b.word_hits(&w, range.clone()));
+                        let guides = this.settings.on(settings::Key::IndentGuides);
+                        let unit = (this.settings.get(settings::Key::TabSize) as usize).max(1);
+                        let levels = if this.settings.on(settings::Key::BracketColours) { b.bracket_levels(range.clone()) } else { vec![] };
                         let bps: Vec<usize> = t.path().and_then(|p| this.breakpoints.get(p)).cloned().unwrap_or_default();
                         let bp_kinds: HashMap<usize, (String, String)> = t
                             .path()
@@ -12491,6 +12524,19 @@ impl Ki {
                                     .children(rulers.iter().map(|&c| {
                                         div().absolute().top_0().bottom_0().left(cw * c).w(px(1.)).bg(rgba(LINE))
                                     }))
+                                    .when(guides && first, |d| {
+                                        d.children((0..b.indent_cols(ix)).step_by(unit).map(|c| {
+                                            div().absolute().top_0().bottom_0().left(cw * c as f32).w(px(1.)).bg(rgba(LINE_STRONG))
+                                        }))
+                                    })
+                                    .children(
+                                        word_hits
+                                            .iter()
+                                            .filter(|(a, _)| a.row == ix)
+                                            .flat_map(|&m| span(ix, l, m))
+                                            .map(|r| band(r).top(u(2.)).bottom(u(2.)).rounded(u(3.)).bg(rgba(SELECT)))
+                                            .collect::<Vec<_>>(),
+                                    )
                                     .children(
                                         sel.map_or(vec![], |r| span(ix, l, r)).into_iter().map(
                                             |r| band(r).top_0().bottom_0().bg(rgba(CODE_SELECT)),
@@ -12536,7 +12582,7 @@ impl Ki {
                                     )
                                     .child(
                                         StyledText::new(l.display.clone())
-                                            .with_highlights(l.highlights.clone()),
+                                            .with_highlights(with_brackets(&l.highlights, levels.get(ix.wrapping_sub(range.start)))),
                                     )
                                     .when(conflict_end, |d| {
                                         d.child(div().ml(u(16.)).font_family(UI_FONT).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)).child("Incoming change"))
@@ -12960,6 +13006,7 @@ impl Ki {
                         }
                     })),
             )
+            .when_some(self.sticky(ti, cx), |d, s| d.child(s))
             .when(focused && self.settings.on(settings::Key::Minimap), |d| {
                 d.child(self.minimap(ti, cx))
             })
@@ -12968,6 +13015,82 @@ impl Ki {
                 d.child(self.rename_bar(cx))
             })
             .into_any_element()
+    }
+
+    /// Sticky scroll: the lines opening the blocks at the top of the view, pinned
+    /// there; a click goes to one.
+    fn sticky(&self, ti: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.settings.on(settings::Key::StickyScroll) {
+            return None;
+        }
+        let t = &self.tabs[ti];
+        let b = t.buf()?;
+        let screen = *self.top_rows.get(&ti)?;
+        let top = match self.wrap_of(ti) {
+            Some(w) => w.segs.get(screen)?.0,
+            None if screen < b.screen_len() => b.screen_to_row(screen),
+            None => return None,
+        };
+        if screen == 0 {
+            return None;
+        }
+        let rows = b.scopes_above(top, 4);
+        if rows.is_empty() {
+            return None;
+        }
+        let gw = self.gutter_w();
+        let h = t.hscroll;
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right(if self.active == Some(ti) { self.minimap_w() } else { px(0.) })
+                .bg(rgba(CARD))
+                .border_b_1()
+                .border_color(rgba(LINE_STRONG))
+                .font_family(code_font())
+                .text_size(u(code_size()))
+                .text_color(rgba(CODE))
+                .children(rows.into_iter().map(|r| {
+                    let l = &b.lines[r];
+                    div()
+                        .id(("sticky", r))
+                        .relative()
+                        .h(u(code_line()))
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(HOVER)))
+                        .child(div().w(gw).pr(u(22.)).flex_none().flex().justify_end().text_color(rgba(GUTTER)).child((r + 1).to_string()))
+                        .child(
+                            div().relative().flex_1().h_full().overflow_hidden().child(
+                                div().absolute().top_0().bottom_0().left(-h).flex().items_center().child(
+                                    StyledText::new(l.display.clone()).with_highlights(l.highlights.clone()),
+                                ),
+                            ),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.focus_pane(ti);
+                                if let Some(b) = this.buf_mut() {
+                                    b.move_to(Pos::new(r, 0), false);
+                                    let item = match this.wrap_of(ti) {
+                                        Some(_) => this.wrap_seg(r, 0).unwrap_or(0),
+                                        None => this.tabs[ti].buf().map_or(0, |b| b.row_to_screen(r)),
+                                    };
+                                    this.tabs[ti].scroll.scroll_to_item(item, ScrollStrategy::Top);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                }))
+                .into_any_element(),
+        )
     }
 
     fn shortcuts_view(&self, cx: &mut Context<Self>) -> AnyElement {
