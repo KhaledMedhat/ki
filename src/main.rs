@@ -9059,7 +9059,8 @@ impl Ki {
                                 let s = MenuItem::Sep;
                                 this.ctx_menu = Some((
                                     vec![g(Pull), g(Push), g(Fetch), g(Sync), s, g(StageAll), g(UnstageAll), g(DiscardAll), s, g(Amend), g(UndoCommit), s, g(Stash), g(StashPop)],
-                                    ev.position,
+                                    // Below the button, clear of its tooltip.
+                                    ev.position + point(px(0.), u(18.)),
                                 ));
                                 cx.notify();
                             }),
