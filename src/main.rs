@@ -1017,6 +1017,7 @@ enum MenuItem {
     Tab(TabAct, usize),
     Term(TermAct),
     Git(GitAct, u16),
+    Gh(GhAct),
     /// A row an extension adds (`ExtHostUi::menu`).
     Ext(u16),
     Sep,
@@ -1044,6 +1045,16 @@ enum GitAct {
     UndoCommit,
     Stash,
     StashPop,
+    History,
+}
+
+/// What a GitHub row's menu does, to `Ki::gh_target`.
+#[derive(Clone, Copy, PartialEq)]
+enum GhAct {
+    Open,
+    Diff,
+    Checkout,
+    CopyLink,
 }
 
 /// The terminal's right-click menu.
@@ -1500,6 +1511,16 @@ struct Ki {
     search_task: Option<Task<()>>,
     git: git::Status,
     commit_msg: String,
+    /// Source control rows picked with Ctrl/Shift+click: (0 staged, 1 changed, 2 conflict; path).
+    git_sel: Vec<(u8, String)>,
+    git_anchor: Option<(u8, usize)>,
+    /// History shows only this file's commits.
+    history_file: Option<String>,
+    /// Who last changed the caret line: ((file, row, edits), text once git answered).
+    blame: Option<((PathBuf, usize, u64), Option<String>)>,
+    blame_task: Option<Task<()>>,
+    /// The pull request or issue a GitHub row's menu is for: (url, number).
+    gh_target: Option<(String, u64)>,
     profile: git::Profile,
     /// GitHub through the gh CLI: account, pull requests, issues (None: not loaded yet).
     hub: Option<github::Hub>,
@@ -2127,6 +2148,12 @@ impl Ki {
             search_task: None,
             git,
             commit_msg: String::new(),
+            git_sel: vec![],
+            git_anchor: None,
+            history_file: None,
+            blame: None,
+            blame_task: None,
+            gh_target: None,
             profile,
             hub: None,
             hub_busy: false,
@@ -3892,6 +3919,12 @@ impl Ki {
             Cmd::Browser => self.open_browser(),
             Cmd::GoToDefinition => self.go_to_definition(),
             Cmd::FindReferences => self.find_references(),
+            Cmd::FileHistory => {
+                if let Some(p) = self.active_tab().and_then(Tab::path).and_then(|p| p.strip_prefix(&self.root).ok()) {
+                    self.history_file = Some(p.to_string_lossy().replace('\\', "/"));
+                    self.show_panel(Panel::History);
+                }
+            }
             Cmd::SignatureHelp => self.request_signature(),
             Cmd::QuickFix => self.request_actions(),
             Cmd::AddNextOccurrence
@@ -4165,6 +4198,7 @@ impl Ki {
             Cmd::CloseTab => self.active.is_some(),
             Cmd::CloseTerminal => self.show_term,
             Cmd::Find | Cmd::Replace | Cmd::FindNext | Cmd::FindPrev => file,
+            Cmd::FileHistory => self.git.repo && self.active_tab().and_then(Tab::path).is_some(),
             Cmd::GoToDefinition
             | Cmd::FindReferences
             | Cmd::Format
@@ -6194,7 +6228,7 @@ impl Ki {
             Panel::Extensions => self.ext_refresh(),
             Panel::History => {
                 self.git = git::status(&self.root);
-                self.history = git::log(&self.root, 200);
+                self.history = git::log(&self.root, 200, self.history_file.as_deref());
             }
             _ => {}
         }
@@ -6595,6 +6629,7 @@ impl Ki {
             self.status = Some(e.into());
         }
         self.git = git::status(&self.root);
+        self.blame = None;
     }
 
     fn commit(&mut self) {
@@ -6611,6 +6646,7 @@ impl Ki {
             Err(e) => self.status = Some(e.into()),
         }
         self.git = git::status(&self.root);
+        self.blame = None;
     }
 
     /// Runs git with `args` off the UI thread ("Pulling…", then "Pulled"); `push_after`
@@ -6640,6 +6676,13 @@ impl Ki {
     fn git_act(&mut self, a: GitAct, i: u16, window: &mut Window, cx: &mut Context<Self>) {
         let c = self.git.changes.get(i as usize).cloned();
         let ok = |r: Result<String, String>| r.map(drop);
+        // Stage, unstage and discard take every picked row when this one is among them.
+        let many: Vec<git::Change> = match &c {
+            Some(c) if self.git_sel.len() > 1 && self.git_sel.iter().any(|k| k.1 == c.path) => {
+                self.git.changes.iter().filter(|x| self.git_sel.iter().any(|k| k.1 == x.path)).cloned().collect()
+            }
+            _ => c.iter().cloned().collect(),
+        };
         match a {
             GitAct::OpenChanges => c.inspect(|c| self.open_diff(&c.path)).map_or((), drop),
             GitAct::OpenFile => {
@@ -6647,8 +6690,20 @@ impl Ki {
                     self.open(self.root.join(&c.path));
                 }
             }
-            GitAct::Stage => c.map_or((), |c| self.git_do(git::stage(&self.root, &c.path))),
-            GitAct::Unstage => c.map_or((), |c| self.git_do(git::unstage(&self.root, &c.path))),
+            GitAct::Stage | GitAct::Unstage => {
+                let r = many.iter().try_for_each(|c| match a {
+                    GitAct::Stage => git::stage(&self.root, &c.path),
+                    _ => git::unstage(&self.root, &c.path),
+                });
+                self.git_sel.clear();
+                self.git_do(r);
+            }
+            GitAct::History => {
+                if let Some(c) = c {
+                    self.history_file = Some(c.path);
+                    self.show_panel(Panel::History);
+                }
+            }
             GitAct::Ignore => c.map_or((), |c| self.git_do(git::ignore(&self.root, &c.path))),
             GitAct::Reveal => self.tree_act(TreeAct::Reveal, c.map(|c| self.root.join(c.path)), cx),
             GitAct::CopyPath => {
@@ -6657,10 +6712,9 @@ impl Ki {
                 }
             }
             GitAct::Discard | GitAct::DiscardAll => {
-                let list: Vec<git::Change> = match (a, c) {
-                    (GitAct::Discard, Some(c)) => vec![c],
-                    (GitAct::Discard, None) => return,
-                    _ => self.git.changes.iter().filter(|c| c.unstaged.is_some()).cloned().collect(),
+                let list: Vec<git::Change> = match a {
+                    GitAct::Discard => many.into_iter().filter(|c| c.unstaged.is_some() && !c.conflict()).collect(),
+                    _ => self.git.changes.iter().filter(|c| c.unstaged.is_some() && !c.conflict()).cloned().collect(),
                 };
                 if list.is_empty() {
                     return;
@@ -6678,6 +6732,7 @@ impl Ki {
                     }
                     let _ = this.update(cx, |this, cx| {
                         let r = list.iter().try_for_each(|c| git::discard(&this.root, c));
+                        this.git_sel.clear();
                         this.git_do(r);
                         cx.notify();
                     });
@@ -8212,6 +8267,7 @@ impl Ki {
             C(Cmd::AddNextOccurrence),
             Sep,
             C(Cmd::SplitEditor),
+            C(Cmd::FileHistory),
             C(Cmd::Palette),
         ]);
         let rest = self.ext_menu("editor/context", &[], &|g| g != "navigation");
@@ -8388,6 +8444,18 @@ impl Ki {
                                     GitAct::UndoCommit => "Undo last commit",
                                     GitAct::Stash => "Stash changes",
                                     GitAct::StashPop => "Pop latest stash",
+                                    GitAct::History => "File history",
+                                }
+                                .to_string(),
+                                String::new(),
+                                true,
+                            ),
+                            MenuItem::Gh(a) => (
+                                match a {
+                                    GhAct::Open => "Open on GitHub",
+                                    GhAct::Diff => "View changes",
+                                    GhAct::Checkout => "Check out (in the terminal)",
+                                    GhAct::CopyLink => "Copy link",
                                 }
                                 .to_string(),
                                 String::new(),
@@ -8431,6 +8499,7 @@ impl Ki {
                                         MenuItem::Tab(a, i) => this.tab_act(a, i, window, cx),
                                         MenuItem::Term(a) => this.term_act(a, cx),
                                         MenuItem::Git(a, i) => this.git_act(a, i, window, cx),
+                                        MenuItem::Gh(a) => this.gh_act(a, cx),
                                         MenuItem::Ext(i) => this.ext_menu_pick(i, at),
                                         MenuItem::Sep => {}
                                     }
@@ -8828,32 +8897,37 @@ impl Ki {
             .git
             .changes
             .iter()
-            .filter(|c| c.staged.is_some())
+            .filter(|c| c.staged.is_some() && !c.conflict())
             .collect();
         let changed: Vec<&git::Change> = self
             .git
             .changes
             .iter()
-            .filter(|c| c.unstaged.is_some())
+            .filter(|c| c.unstaged.is_some() && !c.conflict())
             .collect();
+        let merging: Vec<&git::Change> = self.git.changes.iter().filter(|c| c.conflict()).collect();
         let can_commit = !staged.is_empty() && !self.commit_msg.trim().is_empty();
         let ahead = self.git.ahead.unwrap_or(0);
-        let rows = |list: &[&git::Change], is_staged: bool, cx: &mut Context<Self>| {
+        // kind: 0 staged, 1 changed, 2 merge conflict.
+        let rows = |list: &[&git::Change], kind: u8, cx: &mut Context<Self>| {
+            let is_staged = kind == 0;
+            let id = |names: [&'static str; 3]| names[kind as usize];
+            let paths: std::rc::Rc<Vec<String>> = std::rc::Rc::new(list.iter().map(|c| c.path.clone()).collect());
             list.iter()
                 .enumerate()
                 .map(|(i, c)| {
-                    let letter = if is_staged { c.staged } else { c.unstaged }.unwrap_or('M');
-                    let colour = letter_colour(letter);
+                    let conflict = kind == 2;
+                    let letter = if conflict { '!' } else { if is_staged { c.staged } else { c.unstaged }.unwrap_or('M') };
+                    let colour = if conflict { DIAG_ERROR } else { letter_colour(letter) };
+                    let picked = self.git_sel.iter().any(|k| k.0 == kind && k.1 == c.path);
+                    let paths = paths.clone();
                     let name_start = c.path.rfind('/').map_or(0, |p| p + 1);
                     let path = c.path.clone();
                     let full = self.root.join(&c.path);
                     // Its place in `git.changes`, for the menus.
                     let ix = self.git.changes.iter().position(|x| x.path == c.path).unwrap_or(0) as u16;
                     div()
-                        .id(ElementId::NamedInteger(
-                            if is_staged { "staged" } else { "changed" }.into(),
-                            i as u64,
-                        ))
+                        .id(ElementId::NamedInteger(id(["staged", "changed", "merge"]).into(), i as u64))
                         .group("git-row")
                         .h(u(ROW_H))
                         .flex()
@@ -8864,6 +8938,7 @@ impl Ki {
                         .rounded(u(R_ROW))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+                        .when(picked, |d| d.bg(rgba(SELECT)))
                         .child(file_mark(&c.path[name_start..], TEXT_3))
                         .child(clip(c.path[name_start..].to_string()))
                         .child(
@@ -8875,10 +8950,7 @@ impl Ki {
                         .when(letter != 'D', |d| {
                             d.child(
                                 div()
-                                    .id(ElementId::NamedInteger(
-                                        if is_staged { "open-s" } else { "open-c" }.into(),
-                                        i as u64,
-                                    ))
+                                    .id(ElementId::NamedInteger(id(["open-s", "open-c", "open-m"]).into(), i as u64))
                                     .size(u(22.))
                                     .flex()
                                     .flex_none()
@@ -8898,7 +8970,7 @@ impl Ki {
                                     })),
                             )
                         })
-                        .when(!is_staged, |d| {
+                        .when(kind == 1, |d| {
                             d.child(
                                 div()
                                     .id(ElementId::NamedInteger("discard".into(), i as u64))
@@ -8922,10 +8994,7 @@ impl Ki {
                         })
                         .child(
                             div()
-                                .id(ElementId::NamedInteger(
-                                    if is_staged { "unstage" } else { "stage" }.into(),
-                                    i as u64,
-                                ))
+                                .id(ElementId::NamedInteger(id(["unstage", "stage", "resolved"]).into(), i as u64))
                                 .size(u(22.))
                                 .flex()
                                 .flex_none()
@@ -8935,9 +9004,9 @@ impl Ki {
                                 .invisible()
                                 .group_hover("git-row", |s| s.visible())
                                 .hover(|s| s.bg(rgba(SELECT)))
-                                .tooltip(tip(if is_staged { "Unstage" } else { "Stage" }, None))
+                                .tooltip(tip(["Unstage", "Stage", "Mark resolved (stage)"][kind as usize], None))
                                 .child(icon_sized(
-                                    if is_staged { "minus" } else { "plus" },
+                                    if is_staged { "minus" } else if conflict { "check" } else { "plus" },
                                     TEXT_2,
                                     14.,
                                 ))
@@ -8963,28 +9032,50 @@ impl Ki {
                         )
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.listener({
+                                let path = c.path.clone();
+                                move |this, ev: &MouseDownEvent, _, cx| {
                                 use GitAct::*;
+                                // A menu on a row outside the picked ones is for that row alone.
+                                if !this.git_sel.iter().any(|k| k.0 == kind && k.1 == path) {
+                                    this.git_sel = vec![(kind, path.clone())];
+                                    this.git_anchor = Some((kind, i));
+                                }
                                 let g = |a| MenuItem::Git(a, ix);
                                 let mut items = vec![g(OpenChanges), g(OpenFile), MenuItem::Sep];
-                                if is_staged {
-                                    items.push(g(Unstage));
-                                } else {
-                                    items.extend([g(Stage), g(Discard)]);
+                                match kind {
+                                    0 => items.push(g(Unstage)),
+                                    1 => items.extend([g(Stage), g(Discard)]),
+                                    _ => items.push(g(Stage)),
                                 }
                                 items.push(MenuItem::Sep);
                                 if letter == 'U' {
                                     items.push(g(Ignore));
                                 }
-                                items.extend([g(Reveal), g(CopyPath)]);
+                                items.extend([g(History), g(Reveal), g(CopyPath)]);
                                 this.ctx_menu = Some((items, ev.position));
                                 cx.notify();
-                            }),
+                            }}),
                         )
                         .on_click({
                             let rel = c.path.clone();
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_diff(&rel);
+                            cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                                let m = ev.modifiers();
+                                let key = (kind, rel.clone());
+                                if m.secondary(cx) {
+                                    match this.git_sel.iter().position(|k| *k == key) {
+                                        Some(p) => drop(this.git_sel.remove(p)),
+                                        None => this.git_sel.push(key),
+                                    }
+                                    this.git_anchor = Some((kind, i));
+                                } else if let Some((_, a)) = this.git_anchor.filter(|a| m.shift && a.0 == kind) {
+                                    let (lo, hi) = (a.min(i), a.max(i).min(paths.len().saturating_sub(1)));
+                                    this.git_sel = paths[lo..=hi].iter().map(|p| (kind, p.clone())).collect();
+                                } else {
+                                    this.git_sel = vec![key];
+                                    this.git_anchor = Some((kind, i));
+                                    if kind == 2 { this.open(this.root.join(&rel)) } else { this.open_diff(&rel) }
+                                }
                                 this.field = None;
                                 cx.notify();
                             })
@@ -8993,8 +9084,9 @@ impl Ki {
                 })
                 .collect::<Vec<_>>()
         };
-        let staged_rows = rows(&staged, true, cx);
-        let changed_rows = rows(&changed, false, cx);
+        let staged_rows = rows(&staged, 0, cx);
+        let changed_rows = rows(&changed, 1, cx);
+        let merge_rows = rows(&merging, 2, cx);
         d.child(
             div()
                 .h(u(30.))
@@ -9107,6 +9199,9 @@ impl Ki {
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
+                .when(!merge_rows.is_empty(), |d| {
+                    d.child(section_head(format!("Merge conflicts  {}", merge_rows.len()))).children(merge_rows)
+                })
                 .when(!staged_rows.is_empty(), |d| {
                     d.child(section_head(format!(
                         "Staged changes  {}",
@@ -10577,6 +10672,8 @@ impl Ki {
     fn gh_row(&self, kind: &'static str, i: usize, it: &github::Item, checkout: bool, cx: &mut Context<Self>) -> AnyElement {
         let url = it.url.clone();
         let n = it.number;
+        let pr = kind != "gh-issue";
+        let target = (it.url.clone(), n);
         div()
             .id(ElementId::NamedInteger(kind.into(), i as u64))
             .group("gh-row")
@@ -10622,8 +10719,95 @@ impl Ki {
                         })),
                 )
             })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.gh_target = Some(target.clone());
+                    let mut v = vec![MenuItem::Gh(GhAct::Open)];
+                    if pr {
+                        v.push(MenuItem::Gh(GhAct::Diff));
+                    }
+                    if checkout {
+                        v.push(MenuItem::Gh(GhAct::Checkout));
+                    }
+                    v.extend([MenuItem::Sep, MenuItem::Gh(GhAct::CopyLink)]);
+                    this.ctx_menu = Some((v, ev.position));
+                    cx.notify();
+                }),
+            )
             .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
             .into_any_element()
+    }
+
+    fn gh_act(&mut self, a: GhAct, cx: &mut Context<Self>) {
+        let Some((url, n)) = self.gh_target.clone() else { return };
+        match a {
+            GhAct::Open => cx.open_url(&url),
+            GhAct::CopyLink => cx.write_to_clipboard(ClipboardItem::new_string(url)),
+            GhAct::Checkout => self.term_run(&format!("gh pr checkout {n}"), cx),
+            GhAct::Diff => {
+                // Shown as a read-only .diff file, kept in the settings folder.
+                let root = self.root.clone();
+                self.status = Some(format!("Loading #{n}'s changes…").into());
+                let task = cx.background_executor().spawn(async move { github::pr_diff(&root, &url) });
+                cx.spawn(async move |this, cx| {
+                    let r = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        let file = settings::config_dir().join("github").join(format!("pr-{n}.diff"));
+                        let r = r.and_then(|text| {
+                            std::fs::create_dir_all(settings::config_dir().join("github")).map_err(|e| e.to_string())?;
+                            std::fs::write(&file, text).map_err(|e| e.to_string())
+                        });
+                        match r {
+                            Ok(()) => {
+                                this.status = None;
+                                this.open(file);
+                                if let Some(b) = this.buf_mut() {
+                                    b.readonly = true;
+                                }
+                            }
+                            Err(e) => this.status = Some(e.into()),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Who last changed the caret line of tab `ti` (focused, saved files in a repo),
+    /// asked of git once the caret rests there.
+    fn blame_for(&mut self, ti: usize, cx: &mut Context<Self>) -> Option<String> {
+        if self.active != Some(ti) || !self.git.repo || !self.settings.on(settings::Key::InlineBlame) {
+            return None;
+        }
+        let t = self.tabs.get(ti)?;
+        let b = t.buf()?;
+        if b.dirty() || b.sel().is_some() || b.readonly {
+            return None;
+        }
+        let path = t.path()?.to_path_buf();
+        let key = (path.clone(), b.cur.row, b.edits);
+        if let Some((k, text)) = &self.blame
+            && *k == key
+        {
+            return text.clone();
+        }
+        let rel = path.strip_prefix(&self.root).ok()?.to_string_lossy().replace('\\', "/");
+        let (root, row) = (self.root.clone(), key.1);
+        self.blame = Some((key.clone(), None));
+        self.blame_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            let text = cx.background_executor().spawn(async move { git::blame_line(&root, &rel, row) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.blame.as_ref().is_some_and(|b| b.0 == key) {
+                    this.blame = Some((key, text));
+                    cx.notify();
+                }
+            });
+        }));
+        None
     }
 
     /// Width left for the editor column, in unzoomed px (what `u` takes).
@@ -11270,12 +11454,28 @@ impl Ki {
             div().flex().flex_col().child(row).children(files.collect::<Vec<_>>())
         }).collect::<Vec<_>>();
         d.child(
-            section_head(format!("History  {}", self.history.len())).child(
+            section_head(match &self.history_file {
+                Some(f) => format!("History of {}  {}", f.rsplit('/').next().unwrap_or(f), self.history.len()),
+                None => format!("History  {}", self.history.len()),
+            })
+            .when(self.history_file.is_some(), |d| {
+                d.child(
+                    icon_button("hist-all", "x")
+                        .size(u(24.))
+                        .tooltip(tip("Show all commits", None))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.history_file = None;
+                            this.history = git::log(&this.root, 200, None);
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
                 icon_button("hist-refresh", "refresh")
                     .size(u(24.))
                     .tooltip(tip("Refresh", None))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.history = git::log(&this.root, 200);
+                        this.history = git::log(&this.root, 200, this.history_file.as_deref());
                         cx.notify();
                     })),
             ),
@@ -11763,9 +11963,11 @@ impl Ki {
                     "lines",
                     len,
                     cx.processor(move |this, screen: Range<usize>, window, cx| {
+                        let blame = this.blame_for(ti, cx);
                         let Some(t) = this.tabs.get(ti) else { return vec![] };
                         let Some(b) = t.buf() else { return vec![] };
                         let focused = this.active == Some(ti);
+                        let conflicts = b.conflicts();
                         // Screen rows to file rows (folds hide some); `range` spans them.
                         // With word wrap a long line takes several screen rows: each draws
                         // the whole line shifted left by x0 and cut off at x1.
@@ -11844,6 +12046,17 @@ impl Ki {
                                 let l = &b.lines[ix];
                                 let on = ix == b.cur.row;
                                 let link = this.link_on(ix).filter(|_| focused);
+                                // Merge conflict: current side green, incoming side accent.
+                                let tint = conflicts.iter().find(|c| (c.0..=c.3).contains(&ix)).and_then(|c| {
+                                    if ix < c.1 {
+                                        Some(DIFF_ADD)
+                                    } else if ix > c.2 {
+                                        Some(ACCENT_SOFT)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let conflict_start = last && conflicts.iter().any(|c| c.0 == ix);
                                 let band =
                                     |(s, e): (Pixels, Pixels)| div().absolute().left(s).w(e - s);
                                 let text = div()
@@ -11903,6 +12116,31 @@ impl Ki {
                                         StyledText::new(l.display.clone())
                                             .with_highlights(l.highlights.clone()),
                                     )
+                                    .when(conflict_start, |d| {
+                                        d.child(div().ml(u(16.)).flex().gap(u(12.)).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_2)).children(
+                                            [("Accept current", 0u8), ("Accept incoming", 1), ("Accept both", 2)].map(|(label, keep)| {
+                                                div()
+                                                    .id(ElementId::NamedInteger("conflict".into(), ix as u64 * 4 + keep as u64))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.text_color(rgba(FOCUS)))
+                                                    .child(label)
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.focus_pane(ti);
+                                                            if let Some(b) = this.buf_mut() {
+                                                                b.resolve(ix, keep);
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                            }),
+                                        ))
+                                    })
+                                    .when_some(blame.clone().filter(|_| on && last), |d, text| {
+                                        d.child(div().ml(u(24.)).text_color(rgba(TEXT_3)).child(text))
+                                    })
                                     .when(folded && last, |d| {
                                         d.child(
                                             div()
@@ -12063,6 +12301,7 @@ impl Ki {
                                     .when(on && sel.is_none() && current_line, |d| {
                                         d.bg(rgba(CODE_ROW))
                                     })
+                                    .when_some(tint, |d, t| d.bg(rgba(t)))
                                     .when(paused_at == Some(ix), |d| d.bg(rgba(DEBUG_LINE)))
                                     .child(
                                         div()

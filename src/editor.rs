@@ -321,6 +321,51 @@ impl Buffer {
         self.replace(a, b, s, false);
     }
 
+    /// Merge conflicts as rows of (<<<<<<<, end of current, =======, >>>>>>>); a
+    /// ||||||| base block ends the current side early.
+    pub fn conflicts(&self) -> Vec<(usize, usize, usize, usize)> {
+        let mut out = vec![];
+        let mut open: Option<(usize, Option<usize>, Option<usize>)> = None;
+        for (r, l) in self.lines.iter().enumerate() {
+            let t = &*l.text;
+            if t.starts_with("<<<<<<<") {
+                open = Some((r, None, None));
+            } else if let Some((s, base, mid)) = &mut open {
+                if mid.is_none() && t.starts_with("|||||||") {
+                    *base = Some(r);
+                } else if mid.is_none() && t.starts_with("=======") {
+                    *mid = Some(r);
+                } else if t.starts_with(">>>>>>>") {
+                    if let Some(m) = *mid {
+                        out.push((*s, base.unwrap_or(m), m, r));
+                    }
+                    open = None;
+                }
+            }
+        }
+        out
+    }
+
+    /// Settles the conflict starting on `start`: keep 0 current, 1 incoming, 2 both.
+    pub fn resolve(&mut self, start: usize, keep: u8) {
+        let Some((s, b, m, e)) = self.conflicts().into_iter().find(|c| c.0 == start) else { return };
+        let rows = |a: usize, z: usize| (a..z).map(|r| self.lines[r].text.to_string()).collect::<Vec<_>>();
+        let mut kept = vec![];
+        if keep != 1 {
+            kept.extend(rows(s + 1, b));
+        }
+        if keep != 0 {
+            kept.extend(rows(m + 1, e));
+        }
+        if kept.is_empty() && e + 1 < self.lines.len() {
+            self.replace(Pos::new(s, 0), Pos::new(e + 1, 0), "", false);
+        } else {
+            let end = Pos::new(e, self.lines[e].len());
+            self.replace(Pos::new(s, 0), end, &kept.join("\n"), false);
+        }
+        self.move_to(Pos::new(s, 0), false);
+    }
+
     pub fn load(path: &Path) -> Self {
         let lang = syntax::for_path(path);
         match std::fs::read(path) {
@@ -1586,6 +1631,19 @@ mod tests {
         b.doc_edge(true, false);
         b.newline();
         assert_eq!(b.text(), "x = 1\n");
+    }
+
+    #[test]
+    fn conflicts_resolve() {
+        let t = "a\n<<<<<<< HEAD\nmine\n=======\ntheirs\n>>>>>>> b\nz";
+        let mut b = Buffer::from_text(t, None);
+        assert_eq!(b.conflicts(), vec![(1, 3, 3, 5)]);
+        b.resolve(1, 2);
+        assert_eq!(b.text(), "a\nmine\ntheirs\nz");
+        let mut b = Buffer::from_text(t, None);
+        b.resolve(1, 1);
+        assert_eq!(b.text(), "a\ntheirs\nz");
+        assert!(b.conflicts().is_empty());
     }
 
     fn buf(t: &str) -> Buffer {

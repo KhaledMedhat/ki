@@ -193,6 +193,11 @@ pub fn logout(login: &str) -> Result<(), String> {
     gh(Path::new("."), &["auth", "logout", "--hostname", "github.com", "--user", login]).map(|_| ())
 }
 
+/// The unified diff of a pull request (its number or URL).
+pub fn pr_diff(root: &Path, pr: &str) -> Result<String, String> {
+    gh(root, &["pr", "diff", pr])
+}
+
 /// Opens the browser to make a pull request or issue for the project.
 pub fn create_web(root: &Path, what: &str) -> Result<(), String> {
     gh(root, &[what, "create", "--web"]).map(|_| ())

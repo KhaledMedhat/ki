@@ -33,6 +33,13 @@ pub struct Change {
     pub unstaged: Option<char>,
 }
 
+impl Change {
+    /// Both sides changed it in a merge (UU, AA, DD, AU, UD...).
+    pub fn conflict(&self) -> bool {
+        matches!((self.staged, self.unstaged), (Some(x), Some(y)) if x == 'U' || y == 'U' || (x == y && matches!(x, 'A' | 'D')))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub repo: bool,
@@ -350,6 +357,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn conflicts_and_ages() {
+        let c = |s, u| Change { path: String::new(), staged: s, unstaged: u };
+        assert!(c(Some('U'), Some('U')).conflict() && c(Some('A'), Some('A')).conflict());
+        assert!(!c(None, Some('U')).conflict() && !c(Some('M'), Some('M')).conflict());
+        assert_eq!((ago(5), ago(60), ago(7200)), ("just now".into(), "1 minute ago".into(), "2 hours ago".into()));
+    }
+
+    #[test]
     fn behind_and_ahead_are_read() {
         let s = parse("## main...origin/main [ahead 2, behind 3]\0");
         assert_eq!((s.ahead, s.behind), (Some(2), 3));
@@ -467,8 +482,14 @@ pub struct Commit {
 }
 
 /// The last `n` commits of the branch, newest first.
-pub fn log(root: &Path, n: usize) -> Vec<Commit> {
-    let out = git(root, &["log", &format!("-n{n}"), "--format=%h%x1f%s%x1f%an%x1f%ar"]).unwrap_or_default();
+/// The last `n` commits; with `file`, only those that changed it (following renames).
+pub fn log(root: &Path, n: usize, file: Option<&str>) -> Vec<Commit> {
+    let count = format!("-n{n}");
+    let mut args = vec!["log", &count, "--format=%h%x1f%s%x1f%an%x1f%ar"];
+    if let Some(f) = file {
+        args.extend(["--follow", "--", f]);
+    }
+    let out = git(root, &args).unwrap_or_default();
     parse_log(&out)
 }
 
@@ -484,6 +505,32 @@ fn parse_log(out: &str) -> Vec<Commit> {
             })
         })
         .collect()
+}
+
+/// "author, 3 days ago · subject" for row `r` (from 0) of `rel` as last saved.
+pub fn blame_line(root: &Path, rel: &str, r: usize) -> Option<String> {
+    let out = git(root, &["blame", "--porcelain", "-L", &format!("{0},{0}", r + 1), "--", rel]).ok()?;
+    let f = |k: &str| out.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("").to_string();
+    let author = f("author ");
+    if author == "Not Committed Yet" {
+        return Some("You, not committed yet".into());
+    }
+    let t: u64 = f("author-time ").parse().ok()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some(format!("{author}, {} · {}", ago(now.saturating_sub(t)), f("summary ")))
+}
+
+/// Seconds as "5 minutes ago".
+pub fn ago(s: u64) -> String {
+    let (n, unit) = match s {
+        0..60 => return "just now".into(),
+        60..3600 => (s / 60, "minute"),
+        3600..86400 => (s / 3600, "hour"),
+        86400..2_592_000 => (s / 86400, "day"),
+        2_592_000..31_536_000 => (s / 2_592_000, "month"),
+        _ => (s / 31_536_000, "year"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
 /// The files a commit changed: (git's letter, path).
