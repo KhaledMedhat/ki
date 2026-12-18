@@ -1,15 +1,23 @@
 //! Source control through the git command line, run in the project folder.
 
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Runs git with `args` in `root`: its output, or the last line of its complaint.
 pub fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+    git_in(root, args, None)
+}
+
+/// `git`, with `index` as the index file when given.
+fn git_in(root: &Path, args: &[&str], index: Option<&Path>) -> Result<String, String> {
     let mut c = Command::new("git");
     c.current_dir(root)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(i) = index {
+        c.env("GIT_INDEX_FILE", i);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -23,6 +31,57 @@ pub fn git(root: &Path, args: &[&str]) -> Result<String, String> {
         }
         Err(_) => Err("git is not installed or not on PATH".into()),
     }
+}
+
+/// A scratch index, a copy of the real one so unchanged files are not read again.
+fn scratch_index(top: &Path) -> PathBuf {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let idx = std::env::temp_dir().join(format!("ki-index-{}-{n}", std::process::id()));
+    if let Ok(i) = git(top, &["rev-parse", "--git-path", "index"]) {
+        let _ = std::fs::copy(top.join(i.trim()), &idx);
+    }
+    idx
+}
+
+/// Every file of the repository holding `root` (untracked ones too, ignored ones not)
+/// saved as a git tree, leaving the index and HEAD alone: (its top folder, the tree).
+pub fn snapshot(root: &Path) -> Option<(PathBuf, String)> {
+    let top = PathBuf::from(git(root, &["rev-parse", "--show-toplevel"]).ok()?.trim());
+    let idx = scratch_index(&top);
+    let r = git_in(&top, &["add", "-A"], Some(&idx)).and_then(|_| git_in(&top, &["write-tree"], Some(&idx)));
+    let _ = std::fs::remove_file(&idx);
+    Some((top, r.ok()?.trim().to_string()))
+}
+
+/// Puts the files back as they were in `tree` (from `snapshot`): changed and deleted
+/// files come back, files made since go; ignored files are left alone. How many files
+/// it changed.
+pub fn restore(root: &Path, tree: &str) -> Result<usize, String> {
+    let (top, now) = snapshot(root).ok_or("this folder is not in a git repository")?;
+    let list = |filter: &str| -> Result<Vec<String>, String> {
+        let out = git(&top, &["diff", "--name-only", "-z", "--no-renames", filter, tree, &now])?;
+        Ok(out.split('\0').filter(|f| !f.is_empty()).map(String::from).collect())
+    };
+    let made = list("--diff-filter=A")?;
+    let back = list("--diff-filter=MDT")?;
+    for f in &made {
+        let _ = std::fs::remove_file(top.join(f));
+    }
+    if !back.is_empty() {
+        let idx = scratch_index(&top);
+        let mut r = git_in(&top, &["read-tree", tree], Some(&idx));
+        for chunk in back.chunks(100) {
+            if r.is_err() {
+                break;
+            }
+            let mut args = vec!["checkout-index", "-f", "--"];
+            args.extend(chunk.iter().map(String::as_str));
+            r = git_in(&top, &args, Some(&idx));
+        }
+        let _ = std::fs::remove_file(&idx);
+        r?;
+    }
+    Ok(made.len() + back.len())
 }
 
 /// One changed file. Letters are git's: M modified, A added, D deleted, R renamed, U untracked.
@@ -355,6 +414,26 @@ pub fn switch(root: &Path, name: &str, create: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoints_restore_files() {
+        let d = std::env::temp_dir().join(format!("ki-checkpoint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        git(&d, &["init", "-q"]).unwrap();
+        std::fs::write(d.join("a.txt"), "one").unwrap();
+        std::fs::write(d.join("sub/gone.txt"), "keep me").unwrap();
+        let (_, t) = snapshot(&d).unwrap();
+        std::fs::write(d.join("a.txt"), "two").unwrap();
+        std::fs::remove_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("new.txt"), "x").unwrap();
+        assert_eq!(restore(&d, &t), Ok(3));
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(d.join("sub/gone.txt")).unwrap(), "keep me");
+        assert!(!d.join("new.txt").exists());
+        assert_eq!(restore(&d, &t), Ok(0));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn conflicts_and_ages() {

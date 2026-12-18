@@ -58,6 +58,8 @@ pub(crate) struct Chat {
     mode: usize,
     title: String,
     msgs: Vec<AgentMsg>,
+    /// Files as they were before a message (its index): git trees.
+    checkpoints: HashMap<usize, String>,
     session: Option<String>,
     run: Option<agent::Run>,
     /// When the turn in progress began, and the seconds last shown for it.
@@ -255,6 +257,7 @@ impl Chat {
             mode,
             title: String::new(),
             msgs: vec![],
+            checkpoints: HashMap::new(),
             session: None,
             run: None,
             began: Instant::now(),
@@ -276,6 +279,7 @@ impl Chat {
             "provider": self.provider.id(), "model": self.model, "answering": self.answering, "mode": self.mode,
             "title": self.title, "session": self.session, "at": self.at, "context": self.context,
             "msgs": self.msgs.iter().map(AgentMsg::to_json).collect::<Vec<_>>(),
+            "checkpoints": self.checkpoints.iter().map(|(i, t)| json!([i, t])).collect::<Vec<_>>(),
         })
     }
 
@@ -289,6 +293,7 @@ impl Chat {
         c.at = v["at"].as_u64()?;
         c.context = (v["context"][0].as_u64().unwrap_or(0), v["context"][1].as_u64().unwrap_or(0));
         c.msgs = v["msgs"].as_array()?.iter().filter_map(AgentMsg::from_json).collect();
+        c.checkpoints = v["checkpoints"].as_array().into_iter().flatten().filter_map(|x| Some((x[0].as_u64()? as usize, x[1].as_str()?.to_string()))).collect();
         // KI closed in the middle of a turn.
         if !matches!(c.msgs.last()?, AgentMsg::End(_)) {
             c.msgs.push(AgentMsg::End(Turn { at: c.at, stopped: true, ..Default::default() }));
@@ -674,6 +679,9 @@ impl Ki {
 
     /// Starts a turn of thread `i`.
     fn agent_start(&mut self, i: usize, prompt: String, images: Vec<PathBuf>) {
+        // A checkpoint, when the agent may change files.
+        // ponytail: taken on the UI thread; a copy of the real index keeps it quick.
+        let snap = (self.agent.chats[i].mode > 0).then(|| git::snapshot(&self.root)).flatten();
         // The open file and selection go along, so "this function" means something.
         let mut full = prompt.clone();
         if !self.agent.no_file
@@ -693,6 +701,9 @@ impl Ki {
         }
         if !images.is_empty() {
             c.msgs.push(AgentMsg::Images(images.clone()));
+        }
+        if let Some((_, t)) = snap {
+            c.checkpoints.insert(c.msgs.len(), t);
         }
         c.msgs.push(AgentMsg::User(prompt));
         (c.began, c.ticked, c.stopped, c.streaming, c.at) = (Instant::now(), 0, false, false, now().as_secs());
@@ -1314,6 +1325,7 @@ impl Ki {
                 .children(list.iter().filter(|a| a.is_file()).map(|a| img(a.clone()).size(u(84.)).rounded(u(10.)).object_fit(gpui::ObjectFit::Cover))),
             AgentMsg::User(t) => {
                 let (copy, again) = (t.clone(), t.clone());
+                let checkpoint = self.chat().filter(|c| c.run.is_none()).and_then(|c| c.checkpoints.get(&i)).cloned();
                 div()
                     .group("ask")
                     .flex()
@@ -1345,11 +1357,35 @@ impl Ki {
                                 this.agent_fill(&again);
                                 cx.notify();
                             })))
-                            .child(self.copy_button(format!("agent-ask-copy-{i}"), move |_| copy.clone(), cx)),
+                            .child(self.copy_button(format!("agent-ask-copy-{i}"), move |_| copy.clone(), cx))
+                            .when_some(checkpoint, |d, tree| {
+                                d.child(Self::mini(("agent-restore", i), "history").tooltip(tip("Restore files to before this message", None)).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.agent_restore(tree.clone(), cx);
+                                        cx.notify();
+                                    },
+                                )))
+                            }),
                     )
             }
             _ => div(),
         }
+    }
+
+    /// Puts the project's files back to a checkpoint, once the user agrees.
+    fn agent_restore(&mut self, tree: String, cx: &mut Context<Self>) {
+        let detail = "Files go back to how they were when you sent it. Changes made since, by the agent or by you, are lost. Files the project ignores are left alone.";
+        self.ask("Restore files to before this message?".into(), Some(detail), vec!["Restore", "Cancel"], true, cx, move |this, answer, _, _| {
+            if answer != 0 {
+                return;
+            }
+            this.status = Some(match git::restore(&this.root, &tree) {
+                Ok(0) => "Nothing changed since then".into(),
+                Ok(n) => format!("Restored {n} file{}", if n == 1 { "" } else { "s" }).into(),
+                Err(e) => format!("Could not restore: {e}").into(),
+            });
+            this.git = git::status(&this.root);
+        });
     }
 
     /// Puts `text` in the composer, ready to change and send.
