@@ -52,7 +52,7 @@ pub enum Fit {
 /// Grows as KI answers more of what the host asks of the window.
 const SUPPORTED: &[&str] = &[
     "themes", "iconThemes", "commands", "configuration", "keybindings", "menus", "submenus", "views",
-    "viewsContainers", "customEditors",
+    "viewsContainers", "customEditors", "snippets",
 ];
 
 /// Licensed by Microsoft for VS Code alone, so never usable elsewhere.
@@ -497,17 +497,19 @@ pub fn install(it: &Item) -> Result<String, String> {
             }
         }
         let code = pkg["main"].is_string();
-        if themes.is_empty() && icons.is_empty() && !code {
+        let snippets: Vec<Value> = pkg.pointer("/contributes/snippets").and_then(Value::as_array).into_iter().flatten()
+            .filter(|s| s["language"].is_string() && s["path"].is_string()).cloned().collect();
+        if themes.is_empty() && icons.is_empty() && !code && snippets.is_empty() {
             return Err("it has nothing KI can use yet".to_string());
         }
         let first = themes.first().or(icons.first()).and_then(|t| t["label"].as_str()).unwrap_or("").to_string();
         let doc = json!({
             "id": it.id, "name": it.name, "publisher": it.publisher, "about": it.about, "version": it.version,
             "downloads": it.downloads, "rating": it.rating, "verified": it.verified, "download": it.download,
-            "themes": themes, "icons": icons, "code": code,
+            "themes": themes, "icons": icons, "code": code, "snippets": snippets,
         });
         std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
-        if !icons.is_empty() || code {
+        if !icons.is_empty() || code || !snippets.is_empty() {
             // An icon theme's pictures stay where its mapping points; code runs from there.
             let keep = dir().join(&it.id);
             let _ = std::fs::remove_dir_all(&keep);
@@ -656,12 +658,12 @@ mod tests {
         assert_eq!(j("a.theme", r#"{"contributes":{"themes":[]}}"#), Fit::Works);
         assert_eq!(j("a.icons", r#"{"contributes":{"iconThemes":[],"themes":[]}}"#), Fit::Works);
         assert_eq!(j("a.t", r#"{"main":"x.js","contributes":{"themes":[],"commands":[]}}"#), Fit::Works);
-        assert!(matches!(j("eamodio.gitlens", r#"{"main":"x.js","contributes":{"commands":[],"views":[],"menus":[],"notebooks":[],"snippets":[]}}"#), Fit::Partly(s) if s.contains("notebooks, snippets")));
+        assert!(matches!(j("eamodio.gitlens", r#"{"main":"x.js","contributes":{"commands":[],"views":[],"menus":[],"notebooks":[],"snippets":[]}}"#), Fit::Partly(s) if s.contains("notebooks") && !s.contains("snippets")));
         assert!(matches!(j("a.web", r#"{"browser":"x.js"}"#), Fit::No(s) if s.contains("browser only")));
         assert!(matches!(j("a.b", r#"{"enabledApiProposals":["x"],"contributes":{"themes":[]}}"#), Fit::No(s) if s.contains("preview")));
         assert!(matches!(j("a.b", r#"{"extensionDependencies":["ms-vscode-remote.remote-ssh"]}"#), Fit::No(s) if s.contains("remote-ssh")));
         assert!(matches!(j("GitHub.copilot-chat", "{}"), Fit::No(_)));
-        assert!(matches!(j("a.snips", r#"{"contributes":{"snippets":[]}}"#), Fit::No(s) if s.contains("snippets")));
+        assert_eq!(j("a.snips", r#"{"contributes":{"snippets":[]}}"#), Fit::Works);
         assert!(!vs_code_only("github.vscode-pull-request-github"));
     }
 

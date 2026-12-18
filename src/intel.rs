@@ -492,6 +492,7 @@ impl Ki {
                 Some(Wait::Completion(start)) if (name, id) == self.intel.complete_id => {
                     let mut items = lsp::completion_items(&result);
                     items.extend(self.emmet_items(start));
+                    items.extend(self.snippet_items());
                     if let Some(c) = self.intel.completion.take_if(|c| c.start == start) {
                         items.extend(c.items.into_iter().filter(|i| !i.raw["ki_ext"].is_null()));
                     }
@@ -1204,6 +1205,11 @@ impl Ki {
         }
     }
 
+    /// Snippets for the open file's language.
+    fn snippet_items(&self) -> Vec<lsp::Item> {
+        self.active_tab().and_then(Tab::path).map_or(vec![], |p| snippets::items(&servers::language_id(p), p))
+    }
+
     /// Tag suggestions like VS Code's Emmet for markup files (div -> <div></div>), unless
     /// the word follows `<` (the server names tags there) or is part of a longer name.
     fn emmet_items(&self, start: Pos) -> Vec<lsp::Item> {
@@ -1267,10 +1273,11 @@ impl Ki {
             // No server: tag suggestions still come in markup files.
             self.follow_completion();
             let auto = self.settings.on(settings::Key::AutoComplete);
-            if is_markup && auto && self.intel.completion.is_none() && !text.is_empty() && text.chars().all(ident) {
+            if auto && self.intel.completion.is_none() && !text.is_empty() && text.chars().all(ident) {
                 let start = self.active_tab().and_then(Tab::buf).map(|b| b.word_start());
                 if let Some(start) = start {
-                    let items = self.emmet_items(start);
+                    let mut items = self.emmet_items(start);
+                    items.extend(self.snippet_items());
                     if !items.is_empty() {
                         self.intel.completion = Some(Completion { start, items, sel: 0 });
                         self.follow_completion();
@@ -1418,6 +1425,11 @@ impl Ki {
         {
             text = if VOID.contains(&text.as_str()) { format!("{text}>") } else { format!("{text}>$0</{text}>") };
             snippet = true;
+        }
+        if snippet && text.contains('\n') {
+            // Later lines start at this line's indent (LSP's adjustIndentation).
+            let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+            text = text.replace('\n', &format!("\n{indent}"));
         }
         let (text, at) = if snippet { lsp::expand_snippet(&text) } else { (text, None) };
         b.select(start, cur);

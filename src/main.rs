@@ -10,6 +10,7 @@ mod fuzzy;
 mod git;
 mod intel;
 mod copilot;
+mod snippets;
 mod testing;
 mod keymap;
 mod lsp;
@@ -4312,6 +4313,15 @@ impl Ki {
             Cmd::GoToImplementation => self.go_to_many("textDocument/implementation", "implementation"),
             Cmd::GoToTypeDefinition => self.go_to_many("textDocument/typeDefinition", "type definition"),
             Cmd::ShowCallers => self.show_callers(),
+            Cmd::UserSnippets => {
+                let lang = self.active_tab().and_then(Tab::path).map(servers::language_id).filter(|l| !l.is_empty());
+                let file = snippets::dir().join(lang.map_or("global.code-snippets".to_string(), |l| format!("{l}.json")));
+                if !file.is_file() {
+                    let _ = std::fs::create_dir_all(snippets::dir());
+                    let _ = std::fs::write(&file, snippets::TEMPLATE);
+                }
+                self.open(file);
+            }
             Cmd::RunTest => {
                 let here = self.active_tab().and_then(|t| Some((t.path()?.strip_prefix(&self.root).ok()?.to_string_lossy().replace('\\', "/"), t.buf()?)));
                 let case = here.and_then(|(rel, b)| testing::cases_in(&rel, &b.text()).into_iter().rev().find(|c| c.row <= b.cur.row));
