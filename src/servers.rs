@@ -478,6 +478,27 @@ pub fn exthost() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Microsoft's JavaScript debugger (vscode-js-debug's DAP server), downloaded once:
+/// node.exe and the path of dapDebugServer.js.
+pub fn js_debug() -> Result<(PathBuf, PathBuf), String> {
+    let node = node()?;
+    let dir = home().join("js-debug");
+    install(&dir, |d| {
+        let url = github_asset("microsoft/vscode-js-debug", "js-debug-dap-v")?;
+        let f = d.join("js-debug.tar.gz");
+        fetch(&url, &f)?;
+        unpack(&f, d)?;
+        let _ = std::fs::remove_file(f);
+        Ok(())
+    })?;
+    let server = find(&dir, "dapDebugServer.js").ok_or("the js-debug download has no dapDebugServer.js")?;
+    Ok((node, server))
+}
+
+pub fn js_debug_ready() -> bool {
+    home().join("js-debug").join(".ok").is_file()
+}
+
 /// Deletes the CodeLLDB download.
 pub fn remove_codelldb() -> Result<(), String> {
     std::fs::remove_dir_all(home().join("codelldb")).map_err(|e| e.to_string())

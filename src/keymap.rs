@@ -155,7 +155,7 @@ pub const COMMANDS: &[(Cmd, &str, &str, &[&str], &str)] = &[
     (Cmd::FoldAll, "fold_all", "Fold all", &["ctrl-k ctrl-0"], "Fold every top-level block of the file"),
     (Cmd::UnfoldAll, "unfold_all", "Unfold all", &["ctrl-k ctrl-j"], "Show every folded block again"),
     (Cmd::CheckUpdates, "check_updates", "Check for updates", &[], "Look for a newer KI release"),
-    (Cmd::StartDebug, "start_debug", "Start debugging / continue", &["f5"], "Debug this Cargo project or Python file; when paused, continue"),
+    (Cmd::StartDebug, "start_debug", "Start debugging / continue", &["f5"], "Debug this Cargo project, Python, JavaScript or TypeScript file, or launch.json; when paused, continue"),
     (Cmd::StopDebug, "stop_debug", "Stop debugging", &["shift-f5"], "End the program being debugged"),
     (Cmd::PauseDebug, "pause_debug", "Pause", &["f6"], "Pause the program being debugged"),
     (Cmd::StepOver, "step_over", "Step over", &["f10"], "Run the current line and pause on the next"),

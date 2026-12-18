@@ -1034,6 +1034,8 @@ enum MenuItem {
     Eol(bool),
     /// Save with ENCODINGS[i].
     Enc(u8),
+    /// For `Ki::bp_target`: 0 edit condition, 1 edit log message, 2 remove.
+    Bp(u8),
     /// A row an extension adds (`ExtHostUi::menu`).
     Ext(u16),
     Sep,
@@ -1182,6 +1184,16 @@ struct DebugPlan {
     args: Vec<String>,
     id: &'static str,
     launch: serde_json::Value,
+    /// A debug server to connect to on this port (js-debug), instead of stdio.
+    port: Option<u16>,
+}
+
+/// js-debug run as a server, for `launch` (a pwa-node configuration).
+fn js_plan(mut launch: serde_json::Value) -> Result<DebugPlan, String> {
+    let (node, server) = servers::js_debug()?;
+    let port = dap::free_port()?;
+    launch["type"] = json!("pwa-node");
+    Ok(DebugPlan { adapter: node, args: vec![server.to_string_lossy().into_owned(), port.to_string(), "127.0.0.1".into()], id: "pwa-node", launch, port: Some(port) })
 }
 
 /// Picture files: shown as pictures in a tab, and ones an agent can be shown.
@@ -1356,6 +1368,10 @@ enum Field {
     SearchWith,
     SearchInc,
     SearchExc,
+    /// Run panel: a breakpoint's condition or log message, a new watch, the debug console.
+    BpEdit,
+    WatchAdd,
+    DebugEval,
     /// A text setting being edited (its draft is `set_draft`).
     SetText(settings::Key),
 }
@@ -1534,6 +1550,18 @@ struct Ki {
     debug: Option<dap::Session>,
     /// What the debugger is doing before a session exists, or why it could not start.
     debug_note: Option<String>,
+    /// Watched expressions (kept across sessions).
+    watches: Vec<String>,
+    /// A breakpoint's (condition, log message), by file and 0-based line.
+    bp_extra: HashMap<(PathBuf, usize), (String, String)>,
+    /// The breakpoint a menu is for, and the one being given a condition (false) or
+    /// log message (true) in the Run panel.
+    bp_target: Option<(PathBuf, usize)>,
+    bp_edit: Option<(PathBuf, usize, bool)>,
+    bp_draft: String,
+    watch_draft: String,
+    /// What is typed in the debug console.
+    dbg_eval: String,
     /// Getting ready to debug (download, build) off the UI thread.
     debug_start: Option<std::sync::mpsc::Receiver<Result<DebugPlan, String>>>,
     /// Where the editor last jumped for a pause, so it jumps once per place.
@@ -2199,6 +2227,13 @@ impl Ki {
             ext_jobs: vec![],
             debug: None,
             debug_note: None,
+            watches: vec![],
+            bp_extra: HashMap::new(),
+            bp_target: None,
+            bp_edit: None,
+            bp_draft: String::new(),
+            watch_draft: String::new(),
+            dbg_eval: String::new(),
             debug_start: None,
             debug_at: None,
             panel: Panel::Files,
@@ -6506,6 +6541,9 @@ impl Ki {
             Field::SearchWith => &mut self.search_with,
             Field::SearchInc => &mut self.search_inc,
             Field::SearchExc => &mut self.search_exc,
+            Field::BpEdit => &mut self.bp_draft,
+            Field::WatchAdd => &mut self.watch_draft,
+            Field::DebugEval => &mut self.dbg_eval,
             Field::SetText(_) => &mut self.set_draft,
         }
     }
@@ -6527,6 +6565,9 @@ impl Ki {
             Field::SearchWith => &self.search_with,
             Field::SearchInc => &self.search_inc,
             Field::SearchExc => &self.search_exc,
+            Field::BpEdit => &self.bp_draft,
+            Field::WatchAdd => &self.watch_draft,
+            Field::DebugEval => &self.dbg_eval,
             Field::SetText(_) => &self.set_draft,
         }
     }
@@ -6705,6 +6746,34 @@ impl Ki {
                 self.search_due = true;
             }
             Field::Commit => self.commit(),
+            Field::BpEdit => {
+                if let Some((p, r, log)) = self.bp_edit.take() {
+                    let e = self.bp_extra.entry((p.clone(), r)).or_default();
+                    let text = std::mem::take(&mut self.bp_draft).trim().to_string();
+                    if log { e.1 = text } else { e.0 = text }
+                    if e.0.is_empty() && e.1.is_empty() {
+                        self.bp_extra.remove(&(p.clone(), r));
+                    }
+                    self.bp_sync(&p);
+                }
+                self.field = None;
+            }
+            Field::WatchAdd => {
+                let w = std::mem::take(&mut self.watch_draft).trim().to_string();
+                if !w.is_empty() {
+                    self.watches.push(w);
+                    if let Some(s) = &mut self.debug {
+                        s.set_watches(&self.watches);
+                    }
+                }
+                self.field = None;
+            }
+            Field::DebugEval => {
+                let e = std::mem::take(&mut self.dbg_eval).trim().to_string();
+                if let Some(s) = self.debug.as_mut().filter(|_| !e.is_empty()) {
+                    s.evaluate(&e, None);
+                }
+            }
             Field::Agent => self.agent_send(),
             Field::AgentTitle => self.agent_rename(),
             Field::Find => self.find_step(1, false),
@@ -8724,6 +8793,11 @@ impl Ki {
                                 let now = self.active_tab().and_then(Tab::buf).is_some_and(|b| b.encoding == e);
                                 (format!("Save as {e}{}", if now { "  (now)" } else { "" }), String::new(), !now)
                             }
+                            MenuItem::Bp(a) => (
+                                ["Edit condition…", "Edit log message…", "Remove breakpoint"][a as usize].to_string(),
+                                String::new(),
+                                true,
+                            ),
                             MenuItem::Gh(a) => (
                                 match a {
                                     GhAct::Open => "Open on GitHub",
@@ -8774,6 +8848,7 @@ impl Ki {
                                         MenuItem::Term(a) => this.term_act(a, cx),
                                         MenuItem::Git(a, i) => this.git_act(a, i, window, cx),
                                         MenuItem::Gh(a) => this.gh_act(a, cx),
+                                        MenuItem::Bp(a) => this.bp_act(a),
                                         MenuItem::Eol(crlf) => this.resave(|b| b.crlf = crlf),
                                         MenuItem::Enc(i) => this.resave(|b| b.encoding = ENCODINGS[i as usize]),
                                         MenuItem::Ext(i) => this.ext_menu_pick(i, at),
@@ -12375,6 +12450,10 @@ impl Ki {
                         };
                         let brackets = b.matching_bracket();
                         let bps: Vec<usize> = t.path().and_then(|p| this.breakpoints.get(p)).cloned().unwrap_or_default();
+                        let bp_kinds: HashMap<usize, (String, String)> = t
+                            .path()
+                            .map(|p| this.bp_extra.iter().filter(|(k, _)| k.0 == p).map(|(k, v)| (k.1, v.clone())).collect())
+                            .unwrap_or_default();
                         let paused_at = this.debug_line(t.path());
                         items
                             .iter()
@@ -12674,7 +12753,11 @@ impl Ki {
                                                             div()
                                                                 .size(u(9.))
                                                                 .rounded_full()
-                                                                .bg(rgba(DIAG_ERROR))
+                                                                .bg(rgba(match bp_kinds.get(&ix) {
+                                                                    Some((_, log)) if !log.is_empty() => FOCUS,
+                                                                    Some(_) => DIAG_WARN,
+                                                                    None => DIAG_ERROR,
+                                                                }))
                                                                 .when(!bps.contains(&ix), |d| {
                                                                     d.opacity(0.).group_hover("gutter", |s| s.opacity(0.35))
                                                                 }),
@@ -12687,6 +12770,17 @@ impl Ki {
                                                             this.focus_pane(ti);
                                                             this.toggle_breakpoint(ix);
                                                             cx.notify();
+                                                        }),
+                                                    )
+                                                    .on_mouse_down(
+                                                        MouseButton::Right,
+                                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                            let Some(p) = this.tabs.get(ti).and_then(Tab::path).map(Path::to_path_buf) else { return };
+                                                            if this.breakpoints.get(&p).is_some_and(|r| r.contains(&ix)) {
+                                                                cx.stop_propagation();
+                                                                this.bp_menu(p, ix, ev.position);
+                                                                cx.notify();
+                                                            }
                                                         }),
                                                     ),
                                             )
@@ -13219,6 +13313,13 @@ impl Ki {
             for (a, b, d) in shifts {
                 // ponytail: undo restores text wholesale and does not move breakpoints back.
                 shift_rows(rows, a, b, d);
+                // Conditions and log messages move with their lines.
+                let keys: Vec<(PathBuf, usize)> = self.bp_extra.keys().filter(|k| k.0 == *path && k.1 > b).cloned().collect();
+                let moved: Vec<_> = keys.into_iter().filter_map(|k| self.bp_extra.remove(&k).map(|v| (k, v))).collect();
+                for ((p, r), v) in moved {
+                    self.bp_extra.insert((p, (r as isize + d) as usize), v);
+                }
+                self.bp_extra.retain(|k, _| k.0 != *path || k.1 <= a || k.1 > b || rows.contains(&k.1));
             }
             moved.push((path.clone(), rows.clone()));
         }
@@ -13240,13 +13341,43 @@ impl Ki {
         match rows.binary_search(&row) {
             Ok(i) => {
                 rows.remove(i);
+                self.bp_extra.remove(&(path.clone(), row));
             }
             Err(i) => rows.insert(i, row),
         }
-        let rows = rows.clone();
+        self.bp_sync(&path);
+    }
+
+    /// Sends `path`'s breakpoints (with conditions and log messages) to the debugger.
+    fn bp_sync(&mut self, path: &Path) {
+        let rows = self.breakpoints.get(path).cloned().unwrap_or_default();
         if let Some(s) = &mut self.debug {
-            s.update_breakpoints(&path, &rows);
+            s.conds = self.bp_extra.clone();
+            s.update_breakpoints(path, &rows);
         }
+    }
+
+    fn bp_menu(&mut self, path: PathBuf, row: usize, at: Point<Pixels>) {
+        self.bp_target = Some((path, row));
+        self.ctx_menu = Some(((0..3).map(MenuItem::Bp).collect(), at));
+    }
+
+    fn bp_act(&mut self, a: u8) {
+        let Some((p, r)) = self.bp_target.take() else { return };
+        if a == 2 {
+            if let Some(rows) = self.breakpoints.get_mut(&p) {
+                rows.retain(|&x| x != r);
+            }
+            self.bp_extra.remove(&(p.clone(), r));
+            self.bp_sync(&p);
+            return;
+        }
+        let log = a == 1;
+        let now = self.bp_extra.get(&(p.clone(), r)).cloned().unwrap_or_default();
+        self.bp_draft = if log { now.1 } else { now.0 };
+        self.bp_edit = Some((p, r, log));
+        self.show_panel(Panel::Debug);
+        self.field = Some(Field::BpEdit);
     }
 
     /// F5: continue when paused; otherwise debug the Cargo project or the open Python file.
@@ -13263,6 +13394,45 @@ impl Ki {
         }
         self.show_panel(Panel::Debug);
         let root = self.root.clone();
+        let file = self.active_tab().and_then(|t| t.path()).map(Path::to_path_buf);
+        let ext = file.as_ref().and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let js = matches!(ext.as_str(), "js" | "mjs" | "cjs" | "ts" | "mts" | "cts");
+        // .vscode/launch.json comes first: its first configuration, for the debuggers KI has.
+        if let Some(mut cfg) = dap::launch_config(&root) {
+            dap::fill_vars(&mut cfg, &root, file.as_deref());
+            let kind = cfg["type"].as_str().unwrap_or("").to_string();
+            if matches!(kind.as_str(), "node" | "pwa-node") {
+                self.debug_note = Some(if servers::js_debug_ready() { "Starting…".into() } else { "Getting the JavaScript debugger (js-debug, once)…".into() });
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(js_plan(cfg));
+                });
+                self.debug = None;
+                self.debug_at = None;
+                self.debug_start = Some(rx);
+                return;
+            }
+            if !matches!(kind.as_str(), "python" | "debugpy" | "lldb") {
+                self.debug_note = Some(format!("launch.json asks for the \"{kind}\" debugger, which KI does not have; it debugs node, python and lldb configurations."));
+                return;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.debug_note = Some("Starting…".into());
+            std::thread::spawn(move || {
+                let plan = if kind == "lldb" {
+                    servers::codelldb().map(|adapter| DebugPlan { adapter, args: vec![], id: "lldb", launch: cfg, port: None })
+                } else {
+                    dap::python()
+                        .ok_or_else(|| "Python is not installed (no python.exe on PATH)".to_string())
+                        .map(|python| DebugPlan { adapter: python, args: vec!["-m".into(), "debugpy.adapter".into()], id: "debugpy", launch: cfg, port: None })
+                };
+                let _ = tx.send(plan);
+            });
+            self.debug = None;
+            self.debug_at = None;
+            self.debug_start = Some(rx);
+            return;
+        }
         let py = self
             .active_tab()
             .and_then(|t| t.path())
@@ -13284,6 +13454,7 @@ impl Ki {
                         args: vec![],
                         id: "lldb",
                         launch: json!({"type": "lldb", "request": "launch", "program": exe, "cwd": root, "terminal": "integrated"}),
+                        port: None,
                     })
                 })();
                 let _ = tx.send(plan);
@@ -13308,12 +13479,24 @@ impl Ki {
                         args: vec!["-m".into(), "debugpy.adapter".into()],
                         id: "debugpy",
                         launch: json!({"type": "python", "request": "launch", "program": file, "cwd": root, "console": "internalConsole", "justMyCode": true}),
+                        port: None,
                     })
                 })();
                 let _ = tx.send(plan);
             });
+        } else if let Some(file) = file.filter(|_| js) {
+            self.debug_note = Some(if servers::js_debug_ready() { "Starting…".into() } else { "Getting the JavaScript debugger (js-debug, once)…".into() });
+            // TypeScript runs as is on Node 22.6 and newer, with its types stripped.
+            let ts = matches!(ext.as_str(), "ts" | "mts" | "cts");
+            let mut launch = json!({"request": "launch", "name": "KI", "program": file, "cwd": root, "console": "internalConsole", "skipFiles": ["<node_internals>/**"]});
+            if ts {
+                launch["runtimeArgs"] = json!(["--experimental-strip-types"]);
+            }
+            std::thread::spawn(move || {
+                let _ = tx.send(js_plan(launch));
+            });
         } else {
-            self.debug_note = Some("KI debugs Cargo projects (Rust) and Python files. Open a folder with Cargo.toml, or a .py file.".into());
+            self.debug_note = Some("KI debugs Cargo projects (Rust), Python files and JavaScript or TypeScript files, or the first configuration in .vscode/launch.json. Open one of those.".into());
             return;
         }
         self.debug = None;
@@ -13331,10 +13514,15 @@ impl Ki {
             changed = true;
             let started = plan.and_then(|p| {
                 let bps = self.breakpoints.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                dap::Session::start(&p.adapter, &p.args, &self.root, p.id, p.launch, bps)
+                match p.port {
+                    Some(port) => dap::Session::start_server(&p.adapter, &p.args, &self.root, port, p.id, p.launch, bps),
+                    None => dap::Session::start(&p.adapter, &p.args, &self.root, p.id, p.launch, bps),
+                }
             });
             match started {
-                Ok(s) => {
+                Ok(mut s) => {
+                    s.conds = self.bp_extra.clone();
+                    s.set_watches(&self.watches);
                     self.debug = Some(s);
                     self.debug_note = None;
                 }
@@ -13441,112 +13629,210 @@ impl Ki {
                 .child(div().flex_1())
                 .child(clip(status).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3))),
         );
-        let Some(s) = s else {
-            return d.child(
+        let mut body = div().flex().flex_col();
+        if s.is_none() {
+            body = body.child(
                 note(
                     "play",
                     "Run and debug",
-                    "F5 builds and debugs this Cargo project (CodeLLDB) or the open Python file (debugpy). F9 or a click left of a line number sets a breakpoint.",
+                    "F5 debugs this Cargo project (CodeLLDB), the open Python file (debugpy) or JavaScript/TypeScript file (js-debug). F9 or a click left of a line number sets a breakpoint; right-click it for a condition or log message.",
                 )
                 .child(pill_button("dbg-start", "Start debugging", self.debug_start.is_none()).on_click(cx.listener(|this, _, _, cx| {
                     this.start_debug();
                     cx.notify();
                 }))),
             );
-        };
-        let frames: Vec<_> = s
-            .frames
+        }
+        if let Some(s) = s {
+            let frames: Vec<_> = s
+                .frames
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let place = f.path.as_ref().map_or(String::new(), |p| {
+                        format!("{}:{}", p.file_name().unwrap_or_default().to_string_lossy(), f.line + 1)
+                    });
+                    let on = i == s.frame;
+                    row(ElementId::NamedInteger("frame".into(), i as u64))
+                        .when(on, |d| d.bg(rgba(SELECT)))
+                        .text_color(rgba(if f.path.is_some() { TEXT } else { TEXT_3 }))
+                        .child(clip(f.name.clone()).flex_1().font_family(code_font()).text_size(u(SMALL_SIZE)))
+                        .child(div().flex_none().text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3)).child(place))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(s) = &mut this.debug {
+                                s.select_frame(i);
+                            }
+                            cx.notify();
+                        }))
+                })
+                .collect();
+            let vars: Vec<_> = s
+                .vars
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    row(ElementId::NamedInteger("var".into(), i as u64))
+                        .pl(u(10. + 14. * v.depth as f32))
+                        .font_family(code_font())
+                        .text_size(u(SMALL_SIZE))
+                        .child(div().w(u(12.)).flex_none().when(v.reference != 0, |d| {
+                            d.child(icon_sized(if v.open { "chevron-down" } else { "chevron-right" }, TEXT_3, 11.))
+                        }))
+                        .child(div().flex_none().text_color(rgba(TEXT_2)).child(v.name.clone()))
+                        .child(div().flex_none().text_color(rgba(TEXT_3)).child("="))
+                        .child(clip(v.value.clone()).flex_1().text_color(rgba(TEXT_STRONG)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(s) = &mut this.debug {
+                                s.toggle_var(i);
+                            }
+                            cx.notify();
+                        }))
+                })
+                .collect();
+            body = body
+                .when(!frames.is_empty(), |d| d.child(section_head("Call stack".into())).children(frames))
+                .when(!vars.is_empty(), |d| d.child(section_head("Variables".into())).children(vars));
+        }
+        // Watch: always there, values while paused.
+        let watch_rows: Vec<_> = self
+            .watches
             .iter()
             .enumerate()
-            .map(|(i, f)| {
-                let place = f.path.as_ref().map_or(String::new(), |p| {
-                    format!("{}:{}", p.file_name().unwrap_or_default().to_string_lossy(), f.line + 1)
-                });
-                let on = i == s.frame;
-                row(ElementId::NamedInteger("frame".into(), i as u64))
-                    .when(on, |d| d.bg(rgba(SELECT)))
-                    .text_color(rgba(if f.path.is_some() { TEXT } else { TEXT_3 }))
-                    .child(clip(f.name.clone()).flex_1().font_family(code_font()).text_size(u(SMALL_SIZE)))
-                    .child(div().flex_none().text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3)).child(place))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(s) = &mut this.debug {
-                            s.select_frame(i);
-                        }
-                        cx.notify();
-                    }))
-            })
-            .collect();
-        let vars: Vec<_> = s
-            .vars
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                row(ElementId::NamedInteger("var".into(), i as u64))
-                    .pl(u(10. + 14. * v.depth as f32))
+            .map(|(i, w)| {
+                let value = s.and_then(|s| s.watches.get(i)).map(|v| v.1.clone()).filter(|v| !v.is_empty());
+                row(ElementId::NamedInteger("watch".into(), i as u64))
+                    .group("watch-row")
+                    .cursor_default()
                     .font_family(code_font())
                     .text_size(u(SMALL_SIZE))
-                    .child(div().w(u(12.)).flex_none().when(v.reference != 0, |d| {
-                        d.child(icon_sized(if v.open { "chevron-down" } else { "chevron-right" }, TEXT_3, 11.))
-                    }))
-                    .child(div().flex_none().text_color(rgba(TEXT_2)).child(v.name.clone()))
+                    .child(div().flex_none().text_color(rgba(TEXT_2)).child(w.clone()))
                     .child(div().flex_none().text_color(rgba(TEXT_3)).child("="))
-                    .child(clip(v.value.clone()).flex_1().text_color(rgba(TEXT_STRONG)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(s) = &mut this.debug {
-                            s.toggle_var(i);
-                        }
-                        cx.notify();
-                    }))
+                    .child(clip(value.unwrap_or_else(|| "not available".into())).flex_1().text_color(rgba(TEXT_STRONG)))
+                    .child(
+                        icon_button(ElementId::NamedInteger("watch-x".into(), i as u64), "x")
+                            .size(u(22.))
+                            .invisible()
+                            .group_hover("watch-row", |s| s.visible())
+                            .tooltip(tip("Remove", None))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if i < this.watches.len() {
+                                    this.watches.remove(i);
+                                }
+                                if let Some(s) = &mut this.debug {
+                                    s.set_watches(&this.watches);
+                                }
+                                cx.notify();
+                            })),
+                    )
             })
             .collect();
+        body = body
+            .child(
+                section_head("Watch".into()).child(
+                    icon_button("watch-add", "plus")
+                        .size(u(24.))
+                        .tooltip(tip("Add an expression", None))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.field = Some(Field::WatchAdd);
+                            cx.notify();
+                        })),
+                ),
+            )
+            .children(watch_rows)
+            .when(self.field == Some(Field::WatchAdd), |d| {
+                d.child(div().px(u(2.)).child(self.text_field("watch-box", Field::WatchAdd, "Expression to watch", cx)))
+            });
+        // Breakpoints: always there; right-click for a condition or log message.
         let mut bps: Vec<(PathBuf, usize)> = self
             .breakpoints
             .iter()
             .flat_map(|(p, rows)| rows.iter().map(move |&r| (p.clone(), r)))
             .collect();
         bps.sort();
-        let bp_rows: Vec<_> = bps
-            .into_iter()
-            .enumerate()
-            .map(|(i, (p, r))| {
-                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let path = p.clone();
+        let mut bp_rows: Vec<AnyElement> = vec![];
+        for (i, (p, r)) in bps.into_iter().enumerate() {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let extra = self.bp_extra.get(&(p.clone(), r)).cloned().unwrap_or_default();
+            let detail = match (&extra.0, &extra.1) {
+                (c, l) if !l.is_empty() && !c.is_empty() => format!("when {c}, log {l}"),
+                (_, l) if !l.is_empty() => format!("log {l}"),
+                (c, _) if !c.is_empty() => format!("when {c}"),
+                _ => String::new(),
+            };
+            let dot = if !extra.1.is_empty() { FOCUS } else if !extra.0.is_empty() { DIAG_WARN } else { DIAG_ERROR };
+            let (path, path2) = (p.clone(), p.clone());
+            bp_rows.push(
                 row(ElementId::NamedInteger("bp".into(), i as u64))
-                    .child(div().size(u(8.)).flex_none().rounded_full().bg(rgba(DIAG_ERROR)))
-                    .child(clip(format!("{name}:{}", r + 1)).flex_1())
+                    .child(div().size(u(8.)).flex_none().rounded_full().bg(rgba(dot)))
+                    .child(div().flex_none().child(format!("{name}:{}", r + 1)))
+                    .child(clip(detail).flex_1().font_family(code_font()).text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_at(path.clone(), r, 0);
                         cx.notify();
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.bp_menu(path2.clone(), r, ev.position);
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+            );
+            if let Some((_, _, log)) = self.bp_edit.as_ref().filter(|e| e.0 == p && e.1 == r) {
+                let hint = if *log { "Message to log, {expression} for values (Enter)" } else { "Stop only when this is true (Enter)" };
+                bp_rows.push(div().px(u(2.)).pb(u(4.)).child(self.text_field("bp-box", Field::BpEdit, hint, cx)).into_any_element());
+            }
+        }
+        body = body.when(!bp_rows.is_empty(), |d| d.child(section_head("Breakpoints".into())).children(bp_rows));
+        // Scripts and tasks: run in the terminal (out of the way while debugging).
+        let tasks = if live { vec![] } else { dap::tasks(&self.root) };
+        let task_rows: Vec<_> = tasks
+            .into_iter()
+            .enumerate()
+            .map(|(i, (label, command))| {
+                let tip_text = command.clone();
+                row(ElementId::NamedInteger("task".into(), i as u64))
+                    .child(icon_sized("play", TEXT_3, 13.))
+                    .child(clip(label).flex_1())
+                    .tooltip(tip(tip_text, None))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.term_run(&command, cx);
+                        cx.notify();
+                    }))
             })
             .collect();
-        let out_start = s.output.len().saturating_sub(300);
-        d.child(
-            {
-            let h = self.sh("debug-body");
-            self.smooth("debug-body", h.clone(), div()
-                .id("debug-body")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .when(!frames.is_empty(), |d| d.child(section_head("Call stack".into())).children(frames))
-                .when(!vars.is_empty(), |d| d.child(section_head("Variables".into())).children(vars))
-                .when(!bp_rows.is_empty(), |d| d.child(section_head("Breakpoints".into())).children(bp_rows))
+        body = body.when(!task_rows.is_empty(), |d| d.child(section_head("Scripts and tasks".into())).children(task_rows));
+        // Output and the debug console.
+        if let Some(s) = s {
+            let out_start = s.output.len().saturating_sub(300);
+            body = body
                 .when(!s.output.is_empty(), |d| {
-                    d.child(section_head("Debugger output".into())).child(
+                    d.child(section_head("Debug console".into())).child(
                         div()
                             .px(u(10.))
-                            .pb(u(8.))
+                            .pb(u(6.))
                             .font_family(code_font())
                             .text_size(u(TINY_SIZE))
                             .text_color(rgba(TEXT_2))
-                            .children(s.output[out_start..].iter().map(|l| div().child(l.clone()))),
+                            .children(s.output[out_start..].iter().map(|l| {
+                                div().when(l.starts_with("> "), |d| d.text_color(rgba(TEXT_3))).child(l.clone())
+                            })),
                     )
-                }).track_scroll(&h), cx)
-        },
-        )
+                })
+                .when(matches!(s.state, dap::State::Stopped(..) | dap::State::Running), |d| {
+                    d.child(div().px(u(2.)).pb(u(8.)).child(self.text_field("dbg-eval", Field::DebugEval, "Evaluate an expression (Enter)", cx)))
+                });
+        }
+        d.child({
+            let h = self.sh("debug-body");
+            self.smooth(
+                "debug-body",
+                h.clone(),
+                div().id("debug-body").flex_1().min_h_0().overflow_y_scroll().child(body).track_scroll(&h),
+                cx,
+            )
+        })
     }
 
     /// Settings, Files and git: the folders in this workspace, with Add and Remove.
