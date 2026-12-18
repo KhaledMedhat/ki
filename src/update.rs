@@ -51,6 +51,30 @@ pub fn apply(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// True once after KI was updated: this version differs from the one that ran last
+/// (a fresh install only notes its version).
+pub fn just_updated() -> bool {
+    let f = crate::settings::config_dir().join("last-version.txt");
+    let before = std::fs::read_to_string(&f).ok();
+    let now = env!("CARGO_PKG_VERSION");
+    let _ = std::fs::create_dir_all(crate::settings::config_dir());
+    let _ = std::fs::write(&f, now);
+    before.is_some_and(|b| b.trim() != now)
+}
+
+/// This version's release notes from GitHub, written to a markdown file to show.
+pub fn notes() -> Result<std::path::PathBuf, String> {
+    let v = env!("CARGO_PKG_VERSION");
+    let text = crate::servers::fetch_text(&format!("https://api.github.com/repos/{REPO}/releases/tags/v{v}"))?;
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let body = json["body"].as_str().filter(|b| !b.trim().is_empty()).unwrap_or("No notes for this release.");
+    let dir = crate::settings::config_dir().join("whats-new");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let f = dir.join(format!("What's new in KI {v}.md"));
+    std::fs::write(&f, format!("# What's new in KI {v}\n\n{}\n", body.replace("\r\n", "\n"))).map_err(|e| e.to_string())?;
+    Ok(f)
+}
+
 /// Removes what the last update left behind.
 pub fn cleanup() {
     if let Ok(exe) = std::env::current_exe() {

@@ -516,6 +516,17 @@ impl Ki {
         false
     }
 
+    /// The agent to ask one-off questions (AI commit messages): the open thread's, else
+    /// the first one installed and signed in.
+    pub(crate) fn ai_agent(&self) -> Option<(agent::Provider, PathBuf, String)> {
+        if let Some(c) = self.chat()
+            && let Some(exe) = c.provider.find()
+        {
+            return Some((c.provider, exe, c.model.clone()));
+        }
+        agent::PROVIDERS.into_iter().find_map(|p| Some((p, p.find().filter(|_| p.signed_in())?, String::new())))
+    }
+
     fn chat(&self) -> Option<&Chat> {
         self.agent.chats.get(self.agent.cur)
     }

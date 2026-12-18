@@ -1508,6 +1508,10 @@ struct Ki {
     /// A newer release (tag, download URL), once the check finds one.
     update: Option<(String, String)>,
     update_rx: Option<std::sync::mpsc::Receiver<Result<Option<(String, String)>, String>>>,
+    /// The release notes being fetched after an update, shown when they come.
+    notes_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    /// The AI commit message being written.
+    commit_ai: Option<Task<()>>,
     /// The check was asked for by hand: say what it found even when nothing.
     update_loud: bool,
     /// The new KI is in place; it runs after a restart.
@@ -2213,6 +2217,14 @@ impl Ki {
             mini_bounds: Rc::default(),
             update: None,
             update_rx: Some(Self::check_updates()),
+            notes_rx: update::just_updated().then(|| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(update::notes());
+                });
+                rx
+            }),
+            commit_ai: None,
             update_loud: false,
             updating: false,
             update_checked: std::time::Instant::now(),
@@ -4334,7 +4346,7 @@ impl Ki {
             }
             Cmd::NewWindow => {
                 if let Ok(exe) = std::env::current_exe() {
-                    spawn_free(&mut Command::new(exe));
+                    spawn_free(Command::new(exe).arg(EMPTY));
                 }
             }
             Cmd::OpenRecent => self.popover = Popover::Project { sel: 0 },
@@ -7088,6 +7100,50 @@ impl Ki {
         self.blame = None;
     }
 
+    /// Has the user's coding agent write a commit message for the staged changes (or
+    /// all of them when nothing is staged) into the message box.
+    fn ai_commit(&mut self, cx: &mut Context<Self>) {
+        if self.commit_ai.is_some() {
+            return;
+        }
+        let Some((p, exe, model)) = self.ai_agent() else {
+            self.status = Some("AI commit messages come from your coding agent: install and sign in to one in Settings, Agents".into());
+            return;
+        };
+        let root = self.root.clone();
+        self.status = Some(format!("{} is writing a commit message…", p.name()).into());
+        let task = cx.background_executor().spawn(async move {
+            let staged = git::git(&root, &["diff", "--cached", "--stat", "--patch"]).unwrap_or_default();
+            let diff = if staged.trim().is_empty() { git::git(&root, &["diff", "--stat", "--patch"]).unwrap_or_default() } else { staged };
+            if diff.trim().is_empty() {
+                return Err("There are no changes to describe".to_string());
+            }
+            // ponytail: the diff is cut at 20k characters; big changes get their start only.
+            let diff: String = diff.chars().take(20_000).collect();
+            let recent = git::git(&root, &["log", "-8", "--format=%s"]).unwrap_or_default();
+            let prompt = format!(
+                "Write a git commit message for the diff below. Reply with the message only: a subject line of at most 72 characters in the imperative mood, then, only if the change needs it, a blank line and a short body. No quotes, no code fences, no preamble. Match the style of these recent subjects:\n{recent}\nDiff:\n{diff}"
+            );
+            agent::ask(p, &exe, &root, &model, &prompt)
+        });
+        self.commit_ai = Some(cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.commit_ai = None;
+                match r {
+                    Ok(m) if !m.is_empty() => {
+                        this.commit_msg = m;
+                        this.field = Some(Field::Commit);
+                        this.status = None;
+                    }
+                    Ok(_) => this.status = Some("The agent gave no message".into()),
+                    Err(e) => this.status = Some(format!("No commit message: {e}").into()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn commit(&mut self) {
         let msg = self.commit_msg.trim().to_string();
         if msg.is_empty() || !self.git.changes.iter().any(|c| c.staged.is_some()) {
@@ -9713,12 +9769,25 @@ impl Ki {
                         ),
                 ),
         )
-        .child(div().px(u(2.)).pt(u(4.)).child(self.text_field(
-            "commit-box",
-            Field::Commit,
-            "Message (Enter to commit)",
-            cx,
-        )))
+        .child(
+            div()
+                .relative()
+                .px(u(2.))
+                .pt(u(4.))
+                .child(self.text_field("commit-box", Field::Commit, "Message (Enter to commit)", cx))
+                .child(
+                    div().absolute().top(u(4.)).bottom_0().right(u(4.)).flex().items_center().child(
+                        icon_button("commit-ai", "sparkles")
+                            .when(self.commit_ai.is_some(), |d| d.opacity(0.4))
+                            .tooltip(tip(if self.commit_ai.is_some() { "Writing a commit message…" } else { "Write the message with AI" }, None))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.ai_commit(cx);
+                                cx.notify();
+                            })),
+                    ),
+                ),
+        )
         .child(
             div().px(u(2.)).pt(u(6.)).child(
                 pill_button(
@@ -13494,6 +13563,21 @@ impl Ki {
     }
 
     fn update_tick(&mut self) -> bool {
+        if let Some(r) = self.notes_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.notes_rx = None;
+            if let Ok(p) = r {
+                // The notes open as a page, after whatever the session reopened.
+                self.open(p);
+                if let Some(a) = self.active {
+                    self.tabs[a].preview = true;
+                    self.tabs[a].title = format!("What's new in KI {}", env!("CARGO_PKG_VERSION")).into();
+                }
+                if let Some(b) = self.buf_mut() {
+                    b.readonly = true;
+                }
+                return true;
+            }
+        }
         // A KI left open still hears about new releases: look again every 6 hours.
         if self.update_rx.is_none() && self.update.is_none() && self.update_checked.elapsed() > Duration::from_secs(6 * 3600) {
             self.update_checked = std::time::Instant::now();
@@ -15325,6 +15409,9 @@ impl Render for Ki {
     }
 }
 
+/// The argument New window starts KI with: open no folder.
+const EMPTY: &str = "--empty";
+
 fn last_folder_file() -> PathBuf {
     settings::config_dir().join("last-folder.txt")
 }
@@ -15360,7 +15447,8 @@ fn home_dir() -> PathBuf {
 /// folder open last time, or home.
 fn start_folder() -> Option<PathBuf> {
     if let Some(a) = std::env::args().nth(1) {
-        return Some(PathBuf::from(a));
+        // New window: no folder, the start page.
+        return (a != EMPTY).then(|| PathBuf::from(a));
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));

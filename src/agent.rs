@@ -890,9 +890,40 @@ pub fn start(p: Provider, exe: &Path, root: &Path, mode: usize, session: Option<
     Ok(Run { child, events: rx })
 }
 
+/// One question, one answer: runs the agent read-only and returns what it wrote.
+pub fn ask(p: Provider, exe: &Path, root: &Path, model: &str, prompt: &str) -> Result<String, String> {
+    let run = start(p, exe, root, 0, None, model, prompt, &[])?;
+    let (mut text, mut delta) = (String::new(), String::new());
+    for e in run.events.iter() {
+        match e {
+            Event::Text(t) => text = t,
+            Event::Delta(d) => delta.push_str(&d),
+            Event::Done(Some(err)) => return Err(err),
+            Event::Done(None) => break,
+            _ => {}
+        }
+    }
+    let out = if text.trim().is_empty() { delta } else { text };
+    Ok(unfence(&out))
+}
+
+/// An answer without the code fence or quotes a model may wrap it in.
+fn unfence(s: &str) -> String {
+    let s = s.trim();
+    let s = s.strip_prefix("```").map_or(s, |r| r.split_once('\n').map_or(r, |x| x.1));
+    let s = s.strip_suffix("```").unwrap_or(s).trim();
+    s.trim_matches('"').trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_lose_their_fences() {
+        assert_eq!(unfence("```text\nFix the thing\n```"), "Fix the thing");
+        assert_eq!(unfence("\"Add tests\"\n"), "Add tests");
+    }
 
     fn step(id: &str, name: &str, gist: &str) -> Event {
         Event::Tool(Step { id: id.into(), name: name.into(), gist: gist.into(), ..Default::default() })
