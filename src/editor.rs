@@ -186,8 +186,10 @@ pub struct Buffer {
     /// Text an input method is still composing (underlined until committed).
     pub marked: Option<(Pos, Pos)>,
     pub lang: Option<&'static syntax::Lang>,
-    crlf: bool,
+    pub crlf: bool,
     final_newline: bool,
+    /// How the file is stored: "UTF-8", "UTF-8 BOM", "UTF-16 LE", "UTF-16 BE" or "Latin-1".
+    pub encoding: &'static str,
     /// Display column kept while moving up and down.
     goal: Option<usize>,
     undo: Vec<Snap>,
@@ -287,6 +289,7 @@ impl Buffer {
             marked: None,
             lang,
             crlf,
+            encoding: "UTF-8",
             final_newline,
             goal: None,
             undo: vec![],
@@ -369,10 +372,9 @@ impl Buffer {
     pub fn load(path: &Path) -> Self {
         let lang = syntax::for_path(path);
         match std::fs::read(path) {
-            Ok(bytes) if bytes.contains(&0) => Self::note("(binary file)".into()),
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(t) => Self::from_text(&t, lang),
-                Err(_) => Self::note("(not UTF-8 text; KI opens UTF-8 files only for now)".into()),
+            Ok(bytes) => match decode(&bytes) {
+                Some((t, encoding)) => Self { encoding, ..Self::from_text(&t, lang) },
+                None => Self::note("(binary file)".into()),
             },
             Err(e) => Self::note(format!("(cannot read: {e})")),
         }
@@ -390,6 +392,18 @@ impl Buffer {
             s += nl;
         }
         s
+    }
+
+    /// The text as bytes in the file's encoding (UTF-8 when Latin-1 can't hold it).
+    pub fn encoded(&self) -> Vec<u8> {
+        let t = self.text();
+        match self.encoding {
+            "UTF-8 BOM" => [b"\xEF\xBB\xBF".as_slice(), t.as_bytes()].concat(),
+            "UTF-16 LE" => [0xFF, 0xFE].into_iter().chain(t.encode_utf16().flat_map(u16::to_le_bytes)).collect(),
+            "UTF-16 BE" => [0xFE, 0xFF].into_iter().chain(t.encode_utf16().flat_map(u16::to_be_bytes)).collect(),
+            "Latin-1" if t.chars().all(|c| (c as u32) < 256) => t.chars().map(|c| c as u8).collect(),
+            _ => t.into_bytes(),
+        }
     }
 
     /// Takes in the file's text after it changed on disk, as one undo step, keeping
@@ -1611,6 +1625,25 @@ impl Buffer {
     }
 }
 
+/// A file's text and its encoding: a BOM says UTF-8 or UTF-16, else UTF-8 when it is
+/// valid, else Latin-1. None for binary (a NUL byte outside UTF-16).
+pub fn decode(bytes: &[u8]) -> Option<(String, &'static str)> {
+    let utf16 = |b: &[u8], le: bool| {
+        let units: Vec<u16> = b.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&units)
+    };
+    Some(match bytes {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => (String::from_utf8_lossy(rest).into_owned(), "UTF-8 BOM"),
+        [0xFF, 0xFE, rest @ ..] => (utf16(rest, true), "UTF-16 LE"),
+        [0xFE, 0xFF, rest @ ..] => (utf16(rest, false), "UTF-16 BE"),
+        _ if bytes.contains(&0) => return None,
+        _ => match std::str::from_utf8(bytes) {
+            Ok(t) => (t.to_string(), "UTF-8"),
+            Err(_) => (bytes.iter().map(|&b| b as char).collect(), "Latin-1"),
+        },
+    })
+}
+
 /// A search pattern: the text as typed, or a regex; optionally whole words only.
 /// None for empty text, a bad regex, or one that matches nothing at all ("x*").
 pub fn pattern(q: &str, case: bool, word: bool, re: bool) -> Option<regex::Regex> {
@@ -1660,6 +1693,17 @@ mod tests {
         b.doc_edge(true, false);
         b.newline();
         assert_eq!(b.text(), "x = 1\n");
+    }
+
+    #[test]
+    fn encodings_round_trip() {
+        for bytes in [b"caf\xe9\n".to_vec(), b"\xEF\xBB\xBFhi\n".to_vec(), vec![0xFF, 0xFE, b'h', 0, b'i', 0], "\u{e9}t\u{e9}".as_bytes().to_vec()] {
+            let (t, enc) = decode(&bytes).unwrap();
+            let b = Buffer { encoding: enc, ..Buffer::from_text(&t, None) };
+            assert_eq!(b.encoded(), bytes, "{enc}");
+        }
+        assert_eq!(decode(b"caf\xe9").unwrap(), ("caf\u{e9}".into(), "Latin-1"));
+        assert!(decode(b"a\0b").is_none());
     }
 
     #[test]

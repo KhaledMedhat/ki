@@ -959,7 +959,7 @@ impl Ki {
     }
 
     /// An agent's answer, `i` being its message.
-    fn agent_prose(&self, i: usize, t: &str, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn agent_prose(&self, i: usize, t: &str, cx: &mut Context<Self>) -> AnyElement {
         let blocks = self.agent_blocks(t);
         let mut out = div().flex().flex_col().gap(u(8.)).line_height(u(21.)).text_color(rgba(TEXT));
         for (k, b) in blocks.iter().enumerate() {

@@ -307,6 +307,7 @@ const ASSETS: &[(&str, &[u8])] = embed!(
     "icons/vm.svg",
     "icons/warning.svg",
     "icons/x.svg",
+    "icons/open-preview.svg",
     "icons/whole-word.svg",
     "icons/regex.svg",
     "icons/replace.svg",
@@ -1029,6 +1030,10 @@ enum MenuItem {
     Term(TermAct),
     Git(GitAct, u16),
     Gh(GhAct),
+    /// Line endings: CRLF when true.
+    Eol(bool),
+    /// Save with ENCODINGS[i].
+    Enc(u8),
     /// A row an extension adds (`ExtHostUi::menu`).
     Ext(u16),
     Sep,
@@ -1058,6 +1063,8 @@ enum GitAct {
     StashPop,
     History,
 }
+
+const ENCODINGS: [&str; 5] = ["UTF-8", "UTF-8 BOM", "UTF-16 LE", "UTF-16 BE", "Latin-1"];
 
 /// What a GitHub row's menu does, to `Ki::gh_target`.
 #[derive(Clone, Copy, PartialEq)]
@@ -1166,7 +1173,7 @@ struct DebugPlan {
     launch: serde_json::Value,
 }
 
-/// Picture files an agent can be shown.
+/// Picture files: shown as pictures in a tab, and ones an agent can be shown.
 fn is_image(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
@@ -1181,6 +1188,8 @@ struct Tab {
     scroll: UniformListScrollHandle,
     /// How far the code is scrolled sideways.
     hscroll: Pixels,
+    /// A markdown file shown rendered instead of as text.
+    preview: bool,
 }
 
 impl Tab {
@@ -1691,6 +1700,12 @@ fn took(d: Duration) -> String {
 }
 
 const MAX_HITS: usize = 1000;
+
+
+
+fn is_markdown(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+}
 
 /// Comma-separated globs: one with a / is matched against the whole path, others
 /// against each name in it ("*.rs", "target", "src/*").
@@ -2969,6 +2984,7 @@ impl Ki {
             group,
             scroll: UniformListScrollHandle::new(),
             hscroll: px(0.),
+            preview: false,
         });
         self.active = Some(self.tabs.len() - 1);
     }
@@ -3527,6 +3543,26 @@ impl Ki {
     /// One editor pane: the code (or a stand-in for a tab only the focused pane draws).
     fn pane(&self, ti: usize, cx: &mut Context<Self>) -> AnyElement {
         let body = match &self.tabs[ti].doc {
+            Doc::File { path, .. } if is_image(path) => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(u(24.))
+                .child(img(path.clone()).max_w_full().max_h_full().object_fit(gpui::ObjectFit::Contain))
+                .into_any_element(),
+            Doc::File { buf, .. } if self.tabs[ti].preview => div()
+                .id(("md-preview", ti))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .justify_center()
+                .px(u(32.))
+                .py(u(24.))
+                .child(div().w_full().max_w(u(760.)).font_family(UI_FONT).child(self.agent_prose(usize::MAX - ti, &buf.text(), cx)))
+                .into_any_element(),
             Doc::File { .. } => self.ext_custom_body(ti).unwrap_or_else(|| self.code_view(ti, cx)),
             Doc::Diff { .. } => self.diff_view(ti, cx),
             Doc::Extension(e) => self.ext_page(*e, cx),
@@ -3676,6 +3712,17 @@ impl Ki {
         ok
     }
 
+    /// Changes how the active file is stored (line endings, encoding) and saves it.
+    fn resave(&mut self, f: impl FnOnce(&mut Buffer)) {
+        let Some(i) = self.active else { return };
+        if let Doc::File { buf, .. } = &mut self.tabs[i].doc
+            && !buf.readonly
+        {
+            f(buf);
+            self.write_tab(i);
+        }
+    }
+
     fn write_tab(&mut self, i: usize) -> bool {
         let Doc::File { path, buf } = &mut self.tabs[i].doc else {
             return true;
@@ -3688,7 +3735,7 @@ impl Ki {
             buf.tidy(trim, newline);
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        match std::fs::write(&path, buf.text()) {
+        match std::fs::write(&path, buf.encoded()) {
             Ok(()) => {
                 buf.mark_saved();
                 let path = path.clone();
@@ -3966,6 +4013,11 @@ impl Ki {
             Cmd::Browser => self.open_browser(),
             Cmd::GoToDefinition => self.go_to_definition(),
             Cmd::FindReferences => self.find_references(),
+            Cmd::MarkdownPreview => {
+                if let Some(i) = self.active.filter(|&i| self.tabs[i].path().is_some_and(is_markdown)) {
+                    self.tabs[i].preview = !self.tabs[i].preview;
+                }
+            }
             Cmd::FileHistory => {
                 if let Some(p) = self.active_tab().and_then(Tab::path).and_then(|p| p.strip_prefix(&self.root).ok()) {
                     self.history_file = Some(p.to_string_lossy().replace('\\', "/"));
@@ -4246,6 +4298,7 @@ impl Ki {
             Cmd::CloseTerminal => self.show_term,
             Cmd::Find | Cmd::Replace | Cmd::FindNext | Cmd::FindPrev => file,
             Cmd::FileHistory => self.git.repo && self.active_tab().and_then(Tab::path).is_some(),
+            Cmd::MarkdownPreview => self.active_tab().and_then(Tab::path).is_some_and(is_markdown),
             Cmd::GoToDefinition
             | Cmd::FindReferences
             | Cmd::Format
@@ -8569,6 +8622,15 @@ impl Ki {
                                 String::new(),
                                 true,
                             ),
+                            MenuItem::Eol(crlf) => {
+                                let now = self.active_tab().and_then(Tab::buf).is_some_and(|b| b.crlf == crlf);
+                                (format!("{}{}", if crlf { "CRLF (Windows)" } else { "LF (macOS, Linux)" }, if now { "  (now)" } else { "" }), String::new(), !now)
+                            }
+                            MenuItem::Enc(i) => {
+                                let e = ENCODINGS[i as usize];
+                                let now = self.active_tab().and_then(Tab::buf).is_some_and(|b| b.encoding == e);
+                                (format!("Save as {e}{}", if now { "  (now)" } else { "" }), String::new(), !now)
+                            }
                             MenuItem::Gh(a) => (
                                 match a {
                                     GhAct::Open => "Open on GitHub",
@@ -8619,6 +8681,8 @@ impl Ki {
                                         MenuItem::Term(a) => this.term_act(a, cx),
                                         MenuItem::Git(a, i) => this.git_act(a, i, window, cx),
                                         MenuItem::Gh(a) => this.gh_act(a, cx),
+                                        MenuItem::Eol(crlf) => this.resave(|b| b.crlf = crlf),
+                                        MenuItem::Enc(i) => this.resave(|b| b.encoding = ENCODINGS[i as usize]),
                                         MenuItem::Ext(i) => this.ext_menu_pick(i, at),
                                         MenuItem::Sep => {}
                                     }
@@ -13644,7 +13708,7 @@ impl Ki {
             .when(zoom() != 100, |d| d.child(format!("Zoom {}%", zoom())))
             .when_some(self.status.clone(), |d, s| d.child(clip(s)))
             .when_some(
-                self.active_tab().and_then(|t| Some((t.path()?, t.buf()?))),
+                self.active_tab().and_then(|t| Some((t.path()?, t.buf()?))).filter(|(p, _)| !is_image(p)),
                 |d, (path, b)| {
                     d.child(
                         item()
@@ -13660,7 +13724,30 @@ impl Ki {
                     )
                     .child(match b.lines.len() { 1 => "1 line".to_string(), n => format!("{n} lines") })
                     .when(b.readonly, |d| d.child("Read only"))
-                    .child("UTF-8")
+                    .child(
+                        item()
+                            .id("status-eol")
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgba(TEXT)))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                let up = ev.position - point(px(0.), u(80.));
+                                this.ctx_menu = Some((vec![MenuItem::Eol(false), MenuItem::Eol(true)], up));
+                                cx.notify();
+                            }))
+                            .child(if b.crlf { "CRLF" } else { "LF" }),
+                    )
+                    .child(
+                        item()
+                            .id("status-encoding")
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgba(TEXT)))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                let up = ev.position - point(px(0.), u(170.));
+                                this.ctx_menu = Some(((0..ENCODINGS.len() as u8).map(MenuItem::Enc).collect(), up));
+                                cx.notify();
+                            }))
+                            .child(b.encoding),
+                    )
                     .child(
                         item()
                             .id("status-language")
@@ -13780,6 +13867,18 @@ impl Ki {
                                 .pt(u(8.))
                                 .pr(u(8.))
                                 .h(u(TAB_H + 8.))
+                                .when(self.active_tab().and_then(Tab::path).is_some_and(is_markdown), |d| {
+                                    let on = self.active_tab().is_some_and(|t| t.preview);
+                                    d.child(
+                                        icon_button(ElementId::NamedInteger("tabs-preview".into(), n), "open-preview")
+                                            .when(on, |d| d.bg(rgba(SELECT)))
+                                            .tooltip(tip(if on { "Show the text" } else { "Show rendered" }, self.keys(Cmd::MarkdownPreview)))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.run(Cmd::MarkdownPreview, window, cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                                 .child(
                                     icon_button(ElementId::NamedInteger("tabs-split".into(), n), "split")
                                         .tooltip(tip("Split editor right", self.keys(Cmd::SplitEditor)))

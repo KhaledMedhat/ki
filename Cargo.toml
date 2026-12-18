@@ -27,6 +27,12 @@ tree-sitter-python = "0.25.0"
 tree-sitter-rust = "0.24.2"
 tree-sitter-toml-ng = "0.7.0"
 tree-sitter-typescript = "0.23.2"
+tree-sitter-go = "0.25.0"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-java = "0.23.5"
+tree-sitter-yaml = "0.7.2"
+tree-sitter-c-sharp = "0.25.0"
 
 # The Mac's text system (Core Text) sits behind gpui_platform's non-default font-kit
 # feature; without it GPUI falls back to a no-op text system and draws no text at all.

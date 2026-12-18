@@ -131,6 +131,15 @@ const LANGS: &[(&[&str], Make)] = &[
             tree_sitter_md::HIGHLIGHT_QUERY_BLOCK.into(),
         )
     }),
+    (&["go"], || ("Go", tree_sitter_go::LANGUAGE.into(), tree_sitter_go::HIGHLIGHTS_QUERY.into())),
+    (&["c", "h"], || ("C", tree_sitter_c::LANGUAGE.into(), tree_sitter_c::HIGHLIGHT_QUERY.into())),
+    // The C++ query only adds to C's.
+    (&["cpp", "cc", "cxx", "hpp", "hh", "hxx"], || {
+        ("C++", tree_sitter_cpp::LANGUAGE.into(), format!("{}\n{}", tree_sitter_cpp::HIGHLIGHT_QUERY, tree_sitter_c::HIGHLIGHT_QUERY))
+    }),
+    (&["java"], || ("Java", tree_sitter_java::LANGUAGE.into(), tree_sitter_java::HIGHLIGHTS_QUERY.into())),
+    (&["yaml", "yml"], || ("YAML", tree_sitter_yaml::LANGUAGE.into(), tree_sitter_yaml::HIGHLIGHTS_QUERY.into())),
+    (&["cs"], || ("C#", tree_sitter_c_sharp::LANGUAGE.into(), tree_sitter_c_sharp::HIGHLIGHTS_QUERY.into())),
     (&["sh", "bash"], || {
         (
             "Shell",
