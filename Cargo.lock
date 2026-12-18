@@ -2659,6 +2659,7 @@ dependencies = [
  "notify",
  "portable-pty",
  "pulldown-cmark",
+ "regex",
  "serde_json",
  "trash",
  "tree-sitter",

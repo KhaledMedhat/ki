@@ -746,7 +746,7 @@ impl Ki {
 
     /// Lists the places in the search panel, grouped by file like search results.
     fn show_references(&mut self, word: String, locs: Vec<(PathBuf, (usize, usize))>) {
-        let mut files: Vec<(String, Vec<(usize, usize, String)>)> = vec![];
+        let mut files: Vec<(String, Vec<(usize, Vec<std::ops::Range<usize>>, String)>)> = vec![];
         for (p, (line, c16)) in locs {
             let text = self
                 .tabs
@@ -762,13 +762,14 @@ impl Ki {
             let ch = lsp::col_from16(&text, c16);
             let byte = text.char_indices().nth(ch).map_or(text.len(), |(i, _)| i);
             let rel = self.shown_path(&p);
+            let hit = (line, vec![byte..byte + word.len()], text);
             match files.iter_mut().find(|f| f.0 == rel) {
-                Some(f) => f.1.push((line, byte, text)),
-                None => files.push((rel, vec![(line, byte, text)])),
+                Some(f) => f.1.push(hit),
+                None => files.push((rel, vec![hit])),
             }
         }
         for f in &mut files {
-            f.1.sort_by_key(|h| (h.0, h.1));
+            f.1.sort_by_key(|h| (h.0, h.1[0].start));
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
         let n: usize = files.iter().map(|f| f.1.len()).sum();
@@ -784,7 +785,6 @@ impl Ki {
             files.len(),
             if files.len() == 1 { "file" } else { "files" }
         ));
-        self.hit_len = word.len();
         self.hits = Some((files, false));
         self.panel = Panel::Search;
         self.show_sidebar = true;

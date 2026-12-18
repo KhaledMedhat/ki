@@ -186,6 +186,13 @@ fn reads_line_targets_and_comment_tokens() {
     }
 
 #[test]
+fn path_globs() {
+    let g = globs("*.rs, target/ ,src/*");
+    assert!(path_glob(&g, "a/b.rs") && path_glob(&g, "target/x/y.txt") && path_glob(&g, "src/m.txt"));
+    assert!(!path_glob(&g, "docs/readme.md"));
+}
+
+#[test]
 fn globs_match_names() {
     assert!(glob("node_modules", "node_modules"));
     assert!(glob("*.log", "Build.LOG"));
@@ -300,6 +307,10 @@ const ASSETS: &[(&str, &[u8])] = embed!(
     "icons/vm.svg",
     "icons/warning.svg",
     "icons/x.svg",
+    "icons/whole-word.svg",
+    "icons/regex.svg",
+    "icons/replace.svg",
+    "icons/replace-all.svg",
     "logos/bash.svg",
     "logos/c.svg",
     "logos/cplusplus.svg",
@@ -1321,12 +1332,16 @@ enum Field {
     ExtQuery,
     WebUrl,
     RepoQuery,
+    /// Search panel: replace with, files to include, files to exclude.
+    SearchWith,
+    SearchInc,
+    SearchExc,
     /// A text setting being edited (its draft is `set_draft`).
     SetText(settings::Key),
 }
 
-/// Find in files: per file, (row, byte column, line).
-type Hits = Vec<(String, Vec<(usize, usize, String)>)>;
+/// Find in files: per file, (row, byte ranges of the matches, line).
+type Hits = Vec<(String, Vec<(usize, Vec<Range<usize>>, String)>)>;
 
 /// The menu bar. `None` draws a separator.
 #[rustfmt::skip]
@@ -1388,6 +1403,17 @@ struct Ki {
     find_with: String,
     find_replace: bool,
     find_case: bool,
+    find_word: bool,
+    find_regex: bool,
+    /// Search panel options; `search_opts` shows the include/exclude boxes.
+    search_case: bool,
+    search_word: bool,
+    search_regex: bool,
+    search_replace: bool,
+    search_opts: bool,
+    search_with: String,
+    search_inc: String,
+    search_exc: String,
     popover: Popover,
     keymap: Keymap,
     shortcuts: ShortcutsUi,
@@ -1504,7 +1530,6 @@ struct Ki {
     /// What the results are, when not a text search ("4 references to x"), and how many
     /// bytes of each hit to highlight.
     hits_note: Option<String>,
-    hit_len: usize,
     /// The search box changed: the next frame starts a search. Replacing the task drops
     /// the search before it.
     search_due: bool,
@@ -1667,11 +1692,23 @@ fn took(d: Duration) -> String {
 
 const MAX_HITS: usize = 1000;
 
-/// Case-insensitive (ASCII) search through the project's text files.
-fn search_files(root: &Path, files: &[String], query: &str) -> (Hits, bool) {
-    let q = query.to_ascii_lowercase();
+/// Comma-separated globs: one with a / is matched against the whole path, others
+/// against each name in it ("*.rs", "target", "src/*").
+fn globs(list: &str) -> Vec<String> {
+    list.split(',').map(|p| p.trim().trim_end_matches('/').to_string()).filter(|p| !p.is_empty()).collect()
+}
+
+fn path_glob(pats: &[String], rel: &str) -> bool {
+    pats.iter().any(|p| if p.contains('/') { glob(p, rel) } else { rel.split('/').any(|seg| glob(p, seg)) })
+}
+
+/// Every match of `re` in the project's text files, files filtered by include/exclude globs.
+fn search_files(root: &Path, files: &[String], re: &regex::Regex, inc: &[String], exc: &[String]) -> (Hits, bool) {
     let (mut out, mut n): (Hits, usize) = (vec![], 0);
     for rel in files {
+        if (!inc.is_empty() && !path_glob(inc, rel)) || path_glob(exc, rel) {
+            continue;
+        }
         let path = root.join(rel);
         if std::fs::metadata(&path).map_or(true, |m| m.len() > 2_000_000) {
             continue;
@@ -1681,8 +1718,9 @@ fn search_files(root: &Path, files: &[String], query: &str) -> (Hits, bool) {
         };
         let mut found = vec![];
         for (row, line) in text.lines().enumerate() {
-            if let Some(col) = line.to_ascii_lowercase().find(&q) {
-                found.push((row, col, line.to_string()));
+            let ranges: Vec<Range<usize>> = re.find_iter(line).map(|m| m.range()).collect();
+            if !ranges.is_empty() {
+                found.push((row, ranges, line.to_string()));
                 n += 1;
                 if n >= MAX_HITS {
                     out.push((rel.clone(), found));
@@ -2143,7 +2181,6 @@ impl Ki {
             query: String::new(),
             hits: None,
             hits_note: None,
-            hit_len: 0,
             search_due: false,
             search_task: None,
             git,
@@ -2205,6 +2242,16 @@ impl Ki {
             find_with: String::new(),
             find_replace: false,
             find_case: false,
+            find_word: false,
+            find_regex: false,
+            search_case: false,
+            search_word: false,
+            search_regex: false,
+            search_replace: false,
+            search_opts: false,
+            search_with: String::new(),
+            search_inc: String::new(),
+            search_exc: String::new(),
             side_drag: None,
             agent_drag: None,
             intel: Default::default(),
@@ -4332,7 +4379,7 @@ impl Ki {
 
     fn find_matches(&self) -> Vec<(Pos, Pos)> {
         match self.active_tab().and_then(|t| t.buf()) {
-            Some(b) if self.find => b.find_all(&self.find_query, self.find_case),
+            Some(b) if self.find => self.find_re().map_or(vec![], |re| b.find_re(&re)),
             _ => vec![],
         }
     }
@@ -4382,12 +4429,9 @@ impl Ki {
     }
 
     fn replace_all(&mut self) {
-        let (q, with, case) = (
-            self.find_query.clone(),
-            self.find_with.clone(),
-            self.find_case,
-        );
-        let n = self.buf_mut().map_or(0, |b| b.replace_all(&q, &with, case));
+        let (re, with, expand) = (self.find_re(), self.find_with.clone(), self.find_regex);
+        let Some(re) = re else { return };
+        let n = self.buf_mut().map_or(0, |b| b.replace_all(&re, &with, expand));
         self.status = Some(match n {
             0 => "Nothing to replace".into(),
             1 => "Replaced 1 match".into(),
@@ -4403,7 +4447,53 @@ impl Ki {
         if f == Field::Agent {
             self.agent_at();
         }
-        self.search_due |= f == Field::Search;
+        self.search_due |= matches!(f, Field::Search | Field::SearchInc | Field::SearchExc);
+    }
+
+    fn search_re(&self) -> Option<regex::Regex> {
+        editor::pattern(&self.query, self.search_case, self.search_word, self.search_regex)
+    }
+
+    fn find_re(&self) -> Option<regex::Regex> {
+        editor::pattern(&self.find_query, self.find_case, self.find_word, self.find_regex)
+    }
+
+    /// Replaces every match in the files the search found, after asking; files open
+    /// with unsaved changes are changed in their tab instead (unsaved).
+    fn replace_in_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(re), Some((hits, _))) = (self.search_re(), &self.hits) else { return };
+        let files: Vec<String> = hits.iter().map(|h| h.0.clone()).collect();
+        let n: usize = hits.iter().flat_map(|h| &h.1).map(|l| l.1.len()).sum();
+        if n == 0 || self.hits_note.is_some() {
+            return; // nothing, or the list is references, not a search
+        }
+        let msg = format!("Replace {n} match{} in {} file{} with \"{}\"?", if n == 1 { "" } else { "es" }, files.len(), if files.len() == 1 { "" } else { "s" }, self.search_with);
+        let answer = window.prompt(PromptLevel::Warning, &msg, None, &["Replace", "Cancel"], cx);
+        let (with, expand) = (self.search_with.clone(), self.search_regex);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let mut done = 0;
+                for rel in &files {
+                    let path = this.root.join(rel);
+                    let open = this.tabs.iter_mut().find(|t| t.path() == Some(path.as_path())).and_then(|t| match &mut t.doc { Doc::File { buf, .. } => Some(buf), _ => None }).filter(|b| b.dirty());
+                    if let Some(b) = open {
+                        done += b.replace_all(&re, &with, expand);
+                    } else if let Ok(text) = std::fs::read_to_string(&path) {
+                        let (new, k) = editor::replace_lines(&text, &re, &with, expand);
+                        if k > 0 && std::fs::write(&path, new).is_ok() {
+                            done += k;
+                        }
+                    }
+                }
+                this.status = Some(format!("Replaced {done} match{}", if done == 1 { "" } else { "es" }).into());
+                this.search_due = true;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Searches the project for what is in the search box, once typing rests.
@@ -4417,18 +4507,25 @@ impl Ki {
         }
         self.search_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(120)).await;
-            let Ok((root, files, q)) = this.update(cx, |this, _| {
+            let Ok((root, files, re, inc, exc)) = this.update(cx, |this, _| {
                 if this.files.is_empty() {
                     this.files = this.walk_all();
                 }
-                (this.root.clone(), this.files.clone(), this.query.clone())
+                let re = this.search_re();
+                (this.root.clone(), this.files.clone(), re, globs(&this.search_inc), globs(&this.search_exc))
             }) else {
                 return;
             };
-            let n = q.len();
-            let hits = cx.background_executor().spawn(async move { search_files(&root, &files, &q) }).await;
+            let Some(re) = re else {
+                let _ = this.update(cx, |this, cx| {
+                    (this.hits, this.hits_note) = (None, Some("Not a valid regular expression".into()));
+                    cx.notify();
+                });
+                return;
+            };
+            let hits = cx.background_executor().spawn(async move { search_files(&root, &files, &re, &inc, &exc) }).await;
             let _ = this.update(cx, |this, cx| {
-                (this.hits, this.hits_note, this.hit_len) = (Some(hits), None, n);
+                (this.hits, this.hits_note) = (Some(hits), None);
                 cx.notify();
             });
         }));
@@ -4521,6 +4618,22 @@ impl Ki {
                             .when(self.find_case, |d| d.bg(rgba(SELECT)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.find_case = !this.find_case;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        small("find-word", "whole-word", "Match whole word", None)
+                            .when(self.find_word, |d| d.bg(rgba(SELECT)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.find_word = !this.find_word;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        small("find-regex", "regex", "Use regular expression", None)
+                            .when(self.find_regex, |d| d.bg(rgba(SELECT)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.find_regex = !this.find_regex;
                                 cx.notify();
                             })),
                     )
@@ -6249,6 +6362,9 @@ impl Ki {
             Field::ExtQuery => &mut self.ext_query,
             Field::WebUrl => &mut self.web_url,
             Field::RepoQuery => &mut self.repo_query,
+            Field::SearchWith => &mut self.search_with,
+            Field::SearchInc => &mut self.search_inc,
+            Field::SearchExc => &mut self.search_exc,
             Field::SetText(_) => &mut self.set_draft,
         }
     }
@@ -6267,6 +6383,9 @@ impl Ki {
             Field::ExtQuery => &self.ext_query,
             Field::WebUrl => &self.web_url,
             Field::RepoQuery => &self.repo_query,
+            Field::SearchWith => &self.search_with,
+            Field::SearchInc => &self.search_inc,
+            Field::SearchExc => &self.search_exc,
             Field::SetText(_) => &self.set_draft,
         }
     }
@@ -6441,7 +6560,7 @@ impl Ki {
 
     fn submit_field(&mut self, f: Field) {
         match f {
-            Field::Search => {
+            Field::Search | Field::SearchInc | Field::SearchExc | Field::SearchWith => {
                 self.search_due = true;
             }
             Field::Commit => self.commit(),
@@ -8746,7 +8865,7 @@ impl Ki {
             None if self.query.trim().is_empty() => "Results appear as you type".to_string(),
             None => "Searching…".to_string(),
             Some((h, cut)) => {
-                let n: usize = h.iter().map(|f| f.1.len()).sum();
+                let n: usize = h.iter().flat_map(|f| &f.1).map(|l| l.1.len()).sum();
                 match n {
                     0 => "No results".to_string(),
                     _ => format!(
@@ -8759,7 +8878,6 @@ impl Ki {
                 }
             }
         };
-        let qlen = self.hit_len;
         let mut k = 0u64;
         let rows = self
             .hits
@@ -8786,11 +8904,12 @@ impl Ki {
                         div()
                             .text_size(u(TINY_SIZE))
                             .text_color(rgba(TEXT_2))
-                            .child(found.len().to_string()),
+                            .child(found.iter().map(|l| l.1.len()).sum::<usize>().to_string()),
                     )
                     .into_any_element();
-                let lines = found.iter().map(|(row, col, line)| {
+                let lines = found.iter().map(|(row, ranges, line)| {
                     k += 1;
+                    let col = &ranges.first().map_or(0, |r| r.start);
                     // A match far along the line starts the line near it, so it shows.
                     let indent = line.len() - line.trim_start().len();
                     let cut = line[..*col]
@@ -8800,10 +8919,12 @@ impl Ki {
                         .filter(|_| line[indent.min(*col)..*col].chars().count() > 24)
                         .map_or(indent, |(i, _)| i);
                     let shown = &line[cut..];
-                    let hl: Vec<(Range<usize>, HighlightStyle)> = (*col >= cut)
-                        .then(|| {
+                    let hl: Vec<(Range<usize>, HighlightStyle)> = ranges
+                        .iter()
+                        .filter(|r| r.start >= cut && r.end <= line.len())
+                        .map(|r| {
                             (
-                                col - cut..(col - cut + qlen).min(shown.len()),
+                                r.start - cut..r.end - cut,
                                 HighlightStyle {
                                     color: Some(rgba(TEXT_STRONG).into()),
                                     background_color: Some(rgba(CODE_SELECT).into()),
@@ -8811,7 +8932,6 @@ impl Ki {
                                 },
                             )
                         })
-                        .into_iter()
                         .collect();
                     let (path, row, col) = (self.root.join(rel), *row, *col);
                     div()
@@ -8844,19 +8964,84 @@ impl Ki {
                 std::iter::once(head).chain(lines.collect::<Vec<_>>())
             });
         let rows: Vec<AnyElement> = rows.collect();
-        d.child(div().px(u(2.)).pt(u(4.)).child(self.text_field(
-            "search-box",
-            Field::Search,
-            "Search in files",
-            cx,
-        )))
+        let toggle = |id: &'static str, ic: &'static str, label: &'static str, on: bool, cx: &mut Context<Self>, flip: fn(&mut Ki)| {
+            icon_button(id, ic)
+                .size(u(24.))
+                .flex_none()
+                .when(on, |d| d.bg(rgba(SELECT)))
+                .tooltip(tip(label, None))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    flip(this);
+                    this.search_due = true;
+                    cx.notify();
+                }))
+        };
+        let can_replace = self.hits_note.is_none() && self.hits.as_ref().is_some_and(|h| !h.0.is_empty());
+        d.child(
+            div()
+                .flex()
+                .items_start()
+                .gap(u(2.))
+                .pt(u(4.))
+                .child(
+                    toggle("search-replace-toggle", if self.search_replace { "chevron-down" } else { "chevron-right" }, "Toggle replace", false, cx, |t| t.search_replace = !t.search_replace)
+                        .mt(u(5.)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(u(4.))
+                        .child(
+                            self.text_field("search-box", Field::Search, "Search in files", cx)
+                                .pr(u(4.))
+                                .when(self.hits_note.as_deref() == Some("Not a valid regular expression"), |d| d.border_color(rgba(GIT_DELETED)))
+                                .child(toggle("search-case", "case-sensitive", "Match case", self.search_case, cx, |t| t.search_case = !t.search_case))
+                                .child(toggle("search-word", "whole-word", "Match whole word", self.search_word, cx, |t| t.search_word = !t.search_word))
+                                .child(toggle("search-regex", "regex", "Use regular expression", self.search_regex, cx, |t| t.search_regex = !t.search_regex)),
+                        )
+                        .when(self.search_replace, |d| {
+                            d.child(
+                                self.text_field("search-with", Field::SearchWith, "Replace", cx).pr(u(4.)).child(
+                                    icon_button("search-replace-all", "replace-all")
+                                        .size(u(24.))
+                                        .flex_none()
+                                        .tooltip(tip("Replace all", None))
+                                        .when(!can_replace, |d| d.opacity(0.4))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.replace_in_files(window, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                        })
+                        .when(self.search_opts, |d| {
+                            d.child(self.text_field("search-inc", Field::SearchInc, "Files to include (*.rs, src/*)", cx))
+                                .child(self.text_field("search-exc", Field::SearchExc, "Files to exclude", cx))
+                        }),
+                ),
+        )
         .child(
             div()
-                .px(u(10.))
-                .py(u(8.))
+                .pl(u(10.))
+                .pr(u(2.))
+                .py(u(2.))
+                .flex()
+                .items_center()
+                .justify_between()
                 .text_size(u(TINY_SIZE))
                 .text_color(rgba(TEXT_3))
-                .child(summary),
+                .child(summary)
+                .child(toggle(
+                    "search-opts",
+                    "ellipsis",
+                    "Files to include and exclude",
+                    self.search_opts || !self.search_inc.is_empty() || !self.search_exc.is_empty(),
+                    cx,
+                    |t| t.search_opts = !t.search_opts,
+                )),
         )
         .child(
             {
@@ -14560,10 +14745,10 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("b.bin"), [0xff, 0xfe, 0x00]).unwrap();
         let files = vec!["a.rs".to_string(), "b.bin".to_string()];
-        let (hits, cut) = search_files(&dir, &files, "total");
+        let (hits, cut) = search_files(&dir, &files, &editor::pattern("total", false, false, false).unwrap(), &[], &[]);
         assert!(!cut);
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].1, [(1, 8, "    let Total = 1;".to_string())]);
+        assert_eq!(hits[0].1, [(1, vec![8..13], "    let Total = 1;".to_string())]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

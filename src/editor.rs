@@ -1532,33 +1532,35 @@ impl Buffer {
         self.replace_sel(s, false);
     }
 
-    /// Replaces every match with `with` in one undo step. Returns how many.
-    pub fn replace_all(&mut self, q: &str, with: &str, case: bool) -> usize {
-        let found = self.find_all(q, case);
-        if found.is_empty() || self.readonly {
+    /// Matches of `re`, line by line (empty matches skipped).
+    pub fn find_re(&self, re: &regex::Regex) -> Vec<(Pos, Pos)> {
+        let mut out = vec![];
+        for (row, l) in self.lines.iter().enumerate() {
+            for m in re.find_iter(&l.text).filter(|m| !m.is_empty()) {
+                let a = l.text[..m.start()].chars().count();
+                out.push((Pos::new(row, a), Pos::new(row, a + m.as_str().chars().count())));
+            }
+        }
+        out
+    }
+
+    /// Replaces every match of `re` with `with` ($1 groups when `expand`) in one undo step.
+    /// Returns how many.
+    pub fn replace_all(&mut self, re: &regex::Regex, with: &str, expand: bool) -> usize {
+        if self.readonly {
+            return 0;
+        }
+        let text: String = self.lines.iter().map(|l| &*l.text).collect::<Vec<_>>().join("\n");
+        let (new, n) = replace_lines(&text, re, with, expand);
+        if n == 0 {
             return 0;
         }
         let keep = self.cur;
-        let mut lines: Vec<String> = self.lines.iter().map(|l| l.text.to_string()).collect();
-        // Back to front, so earlier positions stay valid.
-        for &(a, b) in found.iter().rev() {
-            let l = &mut lines[a.row];
-            let (x, y) = (byte(l, a.col), byte(l, b.col));
-            l.replace_range(x..y, with);
-        }
         let last = self.lines.len() - 1;
         let end = Pos::new(last, self.lines[last].len());
-        self.replace(
-            Pos::default(),
-            end,
-            &lines.join(
-                "
-",
-            ),
-            false,
-        );
+        self.replace(Pos::default(), end, &new, false);
         self.move_to(keep, false);
-        found.len()
+        n
     }
 
     /// Before a save: drops trailing spaces (not on the caret's row, so typing is not
@@ -1609,6 +1611,33 @@ impl Buffer {
     }
 }
 
+/// A search pattern: the text as typed, or a regex; optionally whole words only.
+/// None for empty text, a bad regex, or one that matches nothing at all ("x*").
+pub fn pattern(q: &str, case: bool, word: bool, re: bool) -> Option<regex::Regex> {
+    if q.is_empty() {
+        return None;
+    }
+    let p = if re { q.to_string() } else { regex::escape(q) };
+    let p = if word { format!(r"\b(?:{p})\b") } else { p };
+    regex::RegexBuilder::new(&p).case_insensitive(!case).build().ok().filter(|r| !r.is_match(""))
+}
+
+/// `text` with every match of `re` replaced, line by line (line endings kept), and how many.
+pub fn replace_lines(text: &str, re: &regex::Regex, with: &str, expand: bool) -> (String, usize) {
+    let (mut out, mut n) = (String::with_capacity(text.len()), 0);
+    for part in text.split_inclusive('\n') {
+        let body = part.strip_suffix('\n').map_or(part, |b| b.strip_suffix('\r').unwrap_or(b));
+        n += re.find_iter(body).count();
+        if expand {
+            out += &re.replace_all(body, with);
+        } else {
+            out += &re.replace_all(body, regex::NoExpand(with));
+        }
+        out += &part[body.len()..];
+    }
+    (out, n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1631,6 +1660,18 @@ mod tests {
         b.doc_edge(true, false);
         b.newline();
         assert_eq!(b.text(), "x = 1\n");
+    }
+
+    #[test]
+    fn patterns_words_and_regex() {
+        let b = buf("cat category cat.");
+        assert_eq!(b.find_re(&pattern("cat", true, true, false).unwrap()).len(), 2);
+        assert_eq!(b.find_re(&pattern("c.t", true, false, false).unwrap()).len(), 0);
+        assert_eq!(b.find_re(&pattern("c[a]t", true, false, true).unwrap()).len(), 3);
+        assert!(pattern("(", true, false, true).is_none() && pattern("x*", true, false, true).is_none());
+        let re = pattern(r"(\w+)=(\w+)", true, false, true).unwrap();
+        assert_eq!(replace_lines("a=b\r\nc=d\n", &re, "$2=$1", true), ("b=a\r\nd=c\n".into(), 2));
+        assert_eq!(replace_lines("a=b", &re, "$2", false).0, "$2");
     }
 
     #[test]
@@ -1819,7 +1860,7 @@ bar FOO");
                 (Pos::new(1, 4), Pos::new(1, 7)),
             ]
         );
-        assert_eq!(b.replace_all("foo", "ki", false), 3);
+        assert_eq!(b.replace_all(&pattern("foo", false, false, false).unwrap(), "ki", false), 3);
         assert_eq!(
             b.text(),
             "ki ki
