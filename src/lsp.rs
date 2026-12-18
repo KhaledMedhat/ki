@@ -37,6 +37,11 @@ impl Drop for Client {
 impl Client {
     /// Starts `program` for the folder `root` and asks it to initialize.
     pub fn start(program: &Path, args: &[String], root: &Path) -> Result<Self, String> {
+        Self::start_with(program, args, root, Value::Null)
+    }
+
+    /// `start`, with the server's own `initializationOptions`.
+    pub fn start_with(program: &Path, args: &[String], root: &Path, init: Value) -> Result<Self, String> {
         let mut cmd = Command::new(program);
         // A remote server (over wsl or ssh) moves to its folder itself.
         if crate::exthost::remote().is_none() {
@@ -93,8 +98,9 @@ impl Client {
                 "processId": crate::exthost::remote().is_none().then(std::process::id),
                 "rootUri": uri,
                 "workspaceFolders": [{ "uri": uri, "name": "root" }],
+                "initializationOptions": init,
                 "capabilities": {
-                    "window": { "workDoneProgress": true },
+                    "window": { "workDoneProgress": true, "showDocument": { "support": true } },
                     "textDocument": {
                         "synchronization": { "didSave": true },
                         "completion": { "completionItem": { "snippetSupport": true,
@@ -170,6 +176,12 @@ impl Client {
                         method: "workspace/applyEdit".into(),
                         params: v["params"].clone(),
                     });
+                }
+                // Open a page (Copilot's sign-in): handed on to be opened.
+                (_, Some(m @ ("window/showDocument" | "window/showMessageRequest"))) if v.get("id").is_some() => {
+                    let result = if m == "window/showDocument" { json!({ "success": true }) } else { Value::Null };
+                    self.send(&json!({ "jsonrpc": "2.0", "id": v["id"], "result": result }));
+                    out.push(Msg::Note { method: m.to_string(), params: v["params"].clone() });
                 }
                 (_, Some(method)) if v.get("id").is_some() => {
                     let n = v["params"]["items"].as_array().map_or(0, Vec::len);

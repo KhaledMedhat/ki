@@ -478,6 +478,29 @@ pub fn exthost() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// GitHub Copilot's language server (npm), run with Node: the command to start it.
+pub fn copilot() -> Result<Cmd, String> {
+    let node = node()?;
+    let dir = home().join("copilot");
+    install(&dir, |d| {
+        let npm = node
+            .parent()
+            .unwrap_or(Path::new(""))
+            .join(if cfg!(windows) { "node_modules/npm/bin/npm-cli.js" } else { "../lib/node_modules/npm/bin/npm-cli.js" });
+        // Its native builds are optional: KI runs the JavaScript one.
+        run(Command::new(&node).arg(npm).args(["install", "--no-audit", "--no-fund", "--omit=optional", "--prefix"]).arg(d).arg("@github/copilot-language-server"))
+    })?;
+    let js = dir.join("node_modules").join("@github").join("copilot-language-server").join("dist").join("language-server.js");
+    if !js.is_file() {
+        return Err("the Copilot download has no language-server.js".into());
+    }
+    Ok(Cmd { program: node, args: vec![js.to_string_lossy().into_owned(), "--stdio".into()] })
+}
+
+pub fn copilot_ready() -> bool {
+    home().join("copilot").join(".ok").is_file()
+}
+
 /// Microsoft's JavaScript debugger (vscode-js-debug's DAP server), downloaded once:
 /// node.exe and the path of dapDebugServer.js.
 pub fn js_debug() -> Result<(PathBuf, PathBuf), String> {

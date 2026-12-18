@@ -9,6 +9,7 @@ mod files;
 mod fuzzy;
 mod git;
 mod intel;
+mod copilot;
 mod keymap;
 mod lsp;
 mod agent;
@@ -1695,6 +1696,7 @@ struct Ki {
     term_loop: bool,
     /// rust-analyzer and what it found.
     intel: intel::Intel,
+    copilot: copilot::Copilot,
     /// Files as of the last commit (None: not tracked), and gutter marks per file
     /// with the edit count they were made for.
     heads: HashMap<PathBuf, Option<Vec<String>>>,
@@ -2162,7 +2164,7 @@ impl Ki {
                     .timer(Duration::from_millis(250))
                     .await;
                 let Ok(()) = this.update(cx, |this, cx| {
-                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.vsx_tick() | this.recommend_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() | this.web_tick() | this.exthost_tick() | this.hover_tick() {
+                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.vsx_tick() | this.recommend_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() | this.web_tick() | this.exthost_tick() | this.hover_tick() | this.copilot_tick(cx) {
                         cx.notify();
                     }
                     let Some((_, rx)) = &this.watcher else { return };
@@ -2355,6 +2357,7 @@ impl Ki {
             side_drag: None,
             agent_drag: None,
             intel: Default::default(),
+            copilot: Default::default(),
             heads: HashMap::new(),
             marks: HashMap::new(),
             git_seen: git::Status::default(),
@@ -4414,6 +4417,9 @@ impl Ki {
             }
             Cmd::NavBack => self.nav(true),
             Cmd::NavForward => self.nav(false),
+            Cmd::CopilotSignIn => self.copilot_sign_in(),
+            Cmd::CopilotSignOut => self.copilot_sign_out(),
+            Cmd::CopilotToggle => self.copilot_toggle(),
             Cmd::DeleteLine => {
                 if let Some(b) = self.buf_mut() {
                     b.delete_lines();
@@ -7584,6 +7590,9 @@ impl Ki {
         let (shift, ctrl) = (ks.modifiers.shift, ks.modifiers.control);
         if !ctrl && self.completion_key(ks.key.as_str()) {
             self.reveal_cursor();
+            return true;
+        }
+        if !ctrl && !shift && ((ks.key == "tab" && self.copilot_accept()) || (ks.key == "escape" && self.copilot_dismiss())) {
             return true;
         }
         if ks.key == "escape" && self.find {
@@ -12679,6 +12688,11 @@ impl Ki {
                             .map(|p| this.bp_extra.iter().filter(|(k, _)| k.0 == p).map(|(k, v)| (k.1, v.clone())).collect())
                             .unwrap_or_default();
                         let paused_at = this.debug_line(t.path());
+                        // Copilot's suggestion: its first line after the caret, the rest under it.
+                        let ghost: Option<(usize, Vec<String>)> = this.ghost().filter(|_| focused).map(|g| {
+                            let tabs = " ".repeat(unit);
+                            (g.at.row, g.text.split('\n').map(|l| l.replace('\t', &tabs)).collect())
+                        });
                         items
                             .iter()
                             .map(|&(si, ix, s, e, x0, x1)| {
@@ -12933,6 +12947,17 @@ impl Ki {
                                                     .bg(rgba(TEXT_STRONG))
                                             }),
                                     )
+                                    .when_some(ghost.clone().filter(|g| g.0 == ix && last), |d, (_, lines)| {
+                                        let x = caret(window, l).x(l.dbyte(b.cur.col));
+                                        d.child(div().absolute().left(x).top_0().bottom_0().flex().items_center().text_color(rgba(TEXT_3)).child(lines[0].clone()))
+                                            .when(lines.len() > 1, |d| {
+                                                d.child(
+                                                    div().absolute().left_0().top(u(code_line())).min_w(px(600.)).bg(rgba(CARD)).text_color(rgba(TEXT_3)).children(
+                                                        lines[1..].iter().map(|t| div().h(u(code_line())).flex().items_center().child(if t.is_empty() { " ".to_string() } else { t.clone() })),
+                                                    ),
+                                                )
+                                            })
+                                    })
                                     .when(on && focused && !b.readonly, |d| {
                                         d.child(this.caret_el(caret(window, l).x(l.dbyte(b.cur.col)), ix, b.edits))
                                     })
@@ -14376,6 +14401,7 @@ impl Ki {
             )
             .children(self.exthost.items.iter().enumerate().filter(|(_, it)| it.left).map(|(i, it)| self.ext_status_item(i, it, cx)).collect::<Vec<_>>())
             .child(div().flex_1())
+            .children(self.copilot_item(cx))
             .children(self.exthost.items.iter().enumerate().filter(|(_, it)| !it.left).map(|(i, it)| self.ext_status_item(i, it, cx)).collect::<Vec<_>>())
             .map(|d| {
                 let (errors, warnings, busy) = self.intel_status();

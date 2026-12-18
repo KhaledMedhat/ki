@@ -968,6 +968,10 @@ impl Ki {
         )
     }
 
+    pub(crate) fn intel_completion_open(&self) -> bool {
+        self.intel.completion.is_some()
+    }
+
     pub(crate) fn go_to_definition(&mut self) {
         let Some(cur) = self.active_tab().and_then(Tab::buf).map(|b| b.cur) else {
             return;
