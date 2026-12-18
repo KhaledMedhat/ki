@@ -1016,9 +1016,34 @@ enum MenuItem {
     Cmd(Cmd),
     Tab(TabAct, usize),
     Term(TermAct),
+    Git(GitAct, u16),
     /// A row an extension adds (`ExtHostUi::menu`).
     Ext(u16),
     Sep,
+}
+
+/// What the Source control panel's menus do. File ones carry the change's index.
+#[derive(Clone, Copy, PartialEq)]
+enum GitAct {
+    OpenChanges,
+    OpenFile,
+    Stage,
+    Unstage,
+    Discard,
+    Ignore,
+    Reveal,
+    CopyPath,
+    Pull,
+    Push,
+    Fetch,
+    Sync,
+    StageAll,
+    UnstageAll,
+    DiscardAll,
+    Amend,
+    UndoCommit,
+    Stash,
+    StashPop,
 }
 
 /// The terminal's right-click menu.
@@ -6588,6 +6613,117 @@ impl Ki {
         self.git = git::status(&self.root);
     }
 
+    /// Runs git with `args` off the UI thread ("Pulling…", then "Pulled"); `push_after`
+    /// pushes when it worked (Sync).
+    fn git_bg(&mut self, args: &'static [&'static str], busy: &str, done: &'static str, push_after: bool, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        self.status = Some(busy.to_string().into());
+        let task = cx.background_executor().spawn(async move { git::git(&root, args) });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.status = Some(match &r {
+                    Ok(_) => done.into(),
+                    Err(e) => e.clone().into(),
+                });
+                this.git = git::status(&this.root);
+                if r.is_ok() && push_after {
+                    this.push(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// A Source control menu row or button: `i` is the change it is about.
+    fn git_act(&mut self, a: GitAct, i: u16, window: &mut Window, cx: &mut Context<Self>) {
+        let c = self.git.changes.get(i as usize).cloned();
+        let ok = |r: Result<String, String>| r.map(drop);
+        match a {
+            GitAct::OpenChanges => c.inspect(|c| self.open_diff(&c.path)).map_or((), drop),
+            GitAct::OpenFile => {
+                if let Some(c) = c {
+                    self.open(self.root.join(&c.path));
+                }
+            }
+            GitAct::Stage => c.map_or((), |c| self.git_do(git::stage(&self.root, &c.path))),
+            GitAct::Unstage => c.map_or((), |c| self.git_do(git::unstage(&self.root, &c.path))),
+            GitAct::Ignore => c.map_or((), |c| self.git_do(git::ignore(&self.root, &c.path))),
+            GitAct::Reveal => self.tree_act(TreeAct::Reveal, c.map(|c| self.root.join(c.path)), cx),
+            GitAct::CopyPath => {
+                if let Some(c) = c {
+                    cx.write_to_clipboard(ClipboardItem::new_string(self.root.join(c.path).display().to_string()));
+                }
+            }
+            GitAct::Discard | GitAct::DiscardAll => {
+                let list: Vec<git::Change> = match (a, c) {
+                    (GitAct::Discard, Some(c)) => vec![c],
+                    (GitAct::Discard, None) => return,
+                    _ => self.git.changes.iter().filter(|c| c.unstaged.is_some()).cloned().collect(),
+                };
+                if list.is_empty() {
+                    return;
+                }
+                let msg = match list.as_slice() {
+                    [c] => format!("Discard the changes to {}?", c.path),
+                    v => format!("Discard the changes to {} files?", v.len()),
+                };
+                let new = list.iter().any(|c| c.unstaged == Some('U'));
+                let detail = if new { "Changes are lost; new files go to the bin." } else { "These changes are lost." };
+                let answer = window.prompt(PromptLevel::Warning, &msg, Some(detail), &["Discard", "Cancel"], cx);
+                cx.spawn_in(window, async move |this, cx| {
+                    if answer.await != Ok(0) {
+                        return;
+                    }
+                    let _ = this.update(cx, |this, cx| {
+                        let r = list.iter().try_for_each(|c| git::discard(&this.root, c));
+                        this.git_do(r);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            GitAct::Pull => self.git_bg(&["pull"], "Pulling…", "Pulled", false, cx),
+            GitAct::Fetch => self.git_bg(&["fetch", "--prune"], "Fetching…", "Fetched", false, cx),
+            GitAct::Sync => self.git_bg(&["pull"], "Pulling…", "Pulled", true, cx),
+            GitAct::Push => self.push(cx),
+            GitAct::StageAll => self.git_do(git::stage_all(&self.root)),
+            GitAct::UnstageAll => self.git_do(ok(git::git(&self.root, &["reset", "-q"]))),
+            GitAct::Amend => {
+                let msg = self.commit_msg.trim().to_string();
+                let r = if msg.is_empty() {
+                    git::git(&self.root, &["commit", "--amend", "--no-edit"])
+                } else {
+                    git::git(&self.root, &["commit", "--amend", "-m", &msg])
+                };
+                if r.is_ok() {
+                    self.commit_msg.clear();
+                    self.status = Some("Amended the last commit".into());
+                }
+                self.git_do(ok(r));
+            }
+            GitAct::UndoCommit => {
+                // Its message comes back to the box, its changes stay staged.
+                let msg = git::git(&self.root, &["log", "-1", "--format=%B"]).unwrap_or_default();
+                let r = git::git(&self.root, &["reset", "--soft", "HEAD~1"]);
+                if r.is_ok() {
+                    self.commit_msg = msg.trim().to_string();
+                    self.status = Some("Undid the last commit; its changes are staged".into());
+                }
+                self.git_do(ok(r));
+            }
+            GitAct::Stash => {
+                let r = git::git(&self.root, &["stash", "push", "-u"]);
+                self.git_do(ok(r));
+            }
+            GitAct::StashPop => {
+                let r = git::git(&self.root, &["stash", "pop"]);
+                self.git_do(ok(r));
+            }
+        }
+    }
+
     fn push(&mut self, cx: &mut Context<Self>) {
         let root = self.root.clone();
         self.status = Some("Pushing…".into());
@@ -8231,6 +8367,32 @@ impl Ki {
                                 .to_string(),
                                 a != TermAct::Copy || self.term_sel_range().is_some() || self.term_isel().is_some(),
                             ),
+                            MenuItem::Git(a, _) => (
+                                match a {
+                                    GitAct::OpenChanges => "Open changes",
+                                    GitAct::OpenFile => "Open file",
+                                    GitAct::Stage => "Stage",
+                                    GitAct::Unstage => "Unstage",
+                                    GitAct::Discard => "Discard changes",
+                                    GitAct::Ignore => "Add to .gitignore",
+                                    GitAct::Reveal => reveal,
+                                    GitAct::CopyPath => "Copy path",
+                                    GitAct::Pull => "Pull",
+                                    GitAct::Push => "Push",
+                                    GitAct::Fetch => "Fetch",
+                                    GitAct::Sync => "Sync (pull, then push)",
+                                    GitAct::StageAll => "Stage all changes",
+                                    GitAct::UnstageAll => "Unstage all",
+                                    GitAct::DiscardAll => "Discard all changes",
+                                    GitAct::Amend => "Commit staged, amending the last commit",
+                                    GitAct::UndoCommit => "Undo last commit",
+                                    GitAct::Stash => "Stash changes",
+                                    GitAct::StashPop => "Pop latest stash",
+                                }
+                                .to_string(),
+                                String::new(),
+                                true,
+                            ),
                             MenuItem::Tab(a, i) => (
                                 match a {
                                     TabAct::Close => "Close",
@@ -8268,6 +8430,7 @@ impl Ki {
                                         MenuItem::Cmd(c) => this.run(c, window, cx),
                                         MenuItem::Tab(a, i) => this.tab_act(a, i, window, cx),
                                         MenuItem::Term(a) => this.term_act(a, cx),
+                                        MenuItem::Git(a, i) => this.git_act(a, i, window, cx),
                                         MenuItem::Ext(i) => this.ext_menu_pick(i, at),
                                         MenuItem::Sep => {}
                                     }
@@ -8684,6 +8847,8 @@ impl Ki {
                     let name_start = c.path.rfind('/').map_or(0, |p| p + 1);
                     let path = c.path.clone();
                     let full = self.root.join(&c.path);
+                    // Its place in `git.changes`, for the menus.
+                    let ix = self.git.changes.iter().position(|x| x.path == c.path).unwrap_or(0) as u16;
                     div()
                         .id(ElementId::NamedInteger(
                             if is_staged { "staged" } else { "changed" }.into(),
@@ -8733,6 +8898,28 @@ impl Ki {
                                     })),
                             )
                         })
+                        .when(!is_staged, |d| {
+                            d.child(
+                                div()
+                                    .id(ElementId::NamedInteger("discard".into(), i as u64))
+                                    .size(u(22.))
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(u(6.))
+                                    .invisible()
+                                    .group_hover("git-row", |s| s.visible())
+                                    .hover(|s| s.bg(rgba(SELECT)))
+                                    .tooltip(tip("Discard changes", None))
+                                    .child(icon_sized("rotate-ccw", TEXT_2, 14.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.git_act(GitAct::Discard, ix, window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .child(
                             div()
                                 .id(ElementId::NamedInteger(
@@ -8774,6 +8961,26 @@ impl Ki {
                                 .text_color(rgba(colour))
                                 .child(letter.to_string()),
                         )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                use GitAct::*;
+                                let g = |a| MenuItem::Git(a, ix);
+                                let mut items = vec![g(OpenChanges), g(OpenFile), MenuItem::Sep];
+                                if is_staged {
+                                    items.push(g(Unstage));
+                                } else {
+                                    items.extend([g(Stage), g(Discard)]);
+                                }
+                                items.push(MenuItem::Sep);
+                                if letter == 'U' {
+                                    items.push(g(Ignore));
+                                }
+                                items.extend([g(Reveal), g(CopyPath)]);
+                                this.ctx_menu = Some((items, ev.position));
+                                cx.notify();
+                            }),
+                        )
                         .on_click({
                             let rel = c.path.clone();
                             cx.listener(move |this, _, _, cx| {
@@ -8813,23 +9020,50 @@ impl Ki {
                             cx.notify();
                         })),
                 )
-                .when(ahead > 0, |d| {
+                .when(ahead > 0 || self.git.behind > 0, |d| {
+                    let behind = self.git.behind;
+                    let n = |i: &'static str, v: u32| div().flex().items_center().gap(u(2.)).child(icon_sized(i, ON_ACCENT, 13.)).child(v.to_string());
                     d.child(
-                        pill_button("git-push", format!("Push {ahead}"), true)
-                            .child(icon_sized("arrow-up-from-line", TEXT_STRONG, 14.))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.push(cx);
+                        pill_button("git-sync", "", true)
+                            .h(u(26.))
+                            .px(u(8.))
+                            .when(behind > 0, |d| d.child(n("arrow-down", behind)))
+                            .when(ahead > 0, |d| d.child(n("arrow-up", ahead)))
+                            .tooltip(tip(format!("Sync: pull {behind}, push {ahead}"), None))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if behind > 0 {
+                                    this.git_bg(&["pull"], "Pulling…", "Pulled", ahead > 0, cx);
+                                } else {
+                                    this.push(cx);
+                                }
                                 cx.notify();
                             })),
                     )
                 })
                 .child(
-                    icon_button("git-refresh", "rotate-ccw")
+                    icon_button("git-refresh", "refresh")
                         .tooltip(tip("Refresh", None))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.git = git::status(&this.root);
                             cx.notify();
                         })),
+                )
+                .child(
+                    icon_button("git-more", "ellipsis")
+                        .tooltip(tip("More actions", None))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                use GitAct::*;
+                                let g = |a| MenuItem::Git(a, u16::MAX);
+                                let s = MenuItem::Sep;
+                                this.ctx_menu = Some((
+                                    vec![g(Pull), g(Push), g(Fetch), g(Sync), s, g(StageAll), g(UnstageAll), g(DiscardAll), s, g(Amend), g(UndoCommit), s, g(Stash), g(StashPop)],
+                                    ev.position,
+                                ));
+                                cx.notify();
+                            }),
+                        ),
                 ),
         )
         .child(div().px(u(2.)).pt(u(4.)).child(self.text_field(

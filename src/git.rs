@@ -4,7 +4,8 @@ use std::ops::Range;
 use std::path::Path;
 use std::process::Command;
 
-fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+/// Runs git with `args` in `root`: its output, or the last line of its complaint.
+pub fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let mut c = Command::new("git");
     c.current_dir(root)
         .args(args)
@@ -38,6 +39,8 @@ pub struct Status {
     pub changes: Vec<Change>,
     /// Commits not pushed yet, when the branch has an upstream.
     pub ahead: Option<u32>,
+    /// Commits on the upstream not pulled yet (as of the last fetch).
+    pub behind: u32,
 }
 
 pub fn status(root: &Path) -> Status {
@@ -63,6 +66,12 @@ fn parse(out: &str) -> Status {
                         .and_then(|n| n.parse().ok())
                         .unwrap_or(0),
                 );
+                s.behind = b
+                    .split("behind ")
+                    .nth(1)
+                    .and_then(|r| r.split([',', ']']).next())
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
             }
             continue;
         }
@@ -105,6 +114,23 @@ pub fn commit(root: &Path, message: &str) -> Result<String, String> {
 }
 pub fn push(root: &Path) -> Result<(), String> {
     git(root, &["push"]).map(drop)
+}
+/// Throws away the file's changes that are not staged; a new file goes to the bin.
+pub fn discard(root: &Path, c: &Change) -> Result<(), String> {
+    if c.unstaged == Some('U') {
+        return crate::files::delete(&root.join(&c.path));
+    }
+    git(root, &["restore", "--", &c.path]).map(drop)
+}
+/// Adds `path` to the project's .gitignore.
+pub fn ignore(root: &Path, path: &str) -> Result<(), String> {
+    let f = root.join(".gitignore");
+    let mut t = std::fs::read_to_string(&f).unwrap_or_default();
+    if !t.is_empty() && !t.ends_with('\n') {
+        t.push('\n');
+    }
+    t += &format!("/{path}\n");
+    std::fs::write(&f, t).map_err(|e| e.to_string())
 }
 
 fn config(root: &Path, key: &str) -> Option<String> {
@@ -322,6 +348,14 @@ pub fn switch(root: &Path, name: &str, create: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn behind_and_ahead_are_read() {
+        let s = parse("## main...origin/main [ahead 2, behind 3]\0");
+        assert_eq!((s.ahead, s.behind), (Some(2), 3));
+        let s = parse("## main...origin/main [behind 1]\0");
+        assert_eq!((s.ahead, s.behind), (Some(0), 1));
+    }
 
     #[test]
     fn parses_branch_changes_and_renames() {
