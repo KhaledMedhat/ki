@@ -1401,7 +1401,7 @@ const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("Edit", &[Some(Cmd::Undo), Some(Cmd::Redo), None, Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::Find), Some(Cmd::Replace), None, Some(Cmd::ShowSearch), None, Some(Cmd::ToggleComment), Some(Cmd::Format), Some(Cmd::Rename), None, Some(Cmd::Fold), Some(Cmd::Unfold), Some(Cmd::FoldAll), Some(Cmd::UnfoldAll)]),
     ("Selection", &[Some(Cmd::SelectAll), None, Some(Cmd::CopyLineUp), Some(Cmd::CopyLineDown), Some(Cmd::MoveLineUp), Some(Cmd::MoveLineDown), Some(Cmd::Duplicate), None, Some(Cmd::CaretAbove), Some(Cmd::CaretBelow), Some(Cmd::AddNextOccurrence), Some(Cmd::SelectAllOccurrences)]),
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::SplitEditor), Some(Cmd::SingleEditor), None, Some(Cmd::ShowFiles), Some(Cmd::ShowSearch), Some(Cmd::ShowGit), Some(Cmd::ShowDebug), Some(Cmd::ShowExtensions), Some(Cmd::Browser), None, Some(Cmd::Problems), Some(Cmd::Terminal), None, Some(Cmd::ToggleWordWrap), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
-    ("Go", &[Some(Cmd::QuickOpen), None, Some(Cmd::GoToSymbol), Some(Cmd::ProjectSymbol), None, Some(Cmd::GoToDefinition), Some(Cmd::FindReferences), None, Some(Cmd::GoToLine), None, Some(Cmd::NextProblem), Some(Cmd::PrevProblem), Some(Cmd::QuickFix), None, Some(Cmd::Complete), Some(Cmd::SignatureHelp), None, Some(Cmd::SwitchBranch)]),
+    ("Go", &[Some(Cmd::QuickOpen), None, Some(Cmd::GoToSymbol), Some(Cmd::ProjectSymbol), None, Some(Cmd::GoToDefinition), Some(Cmd::GoToTypeDefinition), Some(Cmd::GoToImplementation), Some(Cmd::FindReferences), Some(Cmd::ShowCallers), None, Some(Cmd::GoToLine), None, Some(Cmd::NextProblem), Some(Cmd::PrevProblem), Some(Cmd::QuickFix), None, Some(Cmd::Complete), Some(Cmd::SignatureHelp), None, Some(Cmd::SwitchBranch)]),
     ("Run", &[Some(Cmd::StartDebug), Some(Cmd::CargoRun), Some(Cmd::StopDebug), None, Some(Cmd::StepOver), Some(Cmd::StepInto), Some(Cmd::StepOut), Some(Cmd::PauseDebug), None, Some(Cmd::ToggleBreakpoint)]),
     ("Terminal", &[Some(Cmd::NewTerminal), Some(Cmd::Terminal), None, Some(Cmd::NextTerminal), Some(Cmd::PrevTerminal), Some(Cmd::CloseTerminal), None, Some(Cmd::CargoRun), Some(Cmd::ExternalTerminal)]),
     ("Help", &[Some(Cmd::Palette), Some(Cmd::Shortcuts), Some(Cmd::Settings), None, Some(Cmd::CheckUpdates), None, Some(Cmd::About)]),
@@ -4244,6 +4244,9 @@ impl Ki {
             Cmd::ShowExtensions => self.show_panel(Panel::Extensions),
             Cmd::Browser => self.open_browser(),
             Cmd::GoToDefinition => self.go_to_definition(),
+            Cmd::GoToImplementation => self.go_to_many("textDocument/implementation", "implementation"),
+            Cmd::GoToTypeDefinition => self.go_to_many("textDocument/typeDefinition", "type definition"),
+            Cmd::ShowCallers => self.show_callers(),
             Cmd::FindReferences => self.find_references(),
             Cmd::MarkdownPreview => {
                 if let Some(i) = self.active.filter(|&i| self.tabs[i].path().is_some_and(is_markdown)) {
@@ -4544,6 +4547,9 @@ impl Ki {
             Cmd::FileHistory => self.git.repo && self.active_tab().and_then(Tab::path).is_some(),
             Cmd::MarkdownPreview => self.active_tab().and_then(Tab::path).is_some_and(is_markdown),
             Cmd::GoToDefinition
+            | Cmd::GoToImplementation
+            | Cmd::GoToTypeDefinition
+            | Cmd::ShowCallers
             | Cmd::FindReferences
             | Cmd::Format
             | Cmd::GoToSymbol
@@ -8716,7 +8722,10 @@ impl Ki {
         }
         v.extend([
             C(Cmd::GoToDefinition),
+            C(Cmd::GoToTypeDefinition),
+            C(Cmd::GoToImplementation),
             C(Cmd::FindReferences),
+            C(Cmd::ShowCallers),
             C(Cmd::Rename),
             C(Cmd::QuickFix),
             C(Cmd::Format),

@@ -28,6 +28,11 @@ enum Wait {
     Link(usize, (usize, usize)),
     /// Every use of this name.
     References(String),
+    /// Implementations or the type's definition: (what, name). One opens, several list.
+    Many(&'static str, String),
+    /// Call hierarchy: the item under the caret, then who calls it.
+    CallPrep(String, PathBuf),
+    Callers(String),
     /// Parameter hints for the call at the caret.
     Signature,
     /// Quick fixes for the caret.
@@ -446,7 +451,33 @@ impl Ki {
                         .map(|(row, (label, active, doc))| (row, label, active, doc));
                 }
                 Some(Wait::Format(p, at, save)) => self.apply_format(&p, at, save, &result),
-                Some(Wait::References(word)) => self.show_references(word, lsp::locations(&result)),
+                Some(Wait::References(word)) => self.show_references("reference", word, lsp::locations(&result)),
+                Some(Wait::Many(what, word)) => match lsp::locations(&result).as_slice() {
+                    [] => self.status = Some(format!("No {what} found").into()),
+                    [(p, (l, c))] => self.goto16(p.clone(), *l, *c),
+                    many => self.show_references(what, word, many.to_vec()),
+                },
+                Some(Wait::CallPrep(word, p)) => match result.as_array().and_then(|v| v.first()).cloned() {
+                    Some(item) => {
+                        if let Some(r) = self.running(&p) {
+                            let id = r.client.request("callHierarchy/incomingCalls", json!({ "item": item }));
+                            r.wait.insert(id, Wait::Callers(word));
+                        }
+                    }
+                    None => self.status = Some(format!("No calls to {word}").into()),
+                },
+                Some(Wait::Callers(word)) => {
+                    let locs = result
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|c| {
+                            let p = c["from"]["uri"].as_str().and_then(lsp::path);
+                            c["fromRanges"].as_array().cloned().unwrap_or_default().into_iter().filter_map(move |r| Some((p.clone()?, lsp::pos(&r["start"]))))
+                        })
+                        .collect();
+                    self.show_references("call", word, locs);
+                }
                 Some(Wait::Link(row, cols)) => {
                     if let Some(l) = self.intel.link.as_mut().filter(|l| l.row == row && l.cols == cols) {
                         l.ok = lsp::location(&result).is_some();
@@ -745,7 +776,28 @@ impl Ki {
     }
 
     /// Lists the places in the search panel, grouped by file like search results.
-    fn show_references(&mut self, word: String, locs: Vec<(PathBuf, (usize, usize))>) {
+    /// Implementations or type definitions of the name under the caret (`what` names them).
+    pub(crate) fn go_to_many(&mut self, method: &str, what: &'static str) {
+        let Some(b) = self.active_tab().and_then(Tab::buf) else { return };
+        let (cur, word) = (b.cur, b.word_here().unwrap_or_default());
+        if self.lsp_at(Wait::Many(what, word), method, cur, json!({})).is_none() {
+            self.no_server();
+        }
+    }
+
+    /// Who calls the function under the caret, listed like references.
+    pub(crate) fn show_callers(&mut self) {
+        let Some(t) = self.active_tab() else { return };
+        let (Some(p), Some(b)) = (t.path().map(Path::to_path_buf), t.buf()) else { return };
+        let (cur, word) = (b.cur, b.word_here().unwrap_or_default());
+        if self.lsp_at(Wait::CallPrep(word.clone(), p), "textDocument/prepareCallHierarchy", cur, json!({})).is_none() {
+            self.no_server();
+        } else {
+            self.status = Some(format!("Finding calls to {word}…").into());
+        }
+    }
+
+    fn show_references(&mut self, kind: &str, word: String, locs: Vec<(PathBuf, (usize, usize))>) {
         let mut files: Vec<(String, Vec<(usize, Vec<std::ops::Range<usize>>, String)>)> = vec![];
         for (p, (line, c16)) in locs {
             let text = self
@@ -774,14 +826,15 @@ impl Ki {
         files.sort_by(|a, b| a.0.cmp(&b.0));
         let n: usize = files.iter().map(|f| f.1.len()).sum();
         if n == 0 {
-            self.status = Some(format!("No references to {word}").into());
+            self.status = Some(format!("No {kind}s of {word}").into());
             return;
         }
         self.status = None;
         self.search_task = None;
         self.hits_note = Some(format!(
-            "{n} {} to {word} in {} {}",
-            if n == 1 { "reference" } else { "references" },
+            "{n} {} {} {word} in {} {}",
+            if n == 1 { kind.to_string() } else { format!("{kind}s") },
+            if kind == "reference" || kind == "call" { "to" } else { "of" },
             files.len(),
             if files.len() == 1 { "file" } else { "files" }
         ));

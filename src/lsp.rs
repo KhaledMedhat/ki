@@ -101,6 +101,9 @@ impl Client {
                             "resolveSupport": { "properties": ["additionalTextEdits", "detail", "documentation"] } } },
                         "hover": { "contentFormat": ["markdown", "plaintext"] },
                         "definition": {},
+                        "implementation": {},
+                        "typeDefinition": {},
+                        "callHierarchy": {},
                         "codeAction": {
                             "codeActionLiteralSupport": { "codeActionKind": { "valueSet": [
                                 "", "quickfix", "refactor", "refactor.extract", "refactor.inline",
