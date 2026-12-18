@@ -86,7 +86,8 @@ pub fn urls(t: &str) -> Vec<Range<usize>> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Para,
-    Head,
+    /// A heading and its level (1 for #).
+    Head(u8),
     Quote,
     /// A list item: how deep, and its marker ("" for a dot; None for a later paragraph of it).
     Item(usize, Option<String>),
@@ -107,7 +108,7 @@ pub fn parse(src: &str, target: &dyn Fn(&str) -> Option<String>) -> Vec<Block> {
     let mut link: Option<(usize, String)> = None;
     let mut lists: Vec<Option<u64>> = vec![];
     let mut marker: Option<String> = None;
-    let (mut head, mut quote) = (false, 0);
+    let (mut head, mut quote) = (0u8, 0);
     let mut code: Option<(String, String)> = None;
     let (mut rows, mut row) = (vec![], vec![]);
 
@@ -122,7 +123,7 @@ pub fn parse(src: &str, target: &dyn Fn(&str) -> Option<String>) -> Vec<Block> {
         );
         if flush && !cur.text.trim().is_empty() {
             let kind = match lists.len() {
-                _ if head => Kind::Head,
+                _ if head > 0 => Kind::Head(head),
                 0 if quote > 0 => Kind::Quote,
                 0 => Kind::Para,
                 n => Kind::Item(n - 1, marker.take()),
@@ -153,7 +154,7 @@ pub fn parse(src: &str, target: &dyn Fn(&str) -> Option<String>) -> Vec<Block> {
                     mark.link = true;
                     link = Some((cur.text.len(), dest_url.to_string()));
                 }
-                Tag::Heading { .. } => head = true,
+                Tag::Heading { level, .. } => head = level as u8,
                 Tag::BlockQuote(_) => quote += 1,
                 Tag::List(n) => lists.push(n),
                 Tag::Item => {
@@ -184,7 +185,7 @@ pub fn parse(src: &str, target: &dyn Fn(&str) -> Option<String>) -> Vec<Block> {
                         cur.links.push((a..cur.text.len(), to));
                     }
                 }
-                TagEnd::Heading(_) => head = false,
+                TagEnd::Heading(_) => head = 0,
                 TagEnd::BlockQuote(_) => quote -= 1,
                 TagEnd::List(_) => {
                     lists.pop();
@@ -240,7 +241,7 @@ pub fn split_line(t: &str) -> (&str, Option<usize>) {
 fn answers_become_blocks() {
     let src = "# Plan\n\nUse **bold** and `src/a.rs:3`, see [docs](https://x.y).\n\n- one\n  - two\n- [x] done\n\n3. three\n\n```rust\nfn a() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
     let b = parse(src, &|c| c.starts_with("src/").then(|| c.to_string()));
-    let Block::Text(Kind::Head, h) = &b[0] else { panic!() };
+    let Block::Text(Kind::Head(_), h) = &b[0] else { panic!() };
     assert_eq!(h.text, "Plan");
     let Block::Text(Kind::Para, p) = &b[1] else { panic!() };
     assert_eq!(p.text, "Use bold and src/a.rs:3, see docs.");

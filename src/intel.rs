@@ -2179,7 +2179,7 @@ impl Ki {
                 )
             })
             .children(h.blocks.iter().map(|b| match b {
-                Block::Text(Kind::Head, r) => div().child(rich(r, TEXT_STRONG, true)),
+                Block::Text(Kind::Head(_), r) => div().child(rich(r, TEXT_STRONG, true)),
                 Block::Text(Kind::Item(depth, marker), r) => div()
                     .flex()
                     .pl(u(*depth as f32 * 14.))

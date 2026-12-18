@@ -5656,6 +5656,16 @@ impl Ki {
         }
         let col = self.term_col(ev.position.x);
         let text: Vec<char> = self.shell.as_ref().map_or(vec![], |s| s.screen.row(abs).0.chars().collect());
+        // Ctrl+click: a web address opens in the browser, a file path (with :line:col) in KI.
+        if ev.modifiers.secondary(cx) && ev.click_count == 1 {
+            let line: String = text.iter().collect();
+            match term_link(&line, col, &self.root) {
+                Some(TermLink::Url(u)) => cx.open_url(&u),
+                Some(TermLink::File(p, row, c)) => self.go_to(p, Pos::new(row, c)),
+                None => {}
+            }
+            return;
+        }
         match ev.click_count {
             2 => {
                 let word = |c: &char| c.is_alphanumeric() || "_-./\\:~".contains(*c);
@@ -15435,6 +15445,42 @@ impl Render for Ki {
     }
 }
 
+enum TermLink {
+    Url(String),
+    /// A file and the 0-based row and column given after it (`src/a.rs:12:5`).
+    File(PathBuf, usize, usize),
+}
+
+/// What Ctrl+click at char `col` of a terminal line opens: a web address, or a file
+/// that exists (relative to `root`), with the line and column after it.
+fn term_link(line: &str, col: usize, root: &Path) -> Option<TermLink> {
+    let chars: Vec<char> = line.chars().collect();
+    let edge = |c: &char| c.is_whitespace() || "\"'`()[]<>{}|".contains(*c);
+    if col >= chars.len() || edge(&chars[col]) {
+        return None;
+    }
+    let a = (0..=col).rev().take_while(|&i| !edge(&chars[i])).last().unwrap_or(col);
+    let z = (col..chars.len()).take_while(|&i| !edge(&chars[i])).last().map_or(col, |i| i + 1);
+    let word: String = chars[a..z].iter().collect();
+    let word = word.trim_end_matches(['.', ',', ';', ':']);
+    if word.starts_with("http://") || word.starts_with("https://") {
+        return Some(TermLink::Url(word.to_string()));
+    }
+    // path, path:line, path:line:col (a drive's colon is part of the path)
+    let mut parts: Vec<&str> = word.rsplitn(3, ':').collect();
+    parts.reverse();
+    let num = |s: &str| s.parse::<usize>().ok();
+    let (path, row, c) = match parts.as_slice() {
+        [p, l, c] if num(l).is_some() && num(c).is_some() => (p.to_string(), num(l), num(c)),
+        [p, x, l] if num(l).is_some() => (format!("{p}:{x}"), num(l), None),
+        [p, l] if num(l).is_some() => (p.to_string(), num(l), None),
+        _ => (word.to_string(), None, None),
+    };
+    let p = Path::new(&path);
+    let full = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
+    full.is_file().then(|| TermLink::File(full, row.unwrap_or(1).saturating_sub(1), c.unwrap_or(1).saturating_sub(1)))
+}
+
 /// The argument New window starts KI with: open no folder.
 const EMPTY: &str = "--empty";
 
@@ -15617,6 +15663,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             e.iter().map(|x| (&x.path, x.expanded)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn terminal_links() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let line = "error at src/main.rs:12:5 see https://example.com/x.";
+        match term_link(line, 12, root) {
+            Some(TermLink::File(p, 11, 4)) => assert!(p.ends_with("src/main.rs")),
+            _ => panic!("no file link"),
+        }
+        assert!(matches!(term_link(line, 35, root), Some(TermLink::Url(u)) if u == "https://example.com/x"));
+        assert!(term_link(line, 2, root).is_none());
     }
 
     #[test]

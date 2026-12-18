@@ -976,7 +976,11 @@ impl Ki {
         for (k, b) in blocks.iter().enumerate() {
             let id = format!("agent-text-{i}-{k}");
             out = out.child(match b {
-                Block::Text(Kind::Head, r) => div().pt(u(4.)).child(self.rich(id, r, TEXT_STRONG, true, cx)),
+                // Larger by level: # 1.6x, ## 1.3x, ### 1.1x of the text.
+                Block::Text(Kind::Head(level), r) => {
+                    let f = match level { 1 => 1.6, 2 => 1.3, 3 => 1.1, _ => 1. };
+                    div().pt(u(4. * f)).text_size(u(UI_SIZE * f)).line_height(u(21. * f)).child(self.rich(id, r, TEXT_STRONG, true, cx))
+                }
                 Block::Text(Kind::Para, r) => div().child(self.rich(id, r, TEXT, false, cx)),
                 Block::Text(Kind::Quote, r) => div().pl(u(12.)).border_l_1().border_color(rgba(LINE_STRONG)).child(self.rich(id, r, TEXT_2, false, cx)),
                 Block::Text(Kind::Item(depth, marker), r) => div()
