@@ -1563,7 +1563,9 @@ struct Ki {
     proj_exts: Option<HashMap<String, usize>>,
     notice: Option<Notice>,
     /// Cut or copied in the tree: (path, cut).
-    tree_clip: Option<(PathBuf, bool)>,
+    tree_clip: Option<(Vec<PathBuf>, bool)>,
+    /// Rows picked with Ctrl or Shift besides `tree_sel`.
+    tree_more: Vec<PathBuf>,
     ext_rows: Vec<ExtRow>,
     /// Installs running in the background.
     ext_jobs: Vec<(Ext, mpsc::Receiver<Result<(), String>>)>,
@@ -2258,6 +2260,7 @@ impl Ki {
             proj_exts: None,
             notice: None,
             tree_clip: None,
+            tree_more: Vec::new(),
             ext_rows: vec![],
             ext_jobs: vec![],
             debug: None,
@@ -2689,8 +2692,17 @@ impl Ki {
     fn tree_act(&mut self, act: TreeAct, target: Option<PathBuf>, cx: &mut Context<Self>) {
         self.tree_menu = None;
         let t = target.as_deref();
+        // Acting on the selected row acts on every picked row.
+        let many: Vec<PathBuf> = match &target {
+            Some(p) if self.tree_sel.as_ref() == Some(p) && !self.tree_more.is_empty() => {
+                let mut v = vec![p.clone()];
+                v.extend(self.tree_more.iter().filter(|q| *q != p).cloned());
+                v
+            }
+            _ => target.clone().into_iter().collect(),
+        };
         // A workspace folder itself is never cut, renamed or deleted from the tree.
-        if t.is_some_and(|p| self.is_root(p))
+        if many.iter().any(|p| self.is_root(p))
             && matches!(act, TreeAct::Cut | TreeAct::Copy | TreeAct::Duplicate | TreeAct::Rename | TreeAct::Delete)
         {
             return;
@@ -2720,44 +2732,65 @@ impl Ki {
                 self.field = Some(Field::TreeName);
             }
             TreeAct::Delete => {
-                let Some(p) = target else { return };
-                let name = p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-                match files::delete(&p) {
-                    Ok(()) => {
-                        // Tabs of deleted files close unless they hold unsaved work.
-                        let gone: Vec<usize> = (0..self.tabs.len())
-                            .rev()
-                            .filter(|&i| self.tabs[i].path().is_some_and(|q| q.starts_with(&p)) && !self.tabs[i].dirty())
-                            .collect();
-                        for i in gone {
-                            self.close(i);
+                let named = |p: &Path| p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                let mut moved = 0;
+                let mut err = None;
+                for p in &many {
+                    match files::delete(p) {
+                        Ok(()) => {
+                            moved += 1;
+                            // Tabs of deleted files close unless they hold unsaved work.
+                            let gone: Vec<usize> = (0..self.tabs.len())
+                                .rev()
+                                .filter(|&i| self.tabs[i].path().is_some_and(|q| q.starts_with(p)) && !self.tabs[i].dirty())
+                                .collect();
+                            for i in gone {
+                                self.close(i);
+                            }
                         }
-                        let bin = if cfg!(windows) { "the Recycle Bin" } else { "the Trash" };
-                        self.status = Some(format!("Moved {name} to {bin}").into());
-                        self.tree_sel = None;
-                        self.tree_refresh();
+                        Err(e) => err = Some(format!("Could not delete {}: {e}", named(p))),
                     }
-                    Err(e) => self.status = Some(format!("Could not delete {name}: {e}").into()),
+                }
+                let bin = if cfg!(windows) { "the Recycle Bin" } else { "the Trash" };
+                let what = if many.len() == 1 { named(&many[0]) } else { format!("{moved} items") };
+                self.status = Some(err.unwrap_or_else(|| format!("Moved {what} to {bin}")).into());
+                if moved > 0 {
+                    self.tree_sel = None;
+                    self.tree_more.clear();
+                    self.tree_refresh();
                 }
             }
             TreeAct::Cut | TreeAct::Copy => {
-                if let Some(p) = target {
-                    let name = p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-                    self.status = Some(format!("{} {name}; paste it into a folder", if act == TreeAct::Cut { "Cut" } else { "Copied" }).into());
-                    self.tree_clip = Some((p, act == TreeAct::Cut));
+                if let Some(p) = many.first() {
+                    let name = if many.len() == 1 {
+                        p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())
+                    } else {
+                        format!("{} items", many.len())
+                    };
+                    self.status = Some(format!("{} {name}; paste into a folder", if act == TreeAct::Cut { "Cut" } else { "Copied" }).into());
+                    self.tree_clip = Some((many.clone(), act == TreeAct::Cut));
                 }
             }
             TreeAct::Paste => {
                 let Some((from, cut)) = self.tree_clip.clone() else { return };
                 let dir = self.tree_dir(t);
-                let r = if cut { files::move_into(&from, &dir) } else { files::copy_into(&from, &dir) };
-                if let Some(to) = done(r, self) {
-                    if cut {
-                        self.tree_retarget(&from, &to);
-                        self.tree_clip = None;
+                let mut last = None;
+                for f in &from {
+                    let r = if cut { files::move_into(f, &dir) } else { files::copy_into(f, &dir) };
+                    if let Some(to) = done(r, self) {
+                        if cut {
+                            self.tree_retarget(f, &to);
+                        }
+                        last = Some(to);
                     }
+                }
+                if cut {
+                    self.tree_clip = None;
+                }
+                if let Some(to) = last {
                     self.tree_expand(&dir);
                     self.tree_sel = Some(to);
+                    self.tree_more.clear();
                     self.tree_refresh();
                 }
             }
@@ -2897,6 +2930,7 @@ impl Ki {
                     (Some(i), _) => (i + 1).min(n - 1),
                 };
                 self.tree_sel = Some(self.entries[i].path.clone());
+                self.tree_more.clear();
             }
             "right" | "left" => {
                 if let Some(i) = ix {
@@ -2924,6 +2958,7 @@ impl Ki {
             }
             "escape" => {
                 self.tree_clip = None;
+                self.tree_more.clear();
                 self.tree_focus = false;
             }
             _ => {
@@ -8526,7 +8561,8 @@ impl Ki {
                                     return this.tree_name_row(e.depth, cx);
                                 }
                                 let path = e.path.clone();
-                                let cut = this.tree_clip.as_ref().is_some_and(|(p, c)| *c && *p == e.path);
+                                let cut = this.tree_clip.as_ref().is_some_and(|(p, c)| *c && p.contains(&e.path));
+                                let picked = marked.as_ref() == Some(&e.path) || this.tree_more.contains(&e.path);
                                 let change = this.tree_change(&e.path, e.is_dir);
                                 let lead = if e.is_dir {
                                     let chevron = icon(if e.expanded { "chevron-down" } else { "chevron-right" }, TEXT_2);
@@ -8567,12 +8603,12 @@ impl Ki {
                                     .text_color(rgba(match change {
                                         _ if cut => TEXT_3,
                                         Some((_, c)) => c,
-                                        None if marked.as_ref() == Some(&e.path) => TEXT_STRONG,
+                                        None if picked => TEXT_STRONG,
                                         None => TEXT,
                                     }))
                                     .hover(|s| s.bg(rgba(ACCENT_HOVER)))
-                                    .when(marked.as_ref() == Some(&e.path), |d| {
-                                        d.bg(rgba(SELECT)).when(this.tree_focus, |d| d.border_1().border_color(rgba(FOCUS)))
+                                    .when(picked, |d| {
+                                        d.bg(rgba(SELECT)).when(this.tree_focus && marked.as_ref() == Some(&e.path), |d| d.border_1().border_color(rgba(FOCUS)))
                                     })
                                     .on_drag(DragEntry(path.clone()), {
                                         let name = e.name.clone();
@@ -8598,6 +8634,15 @@ impl Ki {
                                     .on_mouse_down(MouseButton::Right, {
                                         let path = path.clone();
                                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            // On a picked row the menu acts on all of them.
+                                            if let Some(k) = this.tree_more.iter().position(|q| *q == path) {
+                                                this.tree_more.remove(k);
+                                                if let Some(s) = this.tree_sel.take() {
+                                                    this.tree_more.push(s);
+                                                }
+                                            } else if this.tree_sel.as_ref() != Some(&path) {
+                                                this.tree_more.clear();
+                                            }
                                             this.tree_sel = Some(path.clone());
                                             this.tree_focus = true;
                                             this.tree_menu = Some((Some(path.clone()), ev.position));
@@ -8625,8 +8670,31 @@ impl Ki {
                                             this.field = None;
                                             this.tree_edit = None;
                                         }
-                                        this.tree_sel = Some(this.entries[ix].path.clone());
+                                        let p = this.entries[ix].path.clone();
+                                        let m = ev.modifiers();
                                         this.tree_focus = true;
+                                        if m.control || m.platform {
+                                            // Ctrl+click picks or drops a row.
+                                            if this.tree_sel.as_ref() == Some(&p) {
+                                                this.tree_sel = this.tree_more.pop();
+                                            } else if let Some(k) = this.tree_more.iter().position(|q| *q == p) {
+                                                this.tree_more.remove(k);
+                                            } else {
+                                                this.tree_more.extend(this.tree_sel.replace(p));
+                                            }
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let anchor = this.tree_sel.as_ref().and_then(|s| this.entries.iter().position(|e| &e.path == s));
+                                        if let (true, Some(a)) = (m.shift, anchor) {
+                                            // Shift+click picks every row from the selected one.
+                                            let (lo, hi) = (a.min(ix), a.max(ix));
+                                            this.tree_more = (lo..=hi).filter(|&i| i != a).map(|i| this.entries[i].path.clone()).collect();
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.tree_more.clear();
+                                        this.tree_sel = Some(p);
                                         if ev.click_count() >= 2 {
                                             // A double click keeps the file's tab.
                                             if let Some(a) = this.active {
