@@ -10,6 +10,7 @@ mod fuzzy;
 mod git;
 mod intel;
 mod copilot;
+mod testing;
 mod keymap;
 mod lsp;
 mod agent;
@@ -1405,7 +1406,7 @@ const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("Selection", &[Some(Cmd::SelectAll), None, Some(Cmd::CopyLineUp), Some(Cmd::CopyLineDown), Some(Cmd::MoveLineUp), Some(Cmd::MoveLineDown), Some(Cmd::Duplicate), None, Some(Cmd::CaretAbove), Some(Cmd::CaretBelow), Some(Cmd::AddNextOccurrence), Some(Cmd::SelectAllOccurrences)]),
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::SplitEditor), Some(Cmd::SingleEditor), None, Some(Cmd::ShowFiles), Some(Cmd::ShowSearch), Some(Cmd::ShowGit), Some(Cmd::ShowDebug), Some(Cmd::ShowExtensions), Some(Cmd::Browser), None, Some(Cmd::Problems), Some(Cmd::Terminal), None, Some(Cmd::ToggleWordWrap), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
     ("Go", &[Some(Cmd::QuickOpen), None, Some(Cmd::GoToSymbol), Some(Cmd::ProjectSymbol), None, Some(Cmd::GoToDefinition), Some(Cmd::GoToTypeDefinition), Some(Cmd::GoToImplementation), Some(Cmd::FindReferences), Some(Cmd::ShowCallers), None, Some(Cmd::GoToLine), None, Some(Cmd::NextProblem), Some(Cmd::PrevProblem), Some(Cmd::QuickFix), None, Some(Cmd::Complete), Some(Cmd::SignatureHelp), None, Some(Cmd::SwitchBranch)]),
-    ("Run", &[Some(Cmd::StartDebug), Some(Cmd::CargoRun), Some(Cmd::StopDebug), None, Some(Cmd::StepOver), Some(Cmd::StepInto), Some(Cmd::StepOut), Some(Cmd::PauseDebug), None, Some(Cmd::ToggleBreakpoint)]),
+    ("Run", &[Some(Cmd::StartDebug), Some(Cmd::CargoRun), Some(Cmd::StopDebug), None, Some(Cmd::StepOver), Some(Cmd::StepInto), Some(Cmd::StepOut), Some(Cmd::PauseDebug), None, Some(Cmd::ToggleBreakpoint), None, Some(Cmd::RunTest)]),
     ("Terminal", &[Some(Cmd::NewTerminal), Some(Cmd::Terminal), None, Some(Cmd::NextTerminal), Some(Cmd::PrevTerminal), Some(Cmd::CloseTerminal), None, Some(Cmd::CargoRun), Some(Cmd::ExternalTerminal)]),
     ("Help", &[Some(Cmd::Palette), Some(Cmd::Shortcuts), Some(Cmd::Settings), None, Some(Cmd::CheckUpdates), None, Some(Cmd::About)]),
 ];
@@ -1518,6 +1519,10 @@ struct Ki {
     /// Ctrl+I: what to change, and the agent working on it.
     ai_edit: String,
     ai_edit_task: Option<Task<()>>,
+    /// Tests found in the project, when they were last looked for, and the search.
+    tests: Vec<testing::Case>,
+    tests_at: Option<Instant>,
+    tests_task: Option<Task<()>>,
     /// The check was asked for by hand: say what it found even when nothing.
     update_loud: bool,
     /// The new KI is in place; it runs after a restart.
@@ -2171,7 +2176,7 @@ impl Ki {
                     .timer(Duration::from_millis(250))
                     .await;
                 let Ok(()) = this.update(cx, |this, cx| {
-                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.vsx_tick() | this.recommend_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() | this.web_tick() | this.exthost_tick() | this.hover_tick() | this.copilot_tick(cx) {
+                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.vsx_tick() | this.recommend_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() | this.web_tick() | this.exthost_tick() | this.hover_tick() | this.copilot_tick(cx) | this.tests_tick(cx) {
                         cx.notify();
                     }
                     let Some((_, rx)) = &this.watcher else { return };
@@ -2236,6 +2241,9 @@ impl Ki {
             commit_ai: None,
             ai_edit: String::new(),
             ai_edit_task: None,
+            tests: vec![],
+            tests_at: None,
+            tests_task: None,
             update_loud: false,
             updating: false,
             update_checked: std::time::Instant::now(),
@@ -4304,6 +4312,14 @@ impl Ki {
             Cmd::GoToImplementation => self.go_to_many("textDocument/implementation", "implementation"),
             Cmd::GoToTypeDefinition => self.go_to_many("textDocument/typeDefinition", "type definition"),
             Cmd::ShowCallers => self.show_callers(),
+            Cmd::RunTest => {
+                let here = self.active_tab().and_then(|t| Some((t.path()?.strip_prefix(&self.root).ok()?.to_string_lossy().replace('\\', "/"), t.buf()?)));
+                let case = here.and_then(|(rel, b)| testing::cases_in(&rel, &b.text()).into_iter().rev().find(|c| c.row <= b.cur.row));
+                match case {
+                    Some(c) => self.term_run(&testing::command(&self.root, &c), cx),
+                    None => self.status = Some("No test at the cursor".into()),
+                }
+            }
             Cmd::FindReferences => self.find_references(),
             Cmd::MarkdownPreview => {
                 if let Some(i) = self.active.filter(|&i| self.tabs[i].path().is_some_and(is_markdown)) {
@@ -7210,6 +7226,28 @@ impl Ki {
                 cx.notify();
             });
         }));
+    }
+
+    /// Looks for tests again every 10 s while the Run panel shows.
+    fn tests_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.panel != Panel::Debug || self.tests_task.is_some() || self.no_folder || self.tests_at.is_some_and(|t| t.elapsed().as_secs() < 10) {
+            return false;
+        }
+        self.tests_at = Some(Instant::now());
+        let root = self.root.clone();
+        // ponytail: walks and reads the test files each time; a watcher would do less.
+        let task = cx.background_executor().spawn(async move { testing::find(&root, &walk(&root)) });
+        self.tests_task = Some(cx.spawn(async move |this, cx| {
+            let found = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.tests_task = None;
+                if this.tests != found {
+                    this.tests = found;
+                    cx.notify();
+                }
+            });
+        }));
+        false
     }
 
     /// Ctrl+I: asks what to change in the selection, or what to write at the caret.
@@ -14355,6 +14393,39 @@ impl Ki {
             })
             .collect();
         body = body.when(!task_rows.is_empty(), |d| d.child(section_head("Scripts and tasks".into())).children(task_rows));
+        // Tests: a click runs one in the terminal; the arrow opens it.
+        let mut test_rows: Vec<AnyElement> = vec![];
+        for (i, c) in self.tests.iter().enumerate().filter(|_| !live) {
+            if i == 0 || self.tests[i - 1].file != c.file {
+                test_rows.push(div().px(u(10.)).pt(u(4.)).h(u(24.)).flex().items_center().text_size(u(TINY_SIZE)).text_color(rgba(TEXT_3)).child(clip(c.file.clone())).into_any_element());
+            }
+            let (run, go) = (c.clone(), c.clone());
+            test_rows.push(row(ElementId::NamedInteger("test".into(), i as u64))
+                .group("test")
+                .child(icon_sized("play", TEXT_3, 13.))
+                .child(clip(c.name.clone()).flex_1())
+                .child(
+                    icon_button(ElementId::NamedInteger("test-go".into(), i as u64), "go-to-file")
+                        .size(u(22.))
+                        .invisible()
+                        .group_hover("test", |s| s.visible())
+                        .tooltip(tip("Open the test", None))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_at(this.root.join(&go.file), go.row, 0);
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                )
+                .tooltip(tip(format!("Run {}", run.name), None))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let cmd = testing::command(&this.root, &run);
+                    this.term_run(&cmd, cx);
+                    cx.notify();
+                }))
+                .into_any_element());
+        }
+        let count = if live { 0 } else { self.tests.len() };
+        body = body.when(count > 0, |d| d.child(section_head(format!("Tests ({count})"))).children(test_rows));
         // Output and the debug console.
         if let Some(s) = s {
             let out_start = s.output.len().saturating_sub(300);
