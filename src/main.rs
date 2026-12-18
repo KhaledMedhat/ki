@@ -50,7 +50,7 @@ use gpui::{AnimationExt,
     AnyElement, AnyView, App, AssetSource, Bounds, ClipboardItem, Context, CursorStyle, Div,
     ElementId, ExternalPaths, ElementInputHandler, EntityInputHandler, FocusHandle, Font, FontWeight,
     HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
-    Pixels, Point, PromptLevel, ScrollEvent, ScrollHandle, ScrollStrategy, ShapedLine,
+    Pixels, Point, ScrollEvent, ScrollHandle, ScrollStrategy, ShapedLine,
     SharedString, Stateful, StyledText, Svg, Task, TextLayout, TextRun, TitlebarOptions, UTF16Selection,
     UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, anchored,
     canvas, deferred, div, font, img, point, prelude::*, px, size, svg, uniform_list,
@@ -1064,6 +1064,17 @@ enum GitAct {
     History,
 }
 
+/// A question KI asks in its own dialog: what each answer does is `then(index)`;
+/// the last button is the way out (Esc), the first the default (Enter).
+struct Confirm {
+    title: String,
+    detail: Option<String>,
+    buttons: Vec<&'static str>,
+    /// The first button loses work (Discard): drawn in the delete colour.
+    danger: bool,
+    then: Option<Box<dyn FnOnce(&mut Ki, usize, &mut Window, &mut Context<Ki>)>>,
+}
+
 const ENCODINGS: [&str; 5] = ["UTF-8", "UTF-8 BOM", "UTF-16 LE", "UTF-16 BE", "Latin-1"];
 
 /// What a GitHub row's menu does, to `Ki::gh_target`.
@@ -1460,6 +1471,7 @@ struct Ki {
     logo: Logo,
     /// An open right-click menu (editor, tab, open editors) and where.
     ctx_menu: Option<(Vec<MenuItem>, Point<Pixels>)>,
+    confirm: Option<Confirm>,
     /// Where the focused pane's minimap was painted.
     mini_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// A newer release (tag, download URL), once the check finds one.
@@ -2201,6 +2213,7 @@ impl Ki {
             git,
             commit_msg: String::new(),
             git_sel: vec![],
+            confirm: None,
             git_anchor: None,
             history_file: None,
             blame: None,
@@ -3777,28 +3790,105 @@ impl Ki {
             [i] => format!("Save changes to {}?", self.tabs[*i].title),
             v => format!("Save changes to {} files?", v.len()),
         };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &msg,
-            Some("Your changes are lost if you don't save them."),
-            &["Save", "Don't save", "Cancel"],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(answer) = answer.await else { return };
-            let _ = this.update_in(cx, |this, window, cx| {
-                let go = match answer {
-                    0 => dirty.iter().all(|&i| this.save_tab(i)),
-                    1 => true,
-                    _ => false,
-                };
-                if go {
-                    then(this, window, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        let _ = window;
+        self.ask(msg, Some("Your changes are lost if you don't save them."), vec!["Save", "Don't save", "Cancel"], false, cx, move |this, answer, window, cx| {
+            let go = match answer {
+                0 => dirty.iter().all(|&i| this.save_tab(i)),
+                1 => true,
+                _ => false,
+            };
+            if go {
+                then(this, window, cx);
+            }
+        });
+    }
+
+    fn ask(
+        &mut self,
+        title: String,
+        detail: Option<&str>,
+        buttons: Vec<&'static str>,
+        danger: bool,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Ki, usize, &mut Window, &mut Context<Ki>) + 'static,
+    ) {
+        self.ctx_menu = None;
+        self.confirm = Some(Confirm { title, detail: detail.map(str::to_string), buttons, danger, then: Some(Box::new(then)) });
+        cx.notify();
+    }
+
+    fn answer(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = self.confirm.take().and_then(|mut c| c.then.take()) {
+            f(self, i, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The open question over a dimmed window; buttons right-aligned, the way out first.
+    fn confirm_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let c = self.confirm.as_ref()?;
+        let last = c.buttons.len() - 1;
+        let buttons = c.buttons.iter().enumerate().rev().map(|(i, &label)| {
+            let main = i == 0;
+            let colour = if c.danger { GIT_DELETED } else { FOCUS };
+            div()
+                .id(("confirm-btn", i))
+                .h(u(32.))
+                .px(u(14.))
+                .flex()
+                .items_center()
+                .rounded(u(R_ROW))
+                .cursor_pointer()
+                .text_size(u(SMALL_SIZE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .border_1()
+                .map(|d| {
+                    if main {
+                        d.bg(rgba(colour)).border_color(rgba(colour)).text_color(rgba(ON_ACCENT)).hover(|s| s.opacity(0.88))
+                    } else {
+                        d.bg(rgba(RAISED)).border_color(rgba(LINE_STRONG)).text_color(rgba(TEXT)).hover(|s| s.bg(rgba(SELECT)))
+                    }
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.answer(i, window, cx)))
+        });
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("confirm-scrim")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(rgba(SCRIM))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.answer(last, window, cx))),
+                )
+                .child(
+                    div()
+                        .id("confirm")
+                        .occlude()
+                        .w(u(420.))
+                        .p(u(20.))
+                        .flex()
+                        .flex_col()
+                        .gap(u(8.))
+                        .rounded(u(14.))
+                        .bg(rgba(OVERLAY))
+                        .border_1()
+                        .border_color(rgba(LINE_STRONG))
+                        .shadow_lg()
+                        .font_family(UI_FONT)
+                        .child(div().text_size(u(UI_SIZE)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TEXT_STRONG)).child(c.title.clone()))
+                        .children(c.detail.clone().map(|t| div().text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_2)).child(t)))
+                        .child(div().pt(u(12.)).flex().justify_end().gap(u(8.)).children(buttons)),
+                )
+                .into_any_element(),
+        )
     }
 
     fn request_close(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -4521,13 +4611,13 @@ impl Ki {
             return; // nothing, or the list is references, not a search
         }
         let msg = format!("Replace {n} match{} in {} file{} with \"{}\"?", if n == 1 { "" } else { "es" }, files.len(), if files.len() == 1 { "" } else { "s" }, self.search_with);
-        let answer = window.prompt(PromptLevel::Warning, &msg, None, &["Replace", "Cancel"], cx);
+        let _ = window;
         let (with, expand) = (self.search_with.clone(), self.search_regex);
-        cx.spawn_in(window, async move |this, cx| {
-            if answer.await != Ok(0) {
+        self.ask(msg, Some("Files open with unsaved changes are changed in their tab."), vec!["Replace", "Cancel"], false, cx, move |this, answer, _, _| {
+            if answer != 0 {
                 return;
             }
-            let _ = this.update(cx, |this, cx| {
+            {
                 let mut done = 0;
                 for rel in &files {
                     let path = this.root.join(rel);
@@ -4543,10 +4633,8 @@ impl Ki {
                 }
                 this.status = Some(format!("Replaced {done} match{}", if done == 1 { "" } else { "es" }).into());
                 this.search_due = true;
-                cx.notify();
-            });
-        })
-        .detach();
+            }
+        });
     }
 
     /// Searches the project for what is in the search box, once typing rests.
@@ -6845,7 +6933,7 @@ impl Ki {
     }
 
     /// A Source control menu row or button: `i` is the change it is about.
-    fn git_act(&mut self, a: GitAct, i: u16, window: &mut Window, cx: &mut Context<Self>) {
+    fn git_act(&mut self, a: GitAct, i: u16, _window: &mut Window, cx: &mut Context<Self>) {
         let c = self.git.changes.get(i as usize).cloned();
         let ok = |r: Result<String, String>| r.map(drop);
         // Stage, unstage and discard take every picked row when this one is among them.
@@ -6897,19 +6985,13 @@ impl Ki {
                 };
                 let new = list.iter().any(|c| c.unstaged == Some('U'));
                 let detail = if new { "Changes are lost; new files go to the bin." } else { "These changes are lost." };
-                let answer = window.prompt(PromptLevel::Warning, &msg, Some(detail), &["Discard", "Cancel"], cx);
-                cx.spawn_in(window, async move |this, cx| {
-                    if answer.await != Ok(0) {
-                        return;
-                    }
-                    let _ = this.update(cx, |this, cx| {
+                self.ask(msg, Some(detail), vec!["Discard", "Cancel"], true, cx, move |this, answer, _, _| {
+                    if answer == 0 {
                         let r = list.iter().try_for_each(|c| git::discard(&this.root, c));
                         this.git_sel.clear();
                         this.git_do(r);
-                        cx.notify();
-                    });
-                })
-                .detach();
+                    }
+                });
             }
             GitAct::Pull => self.git_bg(&["pull"], "Pulling…", "Pulled", false, cx),
             GitAct::Fetch => self.git_bg(&["fetch", "--prune"], "Fetching…", "Fetched", false, cx),
@@ -7015,6 +7097,17 @@ impl Ki {
             return;
         }
         self.hide_hover();
+        if let Some(c) = &self.confirm {
+            // A question is open: Enter takes the first answer, Esc the last; nothing else gets through.
+            let last = c.buttons.len() - 1;
+            match ev.keystroke.key.as_str() {
+                "enter" => self.answer(0, window, cx),
+                "escape" => self.answer(last, window, cx),
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
         let handled = if self.shortcuts.recording && self.on_shortcuts_tab() {
             self.record_key(ev);
             true
@@ -12306,6 +12399,7 @@ impl Ki {
                                     }
                                 });
                                 let conflict_start = last && conflicts.iter().any(|c| c.0 == ix);
+                                let conflict_end = last && conflicts.iter().any(|c| c.3 == ix);
                                 let band =
                                     |(s, e): (Pixels, Pixels)| div().absolute().left(s).w(e - s);
                                 let text = div()
@@ -12365,8 +12459,12 @@ impl Ki {
                                         StyledText::new(l.display.clone())
                                             .with_highlights(l.highlights.clone()),
                                     )
+                                    .when(conflict_end, |d| {
+                                        d.child(div().ml(u(16.)).font_family(UI_FONT).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)).child("Incoming change"))
+                                    })
                                     .when(conflict_start, |d| {
-                                        d.child(div().ml(u(16.)).flex().gap(u(12.)).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_2)).children(
+                                        d.child(div().ml(u(16.)).font_family(UI_FONT).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)).child("Current change"))
+                                            .child(div().ml(u(16.)).flex().gap(u(12.)).font_family(UI_FONT).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_2)).children(
                                             [("Accept current", 0u8), ("Accept incoming", 1), ("Accept both", 2)].map(|(label, keep)| {
                                                 div()
                                                     .id(ElementId::NamedInteger("conflict".into(), ix as u64 * 4 + keep as u64))
@@ -14692,6 +14790,7 @@ impl Render for Ki {
             })
             .children(self.notice.as_ref().map(|n| self.notice_card(n, cx)))
             .children(self.popover_layer(cx))
+            .children(self.confirm_layer(cx))
     }
 }
 
