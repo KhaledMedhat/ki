@@ -74,9 +74,12 @@ jobs:
     needs: [windows, macos, linux]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with: { path: dist, merge-multiple: true }
+      # The notes are written for users (notes/<tag>.md: Added, Improved, Fixed), not
+      # generated from pull requests, so no names or links reach the app's What's new.
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
-          generate_release_notes: true
+          body_path: notes/${{ github.ref_name }}.md

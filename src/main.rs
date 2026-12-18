@@ -4530,7 +4530,7 @@ impl Ki {
                 }
             }
             Cmd::About => {
-                self.status = Some(format!("KI {} · a Rust code editor · github.com/KhaledMedhat/ki", env!("CARGO_PKG_VERSION")).into())
+                self.status = Some(format!("KI {} · a Rust code editor", env!("CARGO_PKG_VERSION")).into())
             }
         }
         if matches!(cmd, Cmd::Cut | Cmd::Paste | Cmd::Undo | Cmd::Redo) {

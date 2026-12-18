@@ -67,12 +67,45 @@ pub fn notes() -> Result<std::path::PathBuf, String> {
     let v = env!("CARGO_PKG_VERSION");
     let text = crate::servers::fetch_text(&format!("https://api.github.com/repos/{REPO}/releases/tags/v{v}"))?;
     let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let body = json["body"].as_str().filter(|b| !b.trim().is_empty()).unwrap_or("No notes for this release.");
+    let body = clean_notes(json["body"].as_str().unwrap_or_default());
+    let body = if body.trim().is_empty() { "Fixes and improvements.".to_string() } else { body };
     let dir = crate::settings::config_dir().join("whats-new");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let f = dir.join(format!("What's new in KI {v}.md"));
     std::fs::write(&f, format!("# What's new in KI {v}\n\n{}\n", body.replace("\r\n", "\n"))).map_err(|e| e.to_string())?;
     Ok(f)
+}
+
+/// Release notes as the app shows them: what changed only. GitHub's generated parts
+/// (who did it, pull request links, new contributors, the changelog link) are left out.
+fn clean_notes(body: &str) -> String {
+    let mut out = vec![];
+    let mut skip = false;
+    for line in body.lines() {
+        let l = line.trim();
+        if l.starts_with('#') {
+            let h = l.trim_start_matches('#').trim().to_lowercase();
+            skip = h.contains("contributor");
+            if h == "what's changed" || skip {
+                continue;
+            }
+        }
+        if skip || l.starts_with("**Full Changelog**") || l.contains("made their first contribution") {
+            continue;
+        }
+        // "- Fix X by @someone in https://…/pull/1" -> "- Fix X"
+        let mut t = line.to_string();
+        if let Some(i) = t.find(" by @") {
+            t.truncate(i);
+        }
+        let t: Vec<&str> = t.split(' ').filter(|w| !w.starts_with("http://") && !w.starts_with("https://") && !w.starts_with('@')).collect();
+        let t = t.join(" ").trim_end().to_string();
+        if t.trim().is_empty() && out.last().is_none_or(|p: &String| p.is_empty()) {
+            continue;
+        }
+        out.push(t);
+    }
+    out.join("\n").trim().to_string()
 }
 
 /// Removes what the last update left behind.
@@ -85,6 +118,13 @@ pub fn cleanup() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_keep_only_the_changes() {
+        let body = "## What's Changed\n* macOS: draw text by @pavly-remon in https://github.com/x/ki/pull/1\n\n## New Contributors\n* @pavly-remon made their first contribution in https://github.com/x/ki/pull/1\n\n**Full Changelog**: https://github.com/x/ki/compare/a...b";
+        assert_eq!(clean_notes(body), "* macOS: draw text");
+        assert_eq!(clean_notes("### Added\n- Copilot\n### Fixed\n- Crash"), "### Added\n- Copilot\n### Fixed\n- Crash");
+    }
 
     #[test]
     fn versions_compare_by_number() {
