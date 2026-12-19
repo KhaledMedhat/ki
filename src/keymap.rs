@@ -35,6 +35,7 @@ pub enum Cmd {
     AddFolder,
     Terminal,
     NewTerminal,
+    SplitTerminal,
     Find,
     Replace,
     FindNext,
@@ -194,6 +195,7 @@ pub const COMMANDS: &[(Cmd, &str, &str, &[&str], &str)] = &[
     (Cmd::Problems, "problems", "Problems", &["ctrl-shift-m"], "List the errors and warnings of the project"),
     (Cmd::Complete, "complete", "Suggest completions", &["ctrl-space"], "List names that can finish the word at the cursor"),
     (Cmd::Rename, "rename", "Rename symbol", &["f2"], "Rename the name under the cursor everywhere it is used"),
+    (Cmd::SplitTerminal, "split_terminal", "Split terminal", &["ctrl-shift-5"], "Show two terminals side by side; click one to type in it"),
     (Cmd::NewTerminal, "new_terminal", "New terminal tab", &["ctrl-shift-`"], "Open another shell in a new tab of the terminal panel"),
     (Cmd::NextTab, "next_tab", "Next tab", &["ctrl-tab"], "Show the tab to the right in this pane"),
     (Cmd::PrevTab, "previous_tab", "Previous tab", &["ctrl-shift-tab"], "Show the tab to the left in this pane"),
@@ -263,10 +265,23 @@ impl Default for Keymap {
         Self {
             keys: COMMANDS
                 .iter()
-                .map(|c| c.3.iter().map(|k| k.to_string()).collect())
+                .map(|c| c.3.iter().map(|k| canon(k)).collect())
                 .collect(),
         }
     }
+}
+
+/// A binding with each press's modifiers in the order a key press is written in
+/// (`stroke`): "shift-alt-f" becomes "alt-shift-f", so it matches when pressed.
+pub fn canon(keys: &str) -> String {
+    keys.split_whitespace()
+        .map(|press| {
+            let (mut mods, key) = split(press);
+            mods.sort_by_key(|m| MODS.iter().position(|(p, _)| p == m));
+            mods.concat() + key
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// True when one binding would shadow the other: equal, or one is the
@@ -307,11 +322,7 @@ impl Keymap {
             if !std::mem::replace(&mut seen[i], true) {
                 m.keys[i].clear();
             }
-            let keys = keys
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase();
+            let keys = canon(&keys.to_lowercase());
             if !keys.is_empty() {
                 m.keys[i].push(keys);
             }
@@ -350,13 +361,14 @@ impl Keymap {
     pub fn is_default(&self, cmd: Cmd) -> bool {
         self.get(cmd)
             .iter()
-            .map(String::as_str)
-            .eq(COMMANDS[Self::ix(cmd)].3.iter().copied())
+            .cloned()
+            .eq(COMMANDS[Self::ix(cmd)].3.iter().map(|k| canon(k)))
     }
 
     /// Adds `keys` to `cmd`, taking them from any command they clash with.
     /// Returns the other commands that lost a binding.
     pub fn add(&mut self, cmd: Cmd, keys: &str) -> Vec<Cmd> {
+        let keys = &canon(keys);
         let mut lost = vec![];
         for (i, list) in self.keys.iter_mut().enumerate() {
             let before = list.len();
@@ -370,7 +382,8 @@ impl Keymap {
     }
 
     pub fn remove(&mut self, cmd: Cmd, keys: &str) {
-        self.keys[Self::ix(cmd)].retain(|k| k != keys);
+        let keys = canon(keys);
+        self.keys[Self::ix(cmd)].retain(|k| *k != keys);
     }
 
     pub fn reset(&mut self, cmd: Cmd) -> Vec<Cmd> {
@@ -479,6 +492,17 @@ pub fn pretty(binding: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcuts_match_however_modifiers_are_written() {
+        assert_eq!(canon("shift-alt-f"), "alt-shift-f");
+        assert_eq!(canon("shift-ctrl-k  ctrl-s"), "ctrl-shift-k ctrl-s");
+        let m = Keymap::default();
+        assert_eq!(m.lookup("alt-shift-f"), Some(Cmd::Format));
+        assert_eq!(m.lookup("alt-shift-up"), Some(Cmd::CopyLineUp));
+        assert!(Keymap::parse("format = shift-alt-g").lookup("alt-shift-g") == Some(Cmd::Format));
+        assert!(m.is_default(Cmd::Format));
+    }
 
     #[test]
     fn file_round_trips_and_overrides_defaults() {

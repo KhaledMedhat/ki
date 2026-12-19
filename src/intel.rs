@@ -142,6 +142,8 @@ pub struct Intel {
     pub(crate) diags: HashMap<String, (PathBuf, [Vec<lsp::Diag>; 3])>,
     /// Where the mouse rests, since when, and whether hover was asked for.
     hover_at: Option<(Pos, Instant, bool)>,
+    /// The tab the mouse is over when it is not the active one (the other split pane).
+    pub(crate) hover_tab: Option<usize>,
     hover: Option<Hover>,
     /// The mouse is on the card (it stays while there, so it can be scrolled).
     hover_inside: bool,
@@ -528,7 +530,7 @@ impl Ki {
         more: Value,
     ) -> Option<(&'static str, u64)> {
         self.lsp_sync();
-        let t = self.active_tab()?;
+        let t = if matches!(w, Wait::Hover(_)) { self.hover_doc()? } else { self.active_tab()? };
         let (path, b) = (t.path()?.to_path_buf(), t.buf()?);
         let mut params = json!({
             "textDocument": { "uri": lsp::uri(&path) },
@@ -1058,15 +1060,21 @@ impl Ki {
         }
     }
 
+    /// The tab hover is about: the one under the mouse, the active one by default.
+    pub(crate) fn hover_doc(&self) -> Option<&Tab> {
+        self.intel.hover_tab.and_then(|i| self.tabs.get(i)).or_else(|| self.active_tab())
+    }
+
     fn request_hover(&mut self, p: Pos) -> bool {
-        let Some(path) = self.active_tab().and_then(Tab::path).map(Path::to_path_buf) else {
+        let Some(path) = self.hover_doc().and_then(Tab::path).map(Path::to_path_buf) else {
             return false;
         };
         let diags = self.diags_at(&path, p);
         let server = self
             .lsp_at(Wait::Hover(p), "textDocument/hover", p, json!({}))
             .is_some();
-        let ext = self.ext_hover(p);
+        // ponytail: extensions answer for the active document only.
+        let ext = self.intel.hover_tab.is_none() && self.ext_hover(p);
         // No server (plain text): problems from extensions still get a hover.
         if !server && !ext && diags.is_empty() {
             return false;
@@ -1086,7 +1094,7 @@ impl Ki {
 
     fn diags_at(&self, path: &Path, p: Pos) -> Vec<(u8, Rich)> {
         let Some(line) = self
-            .active_tab()
+            .hover_doc()
             .and_then(Tab::buf)
             .and_then(|b| b.lines.get(p.row))
         else {
@@ -1103,18 +1111,28 @@ impl Ki {
             .collect()
     }
 
-    /// The mouse moved over code row `row`. True if a card went away.
-    pub(crate) fn hover_move(&mut self, row: usize, x: Pixels, window: &Window) -> bool {
-        let has_diags = self
-            .active_tab()
-            .and_then(Tab::path)
+    /// The mouse moved over code row `row` of tab `ti`. True if a card went away.
+    pub(crate) fn hover_move(&mut self, ti: usize, row: usize, x: Pixels, window: &Window) -> bool {
+        let other = (self.active != Some(ti)).then_some(ti);
+        let mut gone = false;
+        if self.intel.hover_tab != other {
+            gone = self.intel.hover.is_some();
+            self.hide_hover();
+            self.intel.hover_tab = other;
+        }
+        let path = self.tabs.get(ti).and_then(Tab::path);
+        let has_diags = path
             .and_then(|p| self.intel.diags.get(&key(p)))
             .is_some_and(|e| e.1.iter().any(|d| !d.is_empty()));
-        let served = self.active_served() || has_diags || self.ext_serves(Feature::Hover);
+        let running = path
+            .and_then(server_name)
+            .and_then(|n| self.intel.servers.get(n))
+            .is_some_and(|s| matches!(s, State::On(_)));
+        let served = running || has_diags || (other.is_none() && self.ext_serves(Feature::Hover));
         if !served || !self.settings.on(settings::Key::Hover) {
-            return false;
+            return gone;
         }
-        let p = self.code_over(row, x, window);
+        let p = self.code_over_in(ti, row, x, window);
         if let (Some(p), Some((h, ..))) = (p, self.intel.hover_at)
             && self.same_word(h, p)
         {
@@ -1126,7 +1144,7 @@ impl Ki {
             self.intel.hover_leave = Some(Instant::now());
         }
         self.intel.hover_at = p.map(|p| (p, Instant::now(), false));
-        false
+        gone
     }
 
     /// Both positions inside one identifier (or the very same spot).
@@ -1135,7 +1153,7 @@ impl Ki {
             return true;
         }
         let Some(l) = self
-            .active_tab()
+            .hover_doc()
             .and_then(Tab::buf)
             .and_then(|t| t.lines.get(a.row))
         else {
@@ -2081,7 +2099,7 @@ impl Ki {
             }
             piece(&r.text, runs, &r.links)
         };
-        let file_lang = self.active_tab().and_then(Tab::path).and_then(syntax::for_path);
+        let file_lang = self.hover_doc().and_then(Tab::path).and_then(syntax::for_path);
         let card = div()
             .id("hover")
             .occlude()
@@ -2415,3 +2433,4 @@ fn selected_text_is_marked_and_names_found() {
     assert_eq!(word_cols("<Button a/>", 7), (1, 7));
     assert_eq!(word_cols("a + b", 3), (3, 3));
 }
+

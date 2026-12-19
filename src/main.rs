@@ -1411,7 +1411,7 @@ const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("View", &[Some(Cmd::Palette), None, Some(Cmd::ToggleSidebar), Some(Cmd::ToggleAgent), None, Some(Cmd::SplitEditor), Some(Cmd::SingleEditor), None, Some(Cmd::ShowFiles), Some(Cmd::ShowSearch), Some(Cmd::ShowGit), Some(Cmd::ShowDebug), Some(Cmd::ShowExtensions), Some(Cmd::Browser), None, Some(Cmd::Problems), Some(Cmd::Terminal), None, Some(Cmd::ToggleWordWrap), None, Some(Cmd::ZoomIn), Some(Cmd::ZoomOut), Some(Cmd::ZoomReset)]),
     ("Go", &[Some(Cmd::QuickOpen), None, Some(Cmd::GoToSymbol), Some(Cmd::ProjectSymbol), None, Some(Cmd::GoToDefinition), Some(Cmd::GoToTypeDefinition), Some(Cmd::GoToImplementation), Some(Cmd::FindReferences), Some(Cmd::ShowCallers), None, Some(Cmd::GoToLine), None, Some(Cmd::NextProblem), Some(Cmd::PrevProblem), Some(Cmd::QuickFix), None, Some(Cmd::Complete), Some(Cmd::SignatureHelp), None, Some(Cmd::SwitchBranch)]),
     ("Run", &[Some(Cmd::StartDebug), Some(Cmd::CargoRun), Some(Cmd::StopDebug), None, Some(Cmd::StepOver), Some(Cmd::StepInto), Some(Cmd::StepOut), Some(Cmd::PauseDebug), None, Some(Cmd::ToggleBreakpoint), None, Some(Cmd::RunTest)]),
-    ("Terminal", &[Some(Cmd::NewTerminal), Some(Cmd::Terminal), None, Some(Cmd::NextTerminal), Some(Cmd::PrevTerminal), Some(Cmd::CloseTerminal), None, Some(Cmd::CargoRun), Some(Cmd::ExternalTerminal)]),
+    ("Terminal", &[Some(Cmd::NewTerminal), Some(Cmd::SplitTerminal), Some(Cmd::Terminal), None, Some(Cmd::NextTerminal), Some(Cmd::PrevTerminal), Some(Cmd::CloseTerminal), None, Some(Cmd::CargoRun), Some(Cmd::ExternalTerminal)]),
     ("Help", &[Some(Cmd::Palette), Some(Cmd::Shortcuts), Some(Cmd::Settings), None, Some(Cmd::CheckUpdates), None, Some(Cmd::About)]),
 ];
 
@@ -1495,6 +1495,8 @@ struct Ki {
     focus_at: usize,
     /// Eased wheel scrolls under way: (list, its handle, where it is going).
     smooth: Vec<(SharedString, ScrollHandle, Pixels)>,
+    /// A scrollbar being dragged: the list it moves.
+    bar_drag: Option<ScrollHandle>,
     scrolls: RefCell<HashMap<&'static str, ScrollHandle>>,
     /// The tab the tabs row last scrolled into view.
     tabs_seen: Cell<Option<usize>>,
@@ -1624,6 +1626,8 @@ struct Ki {
     /// Source control rows picked with Ctrl/Shift+click: (0 staged, 1 changed, 2 conflict; path).
     git_sel: Vec<(u8, String)>,
     git_anchor: Option<(u8, usize)>,
+    /// The Source control list has the keyboard (after a click on a row).
+    git_focus: bool,
     /// History shows only this file's commits.
     history_file: Option<String>,
     /// Who last changed the caret line: ((file, row, edits), text once git answered).
@@ -1707,6 +1711,8 @@ struct Ki {
     /// Every terminal tab. The showing one (`term_ix`) is an empty slot: its state
     /// lives in the `shell` and `term_*` fields above.
     term_tabs: Vec<TermTab>,
+    /// Two terminals side by side: the one typed in, and the one before it.
+    term_split: bool,
     term_ix: usize,
     /// The loop that takes in shell output is running.
     term_loop: bool,
@@ -2226,6 +2232,7 @@ impl Ki {
             panes: vec![],
             focus_at: 0,
             smooth: vec![],
+            bar_drag: None,
             scrolls: RefCell::default(),
             tabs_seen: Cell::new(None),
             tree_scroll: UniformListScrollHandle::new(),
@@ -2307,6 +2314,7 @@ impl Ki {
             git_sel: vec![],
             confirm: None,
             git_anchor: None,
+            git_focus: false,
             history_file: None,
             blame: None,
             blame_task: None,
@@ -2351,6 +2359,7 @@ impl Ki {
             term_cw: px(8.),
             term_pick: None,
             term_tabs: vec![TermTab::default()],
+            term_split: false,
             term_ix: 0,
             term_loop: false,
             term_drag: None,
@@ -4247,6 +4256,18 @@ impl Ki {
                 }
             }
             Cmd::CloseTerminal => self.term_close(self.term_ix, cx),
+            Cmd::SplitTerminal => {
+                if self.term_split {
+                    self.term_split = false;
+                } else {
+                    if self.term_tabs.len() < 2 {
+                        self.term_new(cx);
+                    }
+                    self.term_split = true;
+                    self.show_term = true;
+                    self.term_focus = true;
+                }
+            }
             Cmd::ExternalTerminal => open_terminal(&self.root, None),
             Cmd::CargoRun => self.term_run("cargo run", cx),
             Cmd::Reveal => {
@@ -5183,6 +5204,64 @@ impl Ki {
         self.hist_ix = t.hist_ix;
         self.term_scroll = t.scroll;
         self.term_pick = t.pick;
+    }
+
+    /// The terminal shown beside the one typed in, when split.
+    fn term_partner(&self) -> Option<usize> {
+        let n = self.term_tabs.len();
+        (self.term_split && n >= 2).then(|| (self.term_ix + n - 1) % n)
+    }
+
+    /// The other terminal of a split: its last lines, live; a click types in it.
+    fn term_peek(&self, k: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let rows: Vec<AnyElement> = self.term_tabs.get(k).and_then(|t| t.shell.as_ref()).map_or(vec![], |sh| {
+            let n = sh.screen.rows();
+            // Up to the last line with something on it.
+            let end = (n.saturating_sub(200)..n).rev().find(|&r| !sh.screen.row(r).0.trim().is_empty()).map_or(0, |r| r + 1);
+            let fit = ((self.term_h - 90.) / term_line()).max(1.) as usize;
+            (end.saturating_sub(fit)..end)
+                .map(|abs| {
+                    let (text, runs) = sh.screen.row(abs);
+                    let runs: Vec<TextRun> = runs
+                        .into_iter()
+                        .map(|(r, fg, bg, bold)| TextRun {
+                            len: r.len(),
+                            font: Font { weight: if bold { FontWeight::BOLD } else { FontWeight::NORMAL }, ..font(term_font()) },
+                            color: rgba(fg).into(),
+                            background_color: bg.map(|b| rgba(b).into()),
+                            underline: None,
+                            strikethrough: None,
+                        })
+                        .collect();
+                    div().h(u(term_line())).flex().items_center().whitespace_nowrap().child(StyledText::new(text).with_runs(runs)).into_any_element()
+                })
+                .collect()
+        });
+        div()
+            .id("term-peek")
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .pt(u(4.))
+            .px(u(12.))
+            .flex()
+            .flex_col()
+            .justify_end()
+            .border_l_1()
+            .border_color(rgba(LINE))
+            .font_family(term_font())
+            .text_size(u(term_size()))
+            .cursor_pointer()
+            .children(rows)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.term_switch(k);
+                    this.term_focus = true;
+                    cx.notify();
+                }),
+            )
     }
 
     fn term_switch(&mut self, i: usize) {
@@ -6413,7 +6492,8 @@ impl Ki {
                         )
                         .into_any_element()
                 };
-                (list.into_any_element(), footer)
+                let bar = self.scrollbar("term-bar", self.term_scroll.0.borrow().base_handle.clone(), cx);
+                (div().relative().size_full().child(list).child(bar).into_any_element(), footer)
             }
         };
         div()
@@ -6474,6 +6554,15 @@ impl Ki {
                     .child(self.term_tab_strip(cx))
                     .children(self.hint(Cmd::Terminal))
                     .child(
+                        icon_button("term-split", "split")
+                            .when(self.term_split, |d| d.bg(rgba(SELECT)))
+                            .tooltip(tip(if self.term_split { "One terminal" } else { "Split terminal" }, self.keys(Cmd::SplitTerminal)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.run(Cmd::SplitTerminal, window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         div()
                             .id("term-clear")
                             .h(u(26.))
@@ -6504,10 +6593,12 @@ impl Ki {
                     ),
             )
             .child(
+                div().flex().flex_1().min_h_0().child(
                 div()
                     .id("term-body")
                     .relative()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .pt(u(4.))
                     .cursor(CursorStyle::IBeam)
@@ -6541,6 +6632,8 @@ impl Ki {
                         .absolute()
                         .inset_0(),
                     ),
+                )
+                .children(self.term_partner().map(|k| self.term_peek(k, cx))),
             )
             .child(
                 div()
@@ -7410,6 +7503,90 @@ impl Ki {
     }
 
     /// A Source control menu row or button: `i` is the change it is about.
+    /// The Source control rows in the order shown: (kind, path), kind 2 merge conflict,
+    /// 0 staged, 1 changed.
+    fn git_rows(&self) -> Vec<(u8, String)> {
+        [2u8, 0, 1]
+            .into_iter()
+            .flat_map(|k| {
+                self.git
+                    .changes
+                    .iter()
+                    .filter(move |c| match k {
+                        2 => c.conflict(),
+                        0 => c.staged.is_some() && !c.conflict(),
+                        _ => c.unstaged.is_some() && !c.conflict(),
+                    })
+                    .map(move |c| (k, c.path.clone()))
+            })
+            .collect()
+    }
+
+    /// Keys in the Source control list: Up and Down move (Shift adds), Space stages or
+    /// unstages, Enter opens the file, Delete discards, Esc leaves.
+    fn git_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let ks = &ev.keystroke;
+        let m = &ks.modifiers;
+        if m.control || m.alt || m.platform {
+            return false;
+        }
+        let rows = self.git_rows();
+        let cur = self.git_sel.last().and_then(|k| rows.iter().position(|r| r == k));
+        let ix = |this: &Self| this.git_sel.last().and_then(|k| this.git.changes.iter().position(|c| c.path == k.1)).map(|i| i as u16);
+        match ks.key.as_str() {
+            "up" | "down" if !rows.is_empty() => {
+                let i = match (cur, ks.key.as_str()) {
+                    (None, _) => 0,
+                    (Some(i), "up") => i.saturating_sub(1),
+                    (Some(i), _) => (i + 1).min(rows.len() - 1),
+                };
+                let key = rows[i].clone();
+                let at = rows.iter().filter(|r| r.0 == key.0).position(|r| *r == key).unwrap_or(0);
+                if m.shift {
+                    self.git_sel.retain(|k| *k != key);
+                    self.git_sel.push(key);
+                } else {
+                    self.git_sel = vec![key.clone()];
+                    self.git_anchor = Some((key.0, at));
+                    if key.0 == 2 {
+                        self.open(self.root.join(&key.1));
+                    } else {
+                        self.open_diff(&key.1);
+                    }
+                }
+            }
+            "space" => {
+                let (Some(k), Some(i)) = (self.git_sel.last().cloned(), ix(self)) else { return true };
+                let at = cur.unwrap_or(0);
+                self.git_act(if k.0 == 0 { GitAct::Unstage } else { GitAct::Stage }, i, window, cx);
+                // The keyboard stays on the list, on the row now in that place.
+                let rows = self.git_rows();
+                self.git_sel = rows.get(at.min(rows.len().saturating_sub(1))).cloned().into_iter().collect();
+            }
+            "enter" => {
+                if let Some(i) = ix(self) {
+                    self.git_act(GitAct::OpenFile, i, window, cx);
+                }
+            }
+            "delete" => {
+                if let (Some(k), Some(i)) = (self.git_sel.last().cloned(), ix(self))
+                    && k.0 == 1
+                {
+                    self.git_act(GitAct::Discard, i, window, cx);
+                }
+            }
+            "escape" => {
+                self.git_sel.clear();
+                self.git_focus = false;
+            }
+            _ => {
+                self.git_focus = false;
+                return false;
+            }
+        }
+        true
+    }
+
     fn git_act(&mut self, a: GitAct, i: u16, _window: &mut Window, cx: &mut Context<Self>) {
         let c = self.git.changes.get(i as usize).cloned();
         let ok = |r: Result<String, String>| r.map(drop);
@@ -7601,6 +7778,8 @@ impl Ki {
         {
             h
         } else if self.popover == Popover::None && self.field.is_none() && self.tree_focus && self.tree_key(ev, cx) {
+            true
+        } else if self.popover == Popover::None && self.field.is_none() && self.git_focus && self.panel == Panel::Git && self.git_key(ev, window, cx) {
             true
         } else if let Some(s) = keymap::stroke(&ev.keystroke)
             && self.keymap_key(s, window, cx)
@@ -7996,10 +8175,20 @@ impl Ki {
 
     /// Like `code_pos`, but None in the gutter and past the end of the line.
     fn code_over(&self, row: usize, x: Pixels, window: &Window) -> Option<Pos> {
-        let t = self.active_tab()?;
-        let in_line = x - self.code_bounds.get().origin.x - self.gutter_w() + t.hscroll;
-        let end = caret(window, t.buf()?.lines.get(row)?).width();
-        (in_line >= px(0.) && in_line <= end).then(|| self.code_pos(row, x, window))?
+        self.code_over_in(self.active?, row, x, window)
+    }
+
+    /// `code_over` for tab `ti`, in whichever pane shows it.
+    fn code_over_in(&self, ti: usize, row: usize, x: Pixels, window: &Window) -> Option<Pos> {
+        let t = self.tabs.get(ti)?;
+        let origin = match self.other_pane(ti) {
+            Some(k) if self.active != Some(ti) => self.panes[k].bounds.get().origin.x,
+            _ => self.code_bounds.get().origin.x,
+        };
+        let l = t.buf()?.lines.get(row)?;
+        let in_line = x - origin - self.gutter_w() + t.hscroll;
+        let shaped = caret(window, l);
+        (in_line >= px(0.) && in_line <= shaped.width()).then(|| Pos::new(row, l.col_at_dbyte(shaped.index_at(in_line))))
     }
 
     /// Right click: the caret goes there, so the menu acts on what was clicked. A selection
@@ -8223,8 +8412,10 @@ impl Ki {
         self.scrolls.borrow_mut().entry(key).or_insert_with(ScrollHandle::new).clone()
     }
 
-    /// `list` (scrolled through `handle`) with mouse-wheel steps eased instead of jumping.
+    /// `list` (scrolled through `handle`) with mouse-wheel steps eased instead of jumping,
+    /// and a scrollbar.
     fn smooth(&self, key: &'static str, handle: ScrollHandle, list: impl IntoElement, cx: &mut Context<Self>) -> Div {
+        let bar = self.scrollbar(SharedString::from(format!("bar-{key}")), handle.clone(), cx);
         div().relative().flex_1().min_h_0().min_w_0().flex().flex_col().child(list).child(
             div()
                 .id(SharedString::from(format!("smooth-{key}")))
@@ -8236,7 +8427,60 @@ impl Ki {
                         cx.notify();
                     }
                 })),
-        )
+        ).child(bar)
+    }
+
+    /// A thin scrollbar over the right edge of the list `handle` scrolls, drawn as it
+    /// paints so it follows every scroll; only there when the list runs past its view.
+    /// A press on it jumps there, and dragging moves the list.
+    fn scrollbar(&self, id: impl Into<ElementId>, handle: ScrollHandle, cx: &mut Context<Self>) -> Stateful<Div> {
+        let h = handle.clone();
+        div()
+            .id(id)
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(u(10.))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |b, _, window, _| {
+                        let max = f32::from(h.max_offset().y);
+                        let view = f32::from(b.size.height);
+                        if max <= 0.5 || view <= 0. {
+                            return;
+                        }
+                        let len = (view * view / (view + max)).clamp(24_f32.min(view), view);
+                        let at = (-f32::from(h.offset().y) / max).clamp(0., 1.) * (view - len);
+                        let thumb = Bounds::new(point(b.origin.x + px(3.), b.origin.y + px(at)), size(px(5.), px(len)));
+                        window.paint_quad(gpui::fill(thumb, rgba(MINIMAP_LINE)).corner_radii(px(2.5)));
+                    },
+                )
+                .size_full(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    if handle.max_offset().y <= px(0.5) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    this.smooth.retain(|s| s.1.offset() != handle.offset() || s.1.bounds() != handle.bounds());
+                    this.bar_drag = Some(handle.clone());
+                    this.bar_to(ev.position.y);
+                    cx.notify();
+                }),
+            )
+    }
+
+    /// Moves the dragged scrollbar's list so the spot at height `y` is in view.
+    fn bar_to(&self, y: Pixels) {
+        let Some(h) = &self.bar_drag else { return };
+        let b = h.bounds();
+        let max = h.max_offset().y;
+        let f = (f32::from(y - b.origin.y) / f32::from(b.size.height).max(1.)).clamp(0., 1.);
+        h.set_offset(point(h.offset().x, -max * f));
     }
 
     /// Starts (or extends) an eased scroll for a mouse wheel step. Trackpads and Shift
@@ -8886,6 +9130,7 @@ impl Ki {
                 )
                 .track_scroll(&self.tree_scroll)
                 .flex_1())
+                .child(self.scrollbar("tree-bar", self.tree_scroll.0.borrow().base_handle.clone(), cx))
                 .child({
                     let h = self.tree_scroll.0.borrow().base_handle.clone();
                     div().id("tree-smooth").absolute().inset_0().on_scroll(cx.listener(move |this, ev: &ScrollEvent, window, cx| {
@@ -9832,7 +10077,7 @@ impl Ki {
                                     .group_hover("git-row", |s| s.visible())
                                     .hover(|s| s.bg(rgba(SELECT)))
                                     .tooltip(tip("Open file", None))
-                                    .child(icon_sized("file", TEXT_2, 14.))
+                                    .child(icon_sized("file", TEXT, 14.))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.open(full.clone());
@@ -9855,7 +10100,7 @@ impl Ki {
                                     .group_hover("git-row", |s| s.visible())
                                     .hover(|s| s.bg(rgba(SELECT)))
                                     .tooltip(tip("Discard changes", None))
-                                    .child(icon_sized("rotate-ccw", TEXT_2, 14.))
+                                    .child(icon_sized("rotate-ccw", TEXT, 14.))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.git_act(GitAct::Discard, ix, window, cx);
@@ -9878,7 +10123,7 @@ impl Ki {
                                 .tooltip(tip(["Unstage", "Stage", "Mark resolved (stage)"][kind as usize], None))
                                 .child(icon_sized(
                                     if is_staged { "minus" } else if conflict { "check" } else { "plus" },
-                                    TEXT_2,
+                                    TEXT,
                                     14.,
                                 ))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -9948,6 +10193,7 @@ impl Ki {
                                     if kind == 2 { this.open(this.root.join(&rel)) } else { this.open_diff(&rel) }
                                 }
                                 this.field = None;
+                                this.git_focus = true;
                                 cx.notify();
                             })
                         })
@@ -13179,7 +13425,7 @@ impl Ki {
                                     )
                                     .when_some(
                                         this.hover_card(ix, cx)
-                                            .filter(|(p, _)| focused && here(l.dbyte(p.col))),
+                                            .filter(|(p, _)| (if focused { this.intel.hover_tab.is_none() } else { this.intel.hover_tab == Some(ti) }) && here(l.dbyte(p.col))),
                                         |d, (p, card)| {
                                         let x = caret(window, l).x(l.dbyte(p.col));
                                         d.child(
@@ -13420,13 +13666,17 @@ impl Ki {
                                     .on_mouse_move(cx.listener(
                                         move |this, ev: &MouseMoveEvent, window, cx| {
                                             if this.active != Some(ti) {
+                                                // Hover works in the other pane too.
+                                                if !this.dragging && this.hover_move(ti, ix, ev.position.x + dx, window) {
+                                                    cx.notify();
+                                                }
                                             } else if this.dragging {
                                                 this.code_mouse_drag(ix, ev, dx, window);
                                                 cx.notify();
                                             } else {
                                                 let at = Some((ix, ev.position.x + dx));
                                                 let link = this.link_move(at, ev.modifiers.secondary(cx), window);
-                                                if this.hover_move(ix, ev.position.x + dx, window) || link {
+                                                if this.hover_move(ti, ix, ev.position.x + dx, window) || link {
                                                     cx.notify();
                                                 }
                                             }
@@ -13480,6 +13730,7 @@ impl Ki {
             .when(focused && self.settings.on(settings::Key::Minimap), |d| {
                 d.child(self.minimap(ti, cx))
             })
+            .child(self.scrollbar(ElementId::NamedInteger("code-bar".into(), ti as u64), self.tabs[ti].scroll.0.borrow().base_handle.clone(), cx).top(u(10.)))
             .when(self.find && focused, |d| d.child(self.find_bar(cx)))
             .when(focused && self.field == Some(Field::Rename), |d| {
                 d.child(self.rename_bar(cx))
@@ -15621,6 +15872,12 @@ impl Render for Ki {
             let cols = f32::from((b.size.width - u(26.)) / self.term_cw) as usize;
             let lines = f32::from((b.size.height - u(4.)) / u(term_line())) as usize;
             s.resize(cols.max(20), lines.max(3));
+            // The other half of a split is as wide.
+            if let Some(k) = self.term_partner()
+                && let Some(p) = self.term_tabs.get_mut(k).and_then(|t| t.shell.as_mut())
+            {
+                p.resize(cols.max(20), lines.max(3));
+            }
         }
         if std::mem::take(&mut self.reveal_h) {
             self.reveal_cursor_h(window);
@@ -15654,6 +15911,7 @@ impl Render for Ki {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
                     this.dragging = false;
+                    this.bar_drag = None;
                     this.hover_drop();
                     this.term_drag = None;
                     if this.side_drag.take().is_some() {
@@ -15673,6 +15931,7 @@ impl Render for Ki {
             .text_size(u(UI_SIZE))
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
                 this.field = None;
+                this.git_focus = false; // a click on a row takes it back
                 this.term_focus = false;
                 // A click outside a page gives the keyboard back to KI.
                 for p in this.webs.values().flatten() {
@@ -15683,6 +15942,14 @@ impl Render for Ki {
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.bar_drag.is_some() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.bar_to(ev.position.y);
+                    } else {
+                        this.bar_drag = None;
+                    }
+                    cx.notify();
+                }
                 if let Some((x0, w0)) = this.side_drag {
                     let dx = f32::from(ev.position.x - x0) * 100. / zoom() as f32;
                     this.sidebar_w = (w0 + dx).clamp(200., 600.);
