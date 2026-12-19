@@ -629,7 +629,8 @@ impl Ki {
                         .text_color(rgba(TEXT_STRONG))
                         .child(clip_path(value))
                         .when(editing, |d| d.child(div().w(u(2.)).h(u(16.)).flex_none().bg(rgba(TEXT_STRONG))))
-                        .tooltip(tip("Click to change; Enter keeps it, Esc cancels", None))
+                        // No tooltip while typing: it would sit over the text.
+                        .when(!editing, |d| d.tooltip(tip("Click to change; Enter keeps it, Esc cancels", None)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.set_draft = this.settings.text_of(k).to_string();

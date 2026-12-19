@@ -217,9 +217,9 @@ pub struct Buffer {
 
 /// Where `p` lands after `a..b` was replaced by text ending at `end`.
 /// Where the rows of a wrapped line start (byte offsets into `display`, the first is 0).
-/// `x` gives the caret x before a byte; a row is at most `w` wide and breaks after a
-/// space when one is in reach.
-pub fn wrap_starts(display: &str, x: &dyn Fn(usize) -> f32, w: f32) -> Vec<usize> {
+/// `x` gives the caret x before a byte; the first row is at most `w` wide, the rest
+/// `w - ind` (they start indented), and a row breaks after a space when one is in reach.
+pub fn wrap_starts(display: &str, x: &dyn Fn(usize) -> f32, w0: f32, ind: f32) -> Vec<usize> {
     let bounds: Vec<usize> = display
         .char_indices()
         .map(|(i, _)| i)
@@ -228,6 +228,7 @@ pub fn wrap_starts(display: &str, x: &dyn Fn(usize) -> f32, w: f32) -> Vec<usize
     let (mut starts, mut s, mut k) = (vec![0], 0, 0);
     loop {
         let x0 = x(s);
+        let w = if starts.len() == 1 { w0 } else { w0 - ind };
         if x(display.len()) - x0 <= w {
             return starts;
         }
@@ -1878,12 +1879,13 @@ c
     #[test]
     fn long_lines_wrap_after_spaces() {
         let x = |i: usize| i as f32;
-        assert_eq!(wrap_starts("short", &x, 10.), vec![0]);
-        assert_eq!(wrap_starts("", &x, 10.), vec![0]);
-        assert_eq!(wrap_starts("aaaa bbbb cccc", &x, 10.), vec![0, 10]);
-        assert_eq!(wrap_starts("abcdefghijklmnop", &x, 5.), vec![0, 5, 10, 15]);
-        assert_eq!(wrap_starts("abcdefghij", &x, 10.), vec![0]); // exactly fits
-        assert_eq!(wrap_starts("ab", &x, 0.5), vec![0, 1]); // never stuck
+        assert_eq!(wrap_starts("short", &x, 10., 0.), vec![0]);
+        assert_eq!(wrap_starts("", &x, 10., 0.), vec![0]);
+        assert_eq!(wrap_starts("aaaa bbbb cccc", &x, 10., 0.), vec![0, 10]);
+        assert_eq!(wrap_starts("abcdefghijklmnop", &x, 5., 0.), vec![0, 5, 10, 15]);
+        assert_eq!(wrap_starts("abcdefghij", &x, 10., 0.), vec![0]); // exactly fits
+        assert_eq!(wrap_starts("ab", &x, 0.5, 0.), vec![0, 1]); // never stuck
+        assert_eq!(wrap_starts("abcdefghijkl", &x, 6., 2.), vec![0, 6, 10]); // later rows indented
     }
 
     #[test]

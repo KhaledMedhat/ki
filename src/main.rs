@@ -1189,6 +1189,9 @@ fn breakpoints_follow_edits() {
 struct Wrap {
     key: Option<(PathBuf, u64, Vec<(usize, usize)>, i32, u32)>,
     segs: Vec<(usize, usize, usize, f32, f32)>,
+    /// Per screen row, how far in it starts: a long line's later rows line up under its
+    /// indent.
+    ind: Vec<f32>,
     /// Each file row's first screen row (`usize::MAX` when folded away).
     first: Vec<usize>,
 }
@@ -3399,7 +3402,7 @@ impl Ki {
         if old.key.as_ref() == Some(&key) {
             return None;
         }
-        let (mut segs, mut first) = (vec![], vec![usize::MAX; b.lines.len()]);
+        let (mut segs, mut first, mut inds) = (vec![], vec![usize::MAX; b.lines.len()], vec![]);
         for i in 0..b.screen_len() {
             let row = b.screen_to_row(i);
             let l = &b.lines[row];
@@ -3410,14 +3413,18 @@ impl Ki {
                 Some(c) => f32::from(c.x(i)),
                 None => f32::from(cw) * i as f32,
             };
-            let starts = editor::wrap_starts(&l.display, &x, f32::from(w));
+            let lead = l.display.len() - l.display.trim_start().len();
+            // A deep indent would leave too little room: then later rows start at the edge.
+            let ind = Some(x(lead)).filter(|&i| i <= f32::from(w) / 2.).unwrap_or(0.);
+            let starts = editor::wrap_starts(&l.display, &x, f32::from(w), ind);
             for (k, &s) in starts.iter().enumerate() {
                 let e = starts.get(k + 1).copied().unwrap_or(l.display.len());
                 let x1 = if k + 1 < starts.len() { x(e) } else { f32::INFINITY };
                 segs.push((row, s, e, x(s), x1));
+                inds.push(if k == 0 { 0. } else { ind });
             }
         }
-        Some(Wrap { key: Some(key), segs, first })
+        Some(Wrap { key: Some(key), segs, first, ind: inds })
     }
 
     /// The wrapped rows of tab `ti`, if it is in a pane and they fit it as it is now.
@@ -12859,10 +12866,10 @@ impl Ki {
                         // the whole line shifted left by x0 and cut off at x1.
                         // (screen row, file row, display bytes s..e, x0, x1)
                         let wrap = this.wrap_of(ti);
-                        let items: Vec<(usize, usize, usize, usize, f32, f32)> = screen
+                        let items: Vec<(usize, usize, usize, usize, f32, f32, f32)> = screen
                             .map(|i| match wrap.and_then(|w| w.segs.get(i)) {
-                                Some(&(r, s, e, x0, x1)) => (i, r, s, e, x0, x1),
-                                None => (i, b.screen_to_row(i), 0, usize::MAX, 0., f32::INFINITY),
+                                Some(&(r, s, e, x0, x1)) => (i, r, s, e, x0, x1, wrap.and_then(|w| w.ind.get(i)).copied().unwrap_or(0.)),
+                                None => (i, b.screen_to_row(i), 0, usize::MAX, 0., f32::INFINITY, 0.),
                             })
                             .collect();
                         let rows: Vec<usize> = items.iter().map(|it| it.1).collect();
@@ -12940,11 +12947,12 @@ impl Ki {
                         });
                         items
                             .iter()
-                            .map(|&(si, ix, s, e, x0, x1)| {
+                            .map(|&(si, ix, s, e, x0, x1, ind)| {
                                 let (first, last) = (s == 0, x1.is_infinite());
                                 // Cards open on the screen row that holds their spot.
                                 let here = |d: usize| d >= s && (d < e || last);
-                                let dx = px(x0);
+                                // Mouse x on this row to x in the line.
+                                let dx = px(x0 - ind);
                                 let folded = b.folded_at(ix);
                                 let foldable = folded || b.fold_end(ix).is_some();
                                 let l = &b.lines[ix];
@@ -12968,7 +12976,7 @@ impl Ki {
                                     .absolute()
                                     .top_0()
                                     .bottom_0()
-                                    .left(-h - dx)
+                                    .left(-h - px(x0))
                                     .flex()
                                     .items_center()
                                     .children(rulers.iter().map(|&c| {
@@ -13377,16 +13385,17 @@ impl Ki {
                                             }),
                                     )
                                     .child(div().relative().flex_1().overflow_hidden().child(
-                                        if last {
+                                        if first && last {
                                             text
                                         } else {
                                             div()
                                                 .absolute()
                                                 .top_0()
                                                 .bottom_0()
-                                                .left_0()
+                                                .left(px(ind))
                                                 // Short of x1, where the next row's first letter begins.
-                                                .w(px(x1 - x0 - 1.))
+                                                .when(!last, |d| d.w(px(x1 - x0 - 1.)))
+                                                .when(last, |d| d.right_0())
                                                 .overflow_hidden()
                                                 .child(text)
                                         },
