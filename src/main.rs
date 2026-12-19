@@ -27,6 +27,7 @@ mod syntax;
 mod terminal;
 mod theme;
 mod openvsx;
+mod tm;
 mod remote;
 mod github;
 mod web;
@@ -13128,6 +13129,18 @@ impl Ki {
                         let sel = b.sel();
                         // ponytail: finds every match on each paint; cache per edit if big files lag.
                         let diags = this.row_diags(ti, &range);
+                        let lens_path = t.path().map(Path::to_path_buf);
+                        let lenses: Vec<(usize, usize, String)> = lens_path
+                            .as_ref()
+                            .filter(|_| this.settings.on(settings::Key::CodeLens))
+                            .and_then(|p| this.intel.lenses.get(p))
+                            .map_or(vec![], |v| {
+                                v.iter()
+                                    .enumerate()
+                                    .filter(|(_, l)| range.contains(&l.row))
+                                    .filter_map(|(i, l)| Some((l.row, i, l.title()?.to_string())))
+                                    .collect()
+                            });
                         let current_line = this.settings.on(settings::Key::CurrentLine);
                         let numbers = this.settings.on(settings::Key::LineNumbers);
                         let relative = this.settings.get(settings::Key::LineNumbers) == 2.;
@@ -13310,6 +13323,29 @@ impl Ki {
                                                             this.focus_pane(ti);
                                                             if let Some(b) = this.buf_mut() {
                                                                 b.resolve(ix, keep);
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                            }),
+                                        ))
+                                    })
+                                    .when(last && lenses.iter().any(|l| l.0 == ix), |d| {
+                                        d.child(div().ml(u(24.)).flex().gap(u(12.)).font_family(UI_FONT).text_size(u(SMALL_SIZE)).text_color(rgba(TEXT_3)).children(
+                                            lenses.iter().filter(|l| l.0 == ix).map(|(_, i, title)| {
+                                                let (i, p) = (*i, lens_path.clone());
+                                                div()
+                                                    .id(ElementId::NamedInteger("lens".into(), i as u64))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.text_color(rgba(FOCUS)))
+                                                    .child(title.clone())
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.focus_pane(ti);
+                                                            if let Some(p) = &p {
+                                                                this.run_lens(p, i, cx);
                                                             }
                                                             cx.notify();
                                                         }),

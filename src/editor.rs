@@ -96,6 +96,11 @@ pub struct Line {
     /// Tabs expanded; this is what is drawn and highlighted.
     pub display: SharedString,
     pub highlights: Vec<(Range<usize>, HighlightStyle)>,
+    /// Inlay hints from the language server: (char column it sits before, label). Drawn
+    /// in `display` but never part of `text`; the caret steps over them.
+    pub inlays: Vec<(usize, SharedString)>,
+    /// Where the inlay labels sit in `display` (bytes).
+    pub hints: Vec<Range<usize>>,
     /// Display columns.
     pub width: usize,
     /// Laid-out width in pixels for (zoom %, px), filled in by the view when needed.
@@ -104,51 +109,92 @@ pub struct Line {
 
 impl Line {
     fn new(text: SharedString) -> Self {
-        let display: SharedString = if text.contains('\t') {
-            let mut s = String::new();
-            for c in text.chars() {
-                if c == '\t' {
-                    let n = tab() - s.chars().count() % tab();
-                    s.extend(std::iter::repeat_n(' ', n));
-                } else {
-                    s.push(c);
-                }
-            }
-            s.into()
-        } else {
-            text.clone()
-        };
-        Self {
-            width: display.chars().count(),
+        let mut l = Self {
+            display: text.clone(),
+            width: 0,
             measured: Default::default(),
             text,
-            display,
             highlights: vec![],
+            inlays: vec![],
+            hints: vec![],
+        };
+        l.lay();
+        l
+    }
+
+    /// Builds `display`: tabs out to their stops, inlay labels put in.
+    fn lay(&mut self) {
+        self.hints.clear();
+        if self.inlays.is_empty() && !self.text.contains('\t') {
+            self.display = self.text.clone();
+        } else {
+            let (mut s, mut v, mut k) = (String::new(), 0, 0);
+            let n = self.text.chars().count();
+            for (i, c) in self.text.chars().chain(std::iter::once('\n')).enumerate() {
+                while k < self.inlays.len() && (self.inlays[k].0 <= i || i == n) {
+                    let a = s.len();
+                    s += &self.inlays[k].1;
+                    self.hints.push(a..s.len());
+                    k += 1;
+                }
+                if i == n {
+                    break;
+                }
+                if c == '\t' {
+                    let w = tab() - v % tab();
+                    s.extend(std::iter::repeat_n(' ', w));
+                    v += w;
+                } else {
+                    s.push(c);
+                    v += 1;
+                }
+            }
+            self.display = s.into();
         }
+        self.width = self.display.chars().count();
+        self.measured.set(None);
+    }
+
+    /// Display columns the inlay labels take before char `col` (`at`: those sitting at it too).
+    fn inlay_w(&self, col: usize, at: bool) -> usize {
+        self.inlays
+            .iter()
+            .filter(|(c, _)| *c < col || (at && *c == col))
+            .map(|(_, l)| l.chars().count())
+            .sum()
     }
 
     pub fn len(&self) -> usize {
         self.text.chars().count()
     }
 
-    /// Display column where char `col` starts.
+    /// Display column of the caret before char `col` (in front of an inlay sitting there).
     pub fn vcol(&self, col: usize) -> usize {
-        self.text.chars().take(col).fold(0, |v, c| {
+        let v = self.text.chars().take(col).fold(0, |v, c| {
             if c == '\t' {
                 v + tab() - v % tab()
             } else {
                 v + 1
             }
-        })
+        });
+        v + self.inlay_w(col, false)
     }
 
-    /// Byte offset in `display` where char `col` starts.
-    pub fn dbyte(&self, col: usize) -> usize {
-        let v = self.vcol(col);
+    fn byte_at(&self, v: usize) -> usize {
         self.display
             .char_indices()
             .nth(v)
             .map_or(self.display.len(), |(i, _)| i)
+    }
+
+    /// Byte offset in `display` of the caret before char `col`.
+    pub fn dbyte(&self, col: usize) -> usize {
+        self.byte_at(self.vcol(col))
+    }
+
+    /// Byte offset in `display` where char `col` itself is drawn (after an inlay sitting there).
+    pub fn cbyte(&self, col: usize) -> usize {
+        self.byte_at(self.vcol(col) + self.inlay_w(col, true) - self.inlay_w(col, false))
     }
 
     /// Char column for a byte offset in `display` (inside a tab: the nearer side).
@@ -158,13 +204,22 @@ impl Line {
 
     /// Char column closest to display column `v` (fractional, from a mouse x).
     pub fn col_at(&self, v: f32) -> usize {
-        let mut x = 0;
+        let (mut x, mut tv, mut k) = (0, 0, 0);
         for (i, c) in self.text.chars().enumerate() {
-            let w = if c == '\t' { tab() - x % tab() } else { 1 };
+            // on an inlay label: the column it sits before
+            while k < self.inlays.len() && self.inlays[k].0 <= i {
+                x += self.inlays[k].1.chars().count();
+                k += 1;
+                if v < x as f32 {
+                    return i;
+                }
+            }
+            let w = if c == '\t' { tab() - tv % tab() } else { 1 };
             if v < x as f32 + w as f32 / 2. {
                 return i;
             }
             x += w;
+            tv += w;
         }
         self.len()
     }
@@ -186,6 +241,9 @@ pub struct Buffer {
     /// Text an input method is still composing (underlined until committed).
     pub marked: Option<(Pos, Pos)>,
     pub lang: Option<&'static syntax::Lang>,
+    /// An installed extension's TextMate grammar, when no built-in one covers the file.
+    pub tm: Option<std::sync::Arc<crate::tm::Grammar>>,
+    tm_memo: crate::tm::Memo,
     pub crlf: bool,
     final_newline: bool,
     /// How the file is stored: "UTF-8", "UTF-8 BOM", "UTF-16 LE", "UTF-16 BE" or "Latin-1".
@@ -203,6 +261,10 @@ pub struct Buffer {
     pub edits: u64,
     /// Folded regions: (header row, last hidden row), sorted, never nested.
     pub folds: Vec<(usize, usize)>,
+    /// Blocks the language server says fold (first row, last hidden row), at edit count `.1`.
+    pub lsp_folds: (Vec<(usize, usize)>, u64),
+    /// Colours from the language server for files no grammar covers: (row, char columns, kind).
+    pub semantic: Vec<(usize, Range<usize>, Kind)>,
     /// Line moves since the owner last looked: (first row, last row, delta) per edit.
     /// Rows after `last` moved by `delta`; rows strictly inside the range were removed.
     pub shifts: Vec<(usize, usize, isize)>,
@@ -301,6 +363,10 @@ impl Buffer {
             saved_id: 0,
             edits: 0,
             folds: vec![],
+            lsp_folds: (vec![], u64::MAX),
+            tm: None,
+            tm_memo: Default::default(),
+            semantic: vec![],
             shifts: vec![],
             extra: vec![],
             in_each: false,
@@ -374,7 +440,16 @@ impl Buffer {
         let lang = syntax::for_path(path);
         match std::fs::read(path) {
             Ok(bytes) => match decode(&bytes) {
-                Some((t, encoding)) => Self { encoding, ..Self::from_text(&t, lang) },
+                Some((t, encoding)) => {
+                    let mut b = Self { encoding, ..Self::from_text(&t, lang) };
+                    if lang.is_none() {
+                        b.tm = crate::tm::for_path(path);
+                        if b.tm.is_some() {
+                            b.rehighlight();
+                        }
+                    }
+                    b
+                }
                 None => Self::note("(binary file)".into()),
             },
             Err(e) => Self::note(format!("(cannot read: {e})")),
@@ -431,7 +506,41 @@ impl Buffer {
     /// Colours every line from a parse of the whole text.
     // ponytail: parses the whole file on every edit; switch to incremental parsing if big files lag.
     fn rehighlight(&mut self) {
-        let Some(lang) = self.lang else { return };
+        for l in &mut self.lines {
+            l.highlights.clear();
+        }
+        if self.lang.is_some() || self.tm.is_some() {
+            self.highlight_syntax();
+        } else {
+            // Kept through edits until the server answers again; cut to each line's length.
+            for (row, cols, kind) in &self.semantic {
+                if let Some(l) = self.lines.get_mut(*row) {
+                    let n = l.len();
+                    if cols.start < n {
+                        let (a, b) = (l.cbyte(cols.start), l.dbyte(cols.end.min(n)));
+                        l.highlights.push((a..b, style_for(*kind)));
+                    }
+                }
+            }
+        }
+        let hint = HighlightStyle {
+            color: Some(rgba(TEXT_3).into()),
+            background_color: Some(rgba(LINE).into()),
+            font_style: Some(FontStyle::Normal),
+            ..Default::default()
+        };
+        for l in &mut self.lines {
+            if !l.hints.is_empty() {
+                l.highlights.extend(l.hints.iter().map(|r| (r.clone(), hint)));
+                l.highlights.sort_by_key(|(r, _)| r.start);
+            }
+        }
+    }
+
+    fn highlight_syntax(&mut self) {
+        if self.lang.is_none() && self.tm.is_none() {
+            return;
+        }
         let mut src = String::new();
         let mut starts = vec![];
         for l in &self.lines {
@@ -442,10 +551,12 @@ impl Buffer {
         if src.len() > MAX_HIGHLIGHT {
             return;
         }
-        for l in &mut self.lines {
-            l.highlights.clear();
-        }
-        for (r, kind) in syntax::highlight(lang, &src) {
+        let found = match (self.lang, &self.tm) {
+            (Some(lang), _) => syntax::highlight(lang, &src),
+            (None, Some(g)) if src.len() <= MAX_HIGHLIGHT / 4 => g.clone().highlight(&src, &mut self.tm_memo),
+            _ => vec![],
+        };
+        for (r, kind) in found {
             let style = style_for(kind);
             // the line holding r.start, then every line the range runs into
             let mut row = starts.partition_point(|&s| s <= r.start) - 1;
@@ -455,7 +566,7 @@ impl Buffer {
                 let b = (r.end - starts[row]).min(l.text.len());
                 if a < b {
                     let (da, db) = (
-                        l.dbyte(l.text[..a].chars().count()),
+                        l.cbyte(l.text[..a].chars().count()),
                         l.dbyte(l.text[..b].chars().count()),
                     );
                     l.highlights.push((da..db, style));
@@ -468,7 +579,37 @@ impl Buffer {
     /// Lays the lines out again (after the tab size changed).
     pub fn relayout(&mut self) {
         for l in &mut self.lines {
-            *l = Line::new(l.text.clone());
+            l.lay();
+        }
+        self.rehighlight();
+    }
+
+    /// Puts in the language server's colours (used when no grammar covers the file).
+    pub fn set_semantic(&mut self, tokens: Vec<(usize, Range<usize>, Kind)>) {
+        self.semantic = tokens;
+        if self.lang.is_none() {
+            self.rehighlight();
+        }
+    }
+
+    /// Puts in the language server's inlay hints: (row, char column, label), replacing all.
+    pub fn set_inlays(&mut self, hints: Vec<(usize, usize, SharedString)>) {
+        let mut by_row: std::collections::BTreeMap<usize, Vec<(usize, SharedString)>> = Default::default();
+        for (r, c, s) in hints {
+            if r < self.lines.len() {
+                by_row.entry(r).or_default().push((c.min(self.lines[r].len()), s));
+            }
+        }
+        if by_row.is_empty() && self.lines.iter().all(|l| l.inlays.is_empty()) {
+            return;
+        }
+        for (r, l) in self.lines.iter_mut().enumerate() {
+            let mut new = by_row.remove(&r).unwrap_or_default();
+            new.sort_by_key(|h| h.0);
+            if new != l.inlays {
+                l.inlays = new;
+                l.lay();
+            }
         }
         self.rehighlight();
     }
@@ -779,6 +920,11 @@ impl Buffer {
     /// The last row a fold at `row` would hide: the block indented deeper than it
     /// (trailing blank rows stay out). None if nothing is deeper.
     pub fn fold_end(&self, row: usize) -> Option<usize> {
+        if self.lsp_folds.1 == self.edits
+            && let Some(e) = self.lsp_folds.0.iter().filter(|f| f.0 == row && f.1 > row).map(|f| f.1).max()
+        {
+            return Some(e.min(self.lines.len() - 1));
+        }
         let base = self.indent(row)?;
         let mut end = None;
         for r in row + 1..self.lines.len() {
@@ -2164,4 +2310,25 @@ xy"
         r.input(None, "x", false, None);
         assert!(!r.dirty());
     }
+}
+
+#[test]
+fn inlays_are_drawn_but_the_caret_steps_over_them() {
+    let mut l = Line::new("let x = f(1);".into());
+    l.inlays = vec![(5, ": i32".into()), (10, "n: ".into())];
+    l.lay();
+    assert_eq!(l.display.as_ref(), "let x: i32 = f(n: 1);");
+    assert_eq!(l.hints, vec![5..10, 15..18]);
+    assert_eq!(l.vcol(5), 5); // caret right after x: before the hint
+    assert_eq!(l.vcol(6), 11);
+    assert_eq!(l.cbyte(10), 18); // the 1 itself
+    assert_eq!(l.dbyte(10), 15);
+    assert_eq!(l.col_at(7.), 5); // a click on the hint
+    assert_eq!(l.col_at(18.2), 10);
+    assert_eq!(l.col_at(19.), 11);
+    let mut e = Line::new("ab".into());
+    e.inlays = vec![(2, " // end".into())];
+    e.lay();
+    assert_eq!(e.display.as_ref(), "ab // end");
+    assert_eq!(e.col_at(5.), 2);
 }

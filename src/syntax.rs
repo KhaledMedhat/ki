@@ -4,7 +4,7 @@ use std::{cell::RefCell, ops::Range, path::Path, sync::OnceLock};
 
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Keyword,
     String,

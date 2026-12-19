@@ -49,6 +49,30 @@ enum Wait {
     Rename,
     /// Pulled problems of a file.
     Problems(PathBuf),
+    /// Inlay hints of a file at this edit count.
+    Inlays(PathBuf, u64),
+    Folds(PathBuf, u64),
+    Semantic(PathBuf),
+    Lenses(PathBuf),
+    /// One code lens filled in: (file, its place in the list).
+    LensResolved(PathBuf, usize),
+}
+
+/// A code lens: a link shown after a line ("Run", "3 references").
+pub(crate) struct Lens {
+    pub row: usize,
+    pub raw: Value,
+}
+
+impl Lens {
+    pub fn title(&self) -> Option<&str> {
+        // Debugging from a lens isn't wired up; the glyphs servers put in front are dropped.
+        (self.raw["command"]["command"] != "rust-analyzer.debugSingle")
+            .then(|| self.raw["command"]["title"].as_str())
+            .flatten()
+            .map(|t| t.trim_start_matches(|c: char| !c.is_alphanumeric()))
+            .filter(|t| !t.is_empty())
+    }
 }
 
 pub struct Completion {
@@ -131,12 +155,20 @@ struct Running {
     /// Ask again for every open file's problems (pull servers): what was asked while the
     /// project loaded may have come back empty.
     repull: bool,
+    /// Per open file, the edit count inlay hints (and the like) were last asked for.
+    extra_done: HashMap<PathBuf, u64>,
+    /// Per open file, an edit count and since when it held: asked once it rests.
+    extra_seen: HashMap<PathBuf, (u64, Instant)>,
 }
 
 #[derive(Default)]
 pub struct Intel {
     /// By server name.
     servers: HashMap<&'static str, State>,
+    /// Inlay hints and code lens were on at the last look (Settings).
+    inlays_on: (bool, bool),
+    /// Code lens per file.
+    pub(crate) lenses: HashMap<PathBuf, Vec<Lens>>,
     looping: bool,
     /// Problems per file (lowercased path): pushed by the server, and pulled from it.
     pub(crate) diags: HashMap<String, (PathBuf, [Vec<lsp::Diag>; 3])>,
@@ -245,6 +277,8 @@ impl Ki {
                                 wait: HashMap::new(),
                                 progress: HashMap::new(),
                                 repull: false,
+                                extra_done: HashMap::new(),
+                                extra_seen: HashMap::new(),
                             }),
                             Err(e) => State::Off(format!("{name}: {e}")),
                         },
@@ -270,6 +304,7 @@ impl Ki {
             self.ssh_login_failed(&e);
         }
         self.lsp_sync();
+        changed |= self.lsp_extras();
         let mut msgs = vec![];
         for (&name, st) in self.intel.servers.iter_mut() {
             if let State::On(r) = st {
@@ -367,6 +402,125 @@ impl Ki {
         }
     }
 
+    /// The open buffer of `path`.
+    fn buf_of(&mut self, path: &Path) -> Option<&mut Buffer> {
+        self.tabs.iter_mut().find_map(|t| match &mut t.doc {
+            Doc::File { path: p, buf } if p == path => Some(buf),
+            _ => None,
+        })
+    }
+
+    /// Asks each server for what it draws over a file (inlay hints), once its text has
+    /// rested a moment after an edit. True if something shows differently.
+    fn lsp_extras(&mut self) -> bool {
+        let on = self.settings.on(settings::Key::InlayHints);
+        let lens_on = self.settings.on(settings::Key::CodeLens);
+        let mut changed = false;
+        if (on, lens_on) != self.intel.inlays_on {
+            self.intel.inlays_on = (on, lens_on);
+            if !lens_on {
+                self.intel.lenses.clear();
+            }
+            for st in self.intel.servers.values_mut() {
+                if let State::On(r) = st {
+                    r.extra_done.clear();
+                }
+            }
+            if !on {
+                for t in &mut self.tabs {
+                    if let Doc::File { buf, .. } = &mut t.doc {
+                        buf.set_inlays(vec![]);
+                    }
+                }
+                changed = true;
+            }
+        }
+        for (&name, st) in self.intel.servers.iter_mut() {
+            let State::On(r) = st else { continue };
+            if !r.client.ready {
+                continue;
+            }
+            let can = |k: &str| !r.client.caps[k].is_null() && r.client.caps[k] != false;
+            let (inlays, folds, lenses) = (on && can("inlayHintProvider"), can("foldingRangeProvider"), lens_on && can("codeLensProvider"));
+            let semantic = r.client.caps["semanticTokensProvider"]["full"].as_bool() == Some(true)
+                || r.client.caps["semanticTokensProvider"]["full"].is_object();
+            for t in &self.tabs {
+                let Doc::File { path, buf } = &t.doc else { continue };
+                if server_name(path) != Some(name) || r.extra_done.get(path) == Some(&buf.edits) {
+                    continue;
+                }
+                let seen = r.extra_seen.entry(path.clone()).or_insert((buf.edits, Instant::now()));
+                if seen.0 != buf.edits {
+                    *seen = (buf.edits, Instant::now());
+                    continue;
+                }
+                if seen.1.elapsed() < Duration::from_millis(250) {
+                    continue;
+                }
+                r.extra_done.insert(path.clone(), buf.edits);
+                let doc = json!({ "uri": lsp::uri(path) });
+                if inlays {
+                    let end = json!({ "line": buf.lines.len(), "character": 0 });
+                    let id = r.client.request(
+                        "textDocument/inlayHint",
+                        json!({ "textDocument": doc, "range": { "start": { "line": 0, "character": 0 }, "end": end } }),
+                    );
+                    r.wait.insert(id, Wait::Inlays(path.clone(), buf.edits));
+                }
+                if folds {
+                    let id = r.client.request("textDocument/foldingRange", json!({ "textDocument": doc }));
+                    r.wait.insert(id, Wait::Folds(path.clone(), buf.edits));
+                }
+                if semantic && buf.lang.is_none() && buf.tm.is_none() {
+                    let id = r.client.request("textDocument/semanticTokens/full", json!({ "textDocument": doc }));
+                    r.wait.insert(id, Wait::Semantic(path.clone()));
+                }
+                if lenses {
+                    let id = r.client.request("textDocument/codeLens", json!({ "textDocument": doc }));
+                    r.wait.insert(id, Wait::Lenses(path.clone()));
+                }
+            }
+            r.extra_seen.retain(|p, _| self.tabs.iter().any(|t| t.path() == Some(p)));
+            r.extra_done.retain(|p, _| self.tabs.iter().any(|t| t.path() == Some(p)));
+        }
+        changed
+    }
+
+    /// Code lens `i` of `path` was clicked: run its command.
+    pub(crate) fn run_lens(&mut self, path: &Path, i: usize, cx: &mut Context<Self>) {
+        let Some(l) = self.intel.lenses.get(path).and_then(|v| v.get(i)) else { return };
+        let (cmd, title) = (l.raw["command"].clone(), l.title().unwrap_or("").to_string());
+        let id = cmd["command"].as_str().unwrap_or("");
+        let args = cmd["arguments"].as_array().cloned().unwrap_or_default();
+        match id {
+            "rust-analyzer.runSingle" | "rust-analyzer.debugSingle" => {
+                let a = &args.first().cloned().unwrap_or_default()["args"];
+                let words = |k: &str| a[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(shell_word).collect::<Vec<_>>().join(" ");
+                let (cargo, exe) = (words("cargoArgs"), words("executableArgs"));
+                let line = if exe.is_empty() { format!("cargo {cargo}") } else { format!("cargo {cargo} -- {exe}") };
+                self.term_run(&line, cx);
+            }
+            "rust-analyzer.showReferences" | "editor.action.showReferences" => {
+                let locs = args.get(2).map(lsp::locations).unwrap_or_default();
+                let word = title.split_whitespace().last().unwrap_or("references").to_string();
+                match locs.as_slice() {
+                    [(p, (l, c))] => self.goto16(p.clone(), *l, *c),
+                    _ => self.show_references("reference", word, locs),
+                }
+            }
+            "rust-analyzer.gotoLocation" => {
+                if let Some((p, (l, c))) = args.first().and_then(lsp::location) {
+                    self.goto16(p, l, c);
+                }
+            }
+            "" => {}
+            _ => {
+                let Some(r) = self.running(path) else { return };
+                r.client.request("workspace/executeCommand", json!({ "command": id, "arguments": args }));
+            }
+        }
+    }
+
     /// The running server for `path`.
     fn running(&mut self, path: &Path) -> Option<&mut Running> {
         match self.intel.servers.get_mut(server_name(path)?)? {
@@ -405,7 +559,11 @@ impl Ki {
                     }
                 }
                 "workspace/applyEdit" => self.apply_workspace_edit(&params["edit"], None),
-                "workspace/diagnostic/refresh" | "initialized" => r.repull = true,
+                "workspace/diagnostic/refresh" | "initialized" => {
+                    r.repull = true;
+                    r.extra_done.clear();
+                }
+                m if m.ends_with("/refresh") => r.extra_done.clear(),
                 "$/progress" => {
                     let token = params["token"].to_string();
                     let v = &params["value"];
@@ -507,6 +665,68 @@ impl Ki {
                 }
                 Some(Wait::CompletionExtra(p)) => self.apply_extra_edits(&p, &lsp::text_edits(&result["additionalTextEdits"])),
                 Some(Wait::Rename) => self.apply_workspace_edit(&result, Some("Renamed")),
+                Some(Wait::Inlays(p, at)) => {
+                    if let Some(b) = self.buf_of(&p).filter(|b| b.edits == at) {
+                        let hints = result
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|h| {
+                                let (l, c16) = lsp::pos(&h["position"]);
+                                let line = b.lines.get(l)?;
+                                Some((l, lsp::col_from16(&line.text, c16), lsp::inlay_label(h).into()))
+                            })
+                            .collect();
+                        b.set_inlays(hints);
+                    }
+                }
+                Some(Wait::Folds(p, at)) => {
+                    if let Some(b) = self.buf_of(&p) {
+                        let v = result
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|f| Some((f["startLine"].as_u64()? as usize, f["endLine"].as_u64()? as usize)))
+                            .collect();
+                        b.lsp_folds = (v, at);
+                    }
+                }
+                Some(Wait::Semantic(p)) => {
+                    let legend = r.client.caps["semanticTokensProvider"]["legend"].clone();
+                    if let Some(b) = self.buf_of(&p) {
+                        let toks = lsp::semantic_tokens(&result, &legend)
+                            .into_iter()
+                            .filter_map(|(l, s16, n16, k)| {
+                                let t = &b.lines.get(l)?.text;
+                                Some((l, lsp::col_from16(t, s16)..lsp::col_from16(t, s16 + n16), k))
+                            })
+                            .collect();
+                        b.set_semantic(toks);
+                    }
+                }
+                Some(Wait::Lenses(p)) => {
+                    let resolve = r.client.caps["codeLensProvider"]["resolveProvider"] == true;
+                    let list: Vec<Lens> = result
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|l| Lens { row: l["range"]["start"]["line"].as_u64().unwrap_or(0) as usize, raw: l.clone() })
+                        .collect();
+                    if resolve {
+                        for (i, l) in list.iter().enumerate().filter(|(_, l)| l.raw["command"].is_null()) {
+                            let id = r.client.request("codeLens/resolve", l.raw.clone());
+                            r.wait.insert(id, Wait::LensResolved(p.clone(), i));
+                        }
+                    }
+                    self.intel.lenses.insert(p, list);
+                }
+                Some(Wait::LensResolved(p, i)) => {
+                    if let Some(l) = self.intel.lenses.get_mut(&p).and_then(|v| v.get_mut(i))
+                        && result.is_object()
+                    {
+                        l.raw = result;
+                    }
+                }
                 Some(Wait::Problems(p)) => {
                     // "unchanged" replies have no items: keep what is there.
                     if let Some(items) = result.get("items") {
@@ -2434,3 +2654,18 @@ fn selected_text_is_marked_and_names_found() {
     assert_eq!(word_cols("a + b", 3), (3, 3));
 }
 
+
+/// `w` quoted for a shell when it holds anything but plain characters.
+fn shell_word(w: &str) -> String {
+    if !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || "-_=./:".contains(c)) {
+        w.to_string()
+    } else {
+        format!("\"{}\"", w.replace('"', "\\\""))
+    }
+}
+
+#[test]
+fn shell_words_are_quoted_only_when_needed() {
+    assert_eq!(shell_word("--lib"), "--lib");
+    assert_eq!(shell_word("tests::a b"), "\"tests::a b\"");
+}

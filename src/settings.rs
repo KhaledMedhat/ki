@@ -88,6 +88,8 @@ pub enum Key {
     TermLineHeight,
     CopyOnSelect,
     TermRightClick,
+    InlayHints,
+    CodeLens,
 }
 
 pub enum Kind {
@@ -168,6 +170,8 @@ pub const DEFS: &[Def] = &[
     Def { key: Key::TermLineHeight, id: "terminal.line_height", cat: Cat::Terminal, label: "Line height", about: "Height of each terminal row, as a share of its font size", kind: num(110., 200., 5., "%"), default: 145. },
     Def { key: Key::CopyOnSelect, id: "terminal.copy_on_select", cat: Cat::Terminal, label: "Copy on select", about: "Text picked with the mouse goes to the clipboard at once", kind: Kind::Toggle, default: 0. },
     Def { key: Key::TermRightClick, id: "terminal.right_click", cat: Cat::Terminal, label: "Right click", about: "A menu (Copy, Paste, Select all, Clear), or copy the selection and paste when nothing is picked", kind: Kind::Choice(&["Menu", "Copy / paste"]), default: 0. },
+    Def { key: Key::InlayHints, id: "intel.inlay_hints", cat: Cat::Editor, label: "Inlay hints", about: "Show types and parameter names the language server works out, in grey between the code", kind: Kind::Toggle, default: 1. },
+    Def { key: Key::CodeLens, id: "intel.code_lens", cat: Cat::Editor, label: "Code lens", about: "Show Run, Debug and reference counts after functions and tests, from the language server", kind: Kind::Toggle, default: 1. },
 ];
 
 pub struct Settings {

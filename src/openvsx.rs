@@ -52,7 +52,7 @@ pub enum Fit {
 /// Grows as KI answers more of what the host asks of the window.
 const SUPPORTED: &[&str] = &[
     "themes", "iconThemes", "commands", "configuration", "keybindings", "menus", "submenus", "views",
-    "viewsContainers", "customEditors", "snippets",
+    "viewsContainers", "customEditors", "snippets", "grammars", "languages",
 ];
 
 /// Licensed by Microsoft for VS Code alone, so never usable elsewhere.
@@ -412,6 +412,33 @@ pub fn code_extensions() -> Vec<crate::exthost::Ext> {
         .collect()
 }
 
+/// TextMate grammars of installed extensions: (file extensions without the dot, grammar file).
+pub fn grammar_files() -> Vec<(Vec<String>, PathBuf)> {
+    let mut out = vec![];
+    for x in installed() {
+        let d = dir().join(&x.item.id);
+        let Some(pkg) = std::fs::read_to_string(d.join("package.json")).ok().and_then(|t| serde_json::from_str::<Value>(&strip_jsonc(&t)).ok()) else {
+            continue;
+        };
+        let c = &pkg["contributes"];
+        for g in c["grammars"].as_array().into_iter().flatten() {
+            let (Some(lang), Some(path)) = (g["language"].as_str(), g["path"].as_str()) else { continue };
+            let exts: Vec<String> = c["languages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|l| l["id"] == lang)
+                .flat_map(|l| l["extensions"].as_array().cloned().unwrap_or_default())
+                .filter_map(|e| Some(e.as_str()?.trim_start_matches('.').to_ascii_lowercase()))
+                .collect();
+            if !exts.is_empty() {
+                out.push((exts, d.join(path.trim_start_matches("./"))));
+            }
+        }
+    }
+    out
+}
+
 /// Every theme installed from Open VSX.
 pub fn installed() -> Vec<Installed> {
     let mut v: Vec<Installed> = std::fs::read_dir(dir())
@@ -499,7 +526,8 @@ pub fn install(it: &Item) -> Result<String, String> {
         let code = pkg["main"].is_string();
         let snippets: Vec<Value> = pkg.pointer("/contributes/snippets").and_then(Value::as_array).into_iter().flatten()
             .filter(|s| s["language"].is_string() && s["path"].is_string()).cloned().collect();
-        if themes.is_empty() && icons.is_empty() && !code && snippets.is_empty() {
+        let grammars = pkg.pointer("/contributes/grammars").and_then(Value::as_array).is_some_and(|g| g.iter().any(|g| g["language"].is_string()));
+        if themes.is_empty() && icons.is_empty() && !code && snippets.is_empty() && !grammars {
             return Err("it has nothing KI can use yet".to_string());
         }
         let first = themes.first().or(icons.first()).and_then(|t| t["label"].as_str()).unwrap_or("").to_string();
@@ -509,13 +537,14 @@ pub fn install(it: &Item) -> Result<String, String> {
             "themes": themes, "icons": icons, "code": code, "snippets": snippets,
         });
         std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
-        if !icons.is_empty() || code || !snippets.is_empty() {
+        if !icons.is_empty() || code || !snippets.is_empty() || grammars {
             // An icon theme's pictures stay where its mapping points; code runs from there.
             let keep = dir().join(&it.id);
             let _ = std::fs::remove_dir_all(&keep);
             std::fs::rename(&ext, &keep).map_err(|e| format!("could not keep its icons: {e}"))?;
         }
         std::fs::write(dir().join(format!("{}.json", it.id)), serde_json::to_string_pretty(&doc).unwrap()).map_err(|e| e.to_string())?;
+        crate::tm::reset();
         Ok(first)
     })();
     let _ = std::fs::remove_dir_all(&tmp);
@@ -544,6 +573,7 @@ fn load_theme(path: &Path, depth: u32) -> Option<Value> {
 }
 
 pub fn uninstall(id: &str) -> Result<(), String> {
+    crate::tm::reset();
     let _ = std::fs::remove_file(icon_path(id));
     let _ = std::fs::remove_dir_all(dir().join(id));
     std::fs::remove_file(dir().join(format!("{id}.json"))).map_err(|e| e.to_string())

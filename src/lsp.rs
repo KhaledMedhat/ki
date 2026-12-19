@@ -24,6 +24,8 @@ pub struct Client {
     pub ready: bool,
     /// The server wants to be asked for problems (textDocument/diagnostic).
     pub pull: bool,
+    /// What the server said it can do.
+    pub caps: Value,
     /// Requests sent before the server finished starting.
     queued: Vec<Value>,
 }
@@ -87,6 +89,7 @@ impl Client {
             next_id: 1,
             ready: false,
             pull: false,
+            caps: Value::Null,
             queued: vec![],
         };
         let uri = uri(root);
@@ -122,10 +125,24 @@ impl Client {
                         "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                         "rename": { "prepareSupport": false },
                         "publishDiagnostics": {},
-                        "diagnostic": {}
+                        "diagnostic": {},
+                        "inlayHint": {},
+                        "foldingRange": { "lineFoldingOnly": true },
+                        "codeLens": {},
+                        "semanticTokens": { "requests": { "full": true }, "formats": ["relative"],
+                            "tokenTypes": ["namespace", "type", "class", "enum", "interface", "struct",
+                                "typeParameter", "parameter", "variable", "property", "enumMember", "event",
+                                "function", "method", "macro", "keyword", "modifier", "comment", "string",
+                                "number", "regexp", "operator", "decorator"],
+                            "tokenModifiers": [] }
                     },
+                    "experimental": { "commands": { "commands": [
+                        "rust-analyzer.runSingle", "rust-analyzer.showReferences", "rust-analyzer.gotoLocation"] } },
                     "workspace": { "workspaceEdit": { "documentChanges": true }, "applyEdit": true,
-                                   "diagnostics": { "refreshSupport": true } }
+                                   "diagnostics": { "refreshSupport": true },
+                                   "inlayHint": { "refreshSupport": true },
+                                   "codeLens": { "refreshSupport": true },
+                                   "semanticTokens": { "refreshSupport": true } }
                 }
             }
         }));
@@ -192,7 +209,7 @@ impl Client {
                     };
                     self.send(&json!({ "jsonrpc": "2.0", "id": v["id"], "result": result }));
                     // "Ask me for problems again" (the project finished loading, a file changed).
-                    if method == "workspace/diagnostic/refresh" {
+                    if method.ends_with("/refresh") {
                         out.push(Msg::Note { method: method.to_string(), params: Value::Null });
                     }
                 }
@@ -204,6 +221,7 @@ impl Client {
                     self.ready = true;
                     let p = &v["result"]["capabilities"]["diagnosticProvider"];
                     self.pull = p.is_object() || p == true;
+                    self.caps = v["result"]["capabilities"].clone();
                     self.send(&json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
                     for q in std::mem::take(&mut self.queued) {
                         self.send(&q);
@@ -853,4 +871,57 @@ mod tests {
         let d = json!({ "uri": "file:///D:/a.rs", "diagnostics": [{ "range": { "start": { "line": 1, "character": 2 }, "end": { "line": 1, "character": 5 } }, "severity": 2, "message": "unused" }] });
         assert_eq!(diagnostics(&d).unwrap().1[0].severity, 2);
     }
+}
+
+/// An inlay hint's label as shown, with the padding the server asked for.
+pub fn inlay_label(h: &Value) -> String {
+    let label = match &h["label"] {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|p| p["value"].as_str()).collect(),
+        _ => String::new(),
+    };
+    let label: String = if label.chars().count() > 40 {
+        label.chars().take(39).chain(['…']).collect()
+    } else {
+        label
+    };
+    let pad = |k: &str| if h[k].as_bool() == Some(true) { " " } else { "" };
+    format!("{}{label}{}", pad("paddingLeft"), pad("paddingRight"))
+}
+
+/// A semantic tokens reply as (line, UTF-16 start, UTF-16 length, kind), for the kinds
+/// that have a colour.
+pub fn semantic_tokens(data: &Value, legend: &Value) -> Vec<(usize, usize, usize, crate::syntax::Kind)> {
+    use crate::syntax::Kind;
+    let names: Vec<&str> = legend["tokenTypes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let nums: Vec<u64> = data["data"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    let (mut line, mut start, mut out) = (0usize, 0usize, vec![]);
+    for t in nums.chunks_exact(5) {
+        if t[0] > 0 {
+            line += t[0] as usize;
+            start = 0;
+        }
+        start += t[1] as usize;
+        let kind = match names.get(t[3] as usize).copied().unwrap_or("") {
+            "keyword" | "modifier" | "operator" => Kind::Keyword,
+            "string" | "regexp" => Kind::String,
+            "number" | "enumMember" => Kind::Number,
+            "function" | "method" | "macro" | "decorator" => Kind::Function,
+            "namespace" | "type" | "class" | "enum" | "interface" | "struct" | "typeParameter" => Kind::Type,
+            "parameter" => Kind::SelfKw,
+            "comment" => Kind::Comment,
+            "property" => Kind::Tag,
+            _ => continue,
+        };
+        out.push((line, start, t[2] as usize, kind));
+    }
+    out
+}
+
+#[test]
+fn semantic_tokens_decode_relative_positions() {
+    let legend = serde_json::json!({ "tokenTypes": ["keyword", "variable", "function"] });
+    let data = serde_json::json!({ "data": [0, 0, 3, 0, 0, 0, 4, 1, 1, 0, 0, 6, 4, 2, 0, 2, 2, 5, 0, 0] });
+    use crate::syntax::Kind;
+    assert_eq!(semantic_tokens(&data, &legend), vec![(0, 0, 3, Kind::Keyword), (0, 10, 4, Kind::Function), (2, 2, 5, Kind::Keyword)]);
 }
