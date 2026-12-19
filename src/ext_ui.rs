@@ -1596,7 +1596,24 @@ impl Ki {
                 }
                 true
             }
-            _ => false,
+            "revealInExplorer" | "revealFileInOS" if args.first().and_then(path_of).is_some() => {
+                let p = args.first().and_then(path_of).unwrap();
+                if id == "revealFileInOS" {
+                    let dir = if p.is_dir() { p } else { p.parent().map_or(p.clone(), Path::to_path_buf) };
+                    spawn_free(Command::new(file_manager()).arg(dir));
+                } else {
+                    self.open(p);
+                    self.queued_cmds.push(Cmd::ShowFiles);
+                }
+                true
+            }
+            _ => match vscode_cmd(id) {
+                Some(c) => {
+                    self.queued_cmds.push(c);
+                    true
+                }
+                None => false,
+            },
         }
     }
 
@@ -3373,4 +3390,76 @@ mod tests {
         assert_eq!(vs_keys("Ctrl+Shift+Alt+K Ctrl+S"), "ctrl-alt-shift-k ctrl-s");
         assert_eq!(vs_keys("cmd+enter"), "win-enter");
     }
+}
+
+/// VS Code's window commands extensions call, as KI's own.
+fn vscode_cmd(id: &str) -> Option<Cmd> {
+    Some(match id {
+        "workbench.action.files.save" => Cmd::Save,
+        "workbench.action.files.saveAll" => Cmd::SaveAll,
+        "workbench.action.files.saveAs" => Cmd::SaveAs,
+        "workbench.action.files.revert" => Cmd::RevertFile,
+        "workbench.action.files.newUntitledFile" => Cmd::NewFile,
+        "workbench.action.files.openFile" => Cmd::OpenFile,
+        "workbench.action.files.openFolder" | "vscode.openFolder" => Cmd::OpenFolder,
+        "workbench.action.closeActiveEditor" => Cmd::CloseTab,
+        "workbench.action.closeAllEditors" => Cmd::CloseAll,
+        "workbench.action.nextEditor" => Cmd::NextTab,
+        "workbench.action.previousEditor" => Cmd::PrevTab,
+        "workbench.action.splitEditor" => Cmd::SplitEditor,
+        "workbench.action.quickOpen" => Cmd::QuickOpen,
+        "workbench.action.showCommands" => Cmd::Palette,
+        "workbench.action.openSettings" | "workbench.action.openGlobalSettings" => Cmd::Settings,
+        "workbench.action.openSettingsJson" => Cmd::SettingsJson,
+        "workbench.action.openGlobalKeybindings" => Cmd::Shortcuts,
+        "workbench.action.toggleSidebarVisibility" => Cmd::ToggleSidebar,
+        "workbench.action.newWindow" => Cmd::NewWindow,
+        "workbench.action.gotoLine" => Cmd::GoToLine,
+        "workbench.action.gotoSymbol" => Cmd::GoToSymbol,
+        "workbench.action.showAllSymbols" => Cmd::ProjectSymbol,
+        "workbench.action.terminal.new" => Cmd::NewTerminal,
+        "workbench.action.terminal.toggleTerminal" | "workbench.action.terminal.focus" => Cmd::Terminal,
+        "workbench.action.terminal.split" => Cmd::SplitTerminal,
+        "workbench.action.terminal.kill" => Cmd::CloseTerminal,
+        "workbench.action.zoomIn" => Cmd::ZoomIn,
+        "workbench.action.zoomOut" => Cmd::ZoomOut,
+        "workbench.action.zoomReset" => Cmd::ZoomReset,
+        "workbench.action.navigateBack" => Cmd::NavBack,
+        "workbench.action.navigateForward" => Cmd::NavForward,
+        "workbench.action.problems.focus" | "workbench.actions.view.problems" => Cmd::Problems,
+        "workbench.view.explorer" => Cmd::ShowFiles,
+        "workbench.view.search" | "workbench.action.findInFiles" => Cmd::ShowSearch,
+        "workbench.view.scm" => Cmd::ShowGit,
+        "workbench.view.extensions" => Cmd::ShowExtensions,
+        "workbench.view.debug" => Cmd::ShowDebug,
+        "workbench.action.debug.start" => Cmd::StartDebug,
+        "workbench.action.debug.stop" => Cmd::StopDebug,
+        "editor.action.formatDocument" => Cmd::Format,
+        "editor.action.rename" => Cmd::Rename,
+        "editor.action.quickFix" => Cmd::QuickFix,
+        "editor.action.revealDefinition" | "editor.action.goToDefinition" => Cmd::GoToDefinition,
+        "editor.action.goToReferences" | "references-view.findReferences" => Cmd::FindReferences,
+        "editor.action.triggerSuggest" => Cmd::Complete,
+        "editor.action.triggerParameterHints" => Cmd::SignatureHelp,
+        "editor.action.commentLine" => Cmd::ToggleComment,
+        "editor.action.marker.next" => Cmd::NextProblem,
+        "editor.action.marker.prev" => Cmd::PrevProblem,
+        "editor.action.toggleWordWrap" => Cmd::ToggleWordWrap,
+        "editor.fold" => Cmd::Fold,
+        "editor.unfold" => Cmd::Unfold,
+        "editor.foldAll" => Cmd::FoldAll,
+        "editor.unfoldAll" => Cmd::UnfoldAll,
+        "undo" => Cmd::Undo,
+        "redo" => Cmd::Redo,
+        "markdown.showPreview" | "markdown.showPreviewToSide" => Cmd::MarkdownPreview,
+        "git.checkout" => Cmd::SwitchBranch,
+        _ => return None,
+    })
+}
+
+#[test]
+fn vscode_window_commands_map_to_ki() {
+    assert_eq!(vscode_cmd("workbench.action.files.save"), Some(Cmd::Save));
+    assert_eq!(vscode_cmd("editor.action.formatDocument"), Some(Cmd::Format));
+    assert_eq!(vscode_cmd("nope"), None);
 }

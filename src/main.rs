@@ -1497,6 +1497,8 @@ struct Ki {
     smooth: Vec<(SharedString, ScrollHandle, Pixels)>,
     /// A scrollbar being dragged: the list it moves.
     bar_drag: Option<ScrollHandle>,
+    /// Commands asked for where there is no window at hand (extensions); run at the next frame.
+    queued_cmds: Vec<Cmd>,
     scrolls: RefCell<HashMap<&'static str, ScrollHandle>>,
     /// The tab the tabs row last scrolled into view.
     tabs_seen: Cell<Option<usize>>,
@@ -2233,6 +2235,7 @@ impl Ki {
             focus_at: 0,
             smooth: vec![],
             bar_drag: None,
+            queued_cmds: vec![],
             scrolls: RefCell::default(),
             tabs_seen: Cell::new(None),
             tree_scroll: UniformListScrollHandle::new(),
@@ -15835,6 +15838,9 @@ impl Render for Ki {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.smooth_step() {
             window.request_animation_frame();
+        }
+        for c in std::mem::take(&mut self.queued_cmds) {
+            self.run(c, window, cx);
         }
         let hub_shown = self.account_menu || (self.show_sidebar && self.panel == Panel::Profile);
         if !self.hub_busy && (self.hub_want || (self.hub.is_none() && hub_shown)) {
