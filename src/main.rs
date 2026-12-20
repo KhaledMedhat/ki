@@ -5606,6 +5606,7 @@ impl Ki {
                 cmd,
                 Cmd::Terminal
                     | Cmd::NewTerminal
+                    | Cmd::SplitTerminal
                     | Cmd::NextTerminal
                     | Cmd::PrevTerminal
                     | Cmd::CloseTerminal

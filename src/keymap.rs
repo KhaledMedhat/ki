@@ -277,8 +277,20 @@ pub fn canon(keys: &str) -> String {
     keys.split_whitespace()
         .map(|press| {
             let (mut mods, key) = split(press);
+            // A shifted symbol (Windows sends Ctrl Shift 5 as Ctrl %) is Shift and its key.
+            const SHIFTED: &str = "~!@#$%^&*()_+{}|:\"<>?";
+            const BASE: &str = "`1234567890-=[]\\;',./";
+            let key = match SHIFTED.chars().position(|c| key.len() == 1 && key.starts_with(c)) {
+                Some(i) => {
+                    if !mods.contains(&"shift-") {
+                        mods.push("shift-");
+                    }
+                    BASE.chars().nth(i).unwrap().to_string()
+                }
+                None => key.to_string(),
+            };
             mods.sort_by_key(|m| MODS.iter().position(|(p, _)| p == m));
-            mods.concat() + key
+            mods.concat() + &key
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -430,7 +442,7 @@ pub fn stroke(k: &Keystroke) -> Option<String> {
             s += p;
         }
     }
-    Some(s + &k.key)
+    Some(canon(&(s + &k.key)))
 }
 
 /// True when a press can start a shortcut without stealing normal typing.
@@ -552,4 +564,13 @@ mod tests {
         assert!(bindable("ctrl-k") && bindable("f12") && bindable("alt-left"));
         assert!(!bindable("k") && !bindable("shift-k") && !bindable("f"));
     }
+}
+
+#[test]
+fn shifted_digits_match_their_digit() {
+    let k = Keystroke::parse("ctrl-%").unwrap();
+    assert_eq!(stroke(&k).as_deref(), Some("ctrl-shift-5"));
+    assert_eq!(canon("ctrl-+"), "ctrl-shift-=");
+    assert_eq!(canon("ctrl-~"), "ctrl-shift-`");
+    assert_eq!(canon("ctrl-shift-p"), "ctrl-shift-p");
 }

@@ -460,7 +460,9 @@ impl Ki {
                 r.extra_done.insert(path.clone(), buf.edits);
                 let doc = json!({ "uri": lsp::uri(path) });
                 if inlays {
-                    let end = json!({ "line": buf.lines.len(), "character": 0 });
+                    let last = buf.lines.len().saturating_sub(1);
+                    let n16 = buf.lines.get(last).map_or(0, |l| l.text.encode_utf16().count());
+                    let end = json!({ "line": last, "character": n16 });
                     let id = r.client.request(
                         "textDocument/inlayHint",
                         json!({ "textDocument": doc, "range": { "start": { "line": 0, "character": 0 }, "end": end } }),
@@ -575,6 +577,7 @@ impl Ki {
                         Some("end") => {
                             r.progress.remove(&token);
                             r.repull = true;
+                            r.extra_done.clear();
                         }
                         _ => {}
                     }
