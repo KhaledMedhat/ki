@@ -1,6 +1,6 @@
 [package]
 name = "ki"
-version = "0.1.14"
+version = "0.1.15"
 edition = "2024"
 description = "Fast native code editor in pure Rust"
 license = "MIT"
