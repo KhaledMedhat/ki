@@ -368,6 +368,14 @@ impl Session {
     /// Reads what the adapter said. True if anything changed.
     pub fn tick(&mut self) -> bool {
         if matches!(self.state, State::Ended(_)) {
+            if self.ended_at.is_none() {
+                // Say goodbye so the adapter closes its terminal agent cleanly
+                // (killing it outright left a ConnectionReset error in the terminal).
+                self.adapter.request("disconnect", json!({}));
+                if let Some(p) = &mut self.parent {
+                    p.request("disconnect", json!({}));
+                }
+            }
             let at = *self.ended_at.get_or_insert_with(std::time::Instant::now);
             if at.elapsed().as_secs() >= 2 {
                 self.parent = None;
@@ -811,12 +819,13 @@ mod tests {
             vec![(main.clone(), vec![2])],
         )
         .unwrap();
+        let agents = std::cell::RefCell::new(vec![]);
         let wait = |s: &mut Session, f: &dyn Fn(&Session) -> bool| {
             for _ in 0..300 {
                 s.tick();
                 for r in s.run_requests.drain(..) {
                     // what KI's terminal would run
-                    let _ = Command::new("cmd").args(["/d", "/c", &r]).stdout(Stdio::null()).spawn();
+                    agents.borrow_mut().push(Command::new("cmd").args(["/d", "/c", &r]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap());
                 }
                 if f(s) {
                     return;
@@ -840,6 +849,16 @@ mod tests {
             wait(&mut s, &|s| !matches!(s.state, State::Running));
         }
         assert_eq!(s.state, State::Ended(None));
+        // The terminal agent ends cleanly: no ConnectionReset, exit code 0.
+        for _ in 0..40 {
+            s.tick();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        for a in agents.into_inner() {
+            let out = a.wait_with_output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && err.trim().is_empty(), "agent: {:?} {err}", out.status);
+        }
         drop(s);
         let _ = std::fs::remove_dir_all(&root);
     }
