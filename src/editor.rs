@@ -244,6 +244,8 @@ pub struct Buffer {
     /// An installed extension's TextMate grammar, when no built-in one covers the file.
     pub tm: Option<std::sync::Arc<crate::tm::Grammar>>,
     tm_memo: crate::tm::Memo,
+    /// Coloured once the grammar has compiled (see `tm_tick`).
+    pub tm_wait: bool,
     pub crlf: bool,
     final_newline: bool,
     /// How the file is stored: "UTF-8", "UTF-8 BOM", "UTF-16 LE", "UTF-16 BE" or "Latin-1".
@@ -366,6 +368,7 @@ impl Buffer {
             lsp_folds: (vec![], u64::MAX),
             tm: None,
             tm_memo: Default::default(),
+            tm_wait: false,
             semantic: vec![],
             shifts: vec![],
             extra: vec![],
@@ -553,6 +556,10 @@ impl Buffer {
         }
         let found = match (self.lang, &self.tm) {
             (Some(lang), _) => syntax::highlight(lang, &src),
+            (None, Some(g)) if !g.ready.load(std::sync::atomic::Ordering::Acquire) => {
+                self.tm_wait = true;
+                vec![]
+            }
             (None, Some(g)) if src.len() <= MAX_HIGHLIGHT / 4 => g.clone().highlight(&src, &mut self.tm_memo),
             _ => vec![],
         };
@@ -585,6 +592,16 @@ impl Buffer {
     }
 
     /// Puts in the language server's colours (used when no grammar covers the file).
+    /// Colours a file whose grammar was still compiling. True if it did.
+    pub fn tm_tick(&mut self) -> bool {
+        let ready = self.tm_wait && self.tm.as_ref().is_some_and(|g| g.ready.load(std::sync::atomic::Ordering::Acquire));
+        if ready {
+            self.tm_wait = false;
+            self.rehighlight();
+        }
+        ready
+    }
+
     pub fn set_semantic(&mut self, tokens: Vec<(usize, Range<usize>, Kind)>) {
         self.semantic = tokens;
         if self.lang.is_none() {

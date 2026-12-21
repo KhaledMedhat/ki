@@ -14,9 +14,9 @@ use serde_json::Value;
 use crate::syntax::Kind;
 
 enum Rule {
-    Match { re: Option<Re>, name: Option<String>, caps: Vec<(usize, String)> },
+    Match { re: Lazy, name: Option<String>, caps: Vec<(usize, String)> },
     Block {
-        begin: Option<Re>,
+        begin: Lazy,
         end: String,
         name: Option<String>,
         content: Option<String>,
@@ -34,6 +34,8 @@ pub struct Grammar {
     root: usize,
     ends: Mutex<HashMap<String, Option<Re>>>,
     flat: Mutex<HashMap<usize, Arc<Vec<usize>>>>,
+    /// Every pattern compiled (on background threads): colouring no longer stalls.
+    pub ready: std::sync::atomic::AtomicBool,
 }
 
 /// A compiled pattern. One with `\G` (where the search starts) is run on the rest of the
@@ -43,6 +45,20 @@ struct Re {
     re: Regex,
     /// With `\G`: the pattern where `\G` cannot match (anywhere but where the last match ended).
     nog: Option<Regex>,
+}
+
+/// A pattern compiled the first time it is tried: big grammars (C++) load at once
+/// instead of compiling thousands of patterns a file never uses.
+struct Lazy(String, std::sync::OnceLock<Option<Re>>);
+
+impl Lazy {
+    fn new(src: &str) -> Lazy {
+        Lazy(src.to_string(), std::sync::OnceLock::new())
+    }
+
+    fn get(&self) -> Option<&Re> {
+        self.1.get_or_init(|| regex(&self.0)).as_ref()
+    }
 }
 
 /// Group spans of a match, in line bytes.
@@ -63,10 +79,146 @@ impl Re {
 /// Oniguruma bits fancy-regex reads differently. Lines are matched with their line break,
 /// so `$` (multi-line) is the end of the line.
 fn regex(src: &str) -> Option<Re> {
-    let fix = |s: &str| s.replace("\\h", "[0-9a-fA-F]").replace("\\H", "[^0-9a-fA-F]").replace("\\z", "$").replace("\\Z", "$").replace("\\A", "^");
-    let nog = if src.contains("\\G") { Some(Regex::new(&format!("(?m){}", fix(&src.replace("\\G", "(?!)")))).ok()?) } else { None };
-    let s = src.replace("\\G", "^").replace("\\h", "[0-9a-fA-F]").replace("\\H", "[^0-9a-fA-F]").replace("\\z", "$").replace("\\Z", "$").replace("\\A", "^");
-    Some(Re { re: Regex::new(&format!("(?m){s}")).ok()?, nog })
+    let nog = if src.contains("\\G") { Some(compile(&src.replace("\\G", "(?!)")).ok()?) } else { None };
+    Some(Re { re: compile(&src.replace("\\G", "^")).ok()?, nog })
+}
+
+fn compile(src: &str) -> Result<Regex, fancy_regex::Error> {
+    // Surrogates never occur in Rust strings: a null stands in.
+    let s = calls(&names(&hexes(src))).replace("\\N", "[^\\n]").replace("\\p{Surrogate}", "\\x{0}").replace("\\R", "(?:\\r\\n|[\\n\\r])");
+    let s = s.replace("\\h", "[0-9a-fA-F]").replace("\\H", "[^0-9a-fA-F]").replace("\\z", "$").replace("\\Z", "$").replace("\\A", "^");
+    Regex::new(&format!("(?m){s}"))
+}
+
+/// Oniguruma's `\x{85 2028}` (several code points in one escape) as one escape each.
+fn hexes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("\\x{") {
+        let Some(j) = rest[i..].find('}') else { break };
+        let (pre, body) = (&rest[..i], &rest[i + 3..i + j]);
+        out.push_str(pre);
+        if pre.ends_with('\\') && pre.chars().rev().take_while(|&c| c == '\\').count() % 2 == 1 {
+            out.push_str(&rest[i..=i + j]);
+        } else {
+            body.split_whitespace().for_each(|h| out.push_str(&format!("\\x{{{h}}}")));
+        }
+        rest = &rest[i + j + 1..];
+    }
+    out + rest
+}
+
+/// Group names with hyphens (`(?<type-name>`) made plain, and `{2,0}` (Oniguruma reads
+/// a reversed range as `{0,2}`) put the right way round.
+fn names(s: &str) -> String {
+    static RE: std::sync::LazyLock<(Regex, Regex)> = std::sync::LazyLock::new(|| {
+        (Regex::new(r"(\(\?<|\\[kg]<)([A-Za-z0-9_-]+)>").unwrap(), Regex::new(r"\{(\d+),(\d+)\}").unwrap())
+    });
+    let s = RE.0.replace_all(s, |c: &fancy_regex::Captures| format!("{}{}>", &c[1], c[2].replace('-', "_")));
+    RE.1.replace_all(&s, |c: &fancy_regex::Captures| {
+        let (a, b) = (c[1].parse::<u32>().unwrap_or(0), c[2].parse::<u32>().unwrap_or(0));
+        if a > b { format!("{{{b},{a}}}") } else { c[0].to_string() }
+    })
+    .into_owned()
+}
+
+/// Where the group opening at `at` ends (the index of its `)`), skipping escapes and classes.
+fn group_end(s: &[u8], at: usize) -> Option<usize> {
+    let (mut depth, mut class, mut i) = (0, 0, at);
+    while i < s.len() {
+        match s[i] {
+            b'\\' => i += 1,
+            b'[' => class += 1,
+            b']' if class > 0 => class -= 1,
+            b'(' if class == 0 => depth += 1,
+            b')' if class == 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Oniguruma's subexpression calls (`\g<name>`), which fancy-regex lacks, written out:
+/// each call becomes a copy of the group, its own groups made non-capturing so the
+/// numbering stays. Calls that recurse deeper than a few levels never match.
+fn calls(src: &str) -> String {
+    if !src.contains("\\g<") {
+        return src.to_string();
+    }
+    let b = src.as_bytes();
+    let mut groups: HashMap<String, String> = HashMap::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b[i..].starts_with(b"(?<") && !b[i..].starts_with(b"(?<=") && !b[i..].starts_with(b"(?<!")
+            && let Some(n) = src[i + 3..].find('>')
+            && let Some(e) = group_end(b, i)
+        {
+            groups.insert(src[i + 3..i + 3 + n].to_string(), src[i + 4 + n..e].to_string());
+        }
+        i += 1;
+    }
+    fn plain(s: &str) -> String {
+        let b = s.as_bytes();
+        let (mut out, mut i, mut class) = (String::new(), 0, 0);
+        while i < b.len() {
+            let c = b[i];
+            if c == b'\\' {
+                let n = s[i + 1..].chars().next().map_or(0, char::len_utf8);
+                out.push_str(&s[i..i + 1 + n]);
+                i += 1 + n;
+                continue;
+            }
+            match c {
+                b'[' => class += 1,
+                b']' if class > 0 => class -= 1,
+                b'(' if class == 0 && b[i..].starts_with(b"(?<") && !b[i..].starts_with(b"(?<=") && !b[i..].starts_with(b"(?<!") => {
+                    if let Some(n) = s[i..].find('>') {
+                        out.push_str("(?:");
+                        i += n + 1;
+                        continue;
+                    }
+                }
+                b'(' if class == 0 && b.get(i + 1) != Some(&b'?') => {
+                    out.push_str("(?:");
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+    fn fill(s: &str, groups: &HashMap<String, String>, depth: usize) -> String {
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some(i) = rest.find("\\g<") {
+            let odd = rest[..i].chars().rev().take_while(|&c| c == '\\').count() % 2 == 1;
+            let Some(n) = rest[i + 3..].find('>') else { break };
+            let name = &rest[i + 3..i + 3 + n];
+            out.push_str(&rest[..i]);
+            match groups.get(name) {
+                _ if odd => out.push_str(&rest[i..i + 4 + n]),
+                Some(body) if depth < 4 && out.len() < 50_000 => out.push_str(&format!("(?:{})", fill(&plain(body), groups, depth + 1))),
+                _ => out.push_str("[^\\s\\S]"),
+            }
+            rest = &rest[i + 4 + n..];
+        }
+        out + rest
+    }
+    fill(src, &groups, 0)
 }
 
 fn caps(v: &Value) -> Vec<(usize, String)> {
@@ -99,7 +251,7 @@ impl Builder<'_> {
             };
         }
         if let Some(m) = v["match"].as_str() {
-            let rule = Rule::Match { re: regex(m), name: s("name"), caps: caps(&v["captures"]) };
+            let rule = Rule::Match { re: Lazy::new(m), name: s("name"), caps: caps(&v["captures"]) };
             return self.push(rule);
         }
         if let Some(b) = v["begin"].as_str() {
@@ -109,7 +261,7 @@ impl Builder<'_> {
             let (begin_caps, end_caps) = (pick("beginCaptures"), pick("endCaptures"));
             let patterns = self.list(&v["patterns"]);
             self.rules[at] = Rule::Block {
-                begin: regex(b),
+                begin: Lazy::new(b),
                 // `while` blocks run to the end of their line
                 end: v["end"].as_str().unwrap_or("$").to_string(),
                 name: s("name"),
@@ -163,7 +315,7 @@ impl Grammar {
         let mut b = Builder { rules: vec![Rule::Group(vec![])], repo: v["repository"].as_object().unwrap_or(&empty), named: HashMap::new() };
         let top = b.list(&v["patterns"]);
         b.rules[0] = Rule::Group(top);
-        Grammar { rules: b.rules, root: 0, ends: Default::default(), flat: Default::default() }
+        Grammar { rules: b.rules, root: 0, ends: Default::default(), flat: Default::default(), ready: Default::default() }
     }
 
     /// The match and block rules group `id` stands for, in order.
@@ -275,8 +427,8 @@ impl Grammar {
                 }
                 for &p in pats.iter() {
                     let re = match &self.rules[p] {
-                        Rule::Match { re, .. } => re.as_ref(),
-                        Rule::Block { begin, .. } => begin.as_ref(),
+                        Rule::Match { re, .. } => re.get(),
+                        Rule::Block { begin, .. } => begin.get(),
                         Rule::Group(_) => None,
                     };
                     if let Some(re) = re {
@@ -450,9 +602,34 @@ pub fn for_path(path: &Path) -> Option<Arc<Grammar>> {
         .or_insert_with(|| {
             let text = std::fs::read_to_string(&file).ok()?;
             let v: Value = serde_json::from_str(&crate::theme::strip_jsonc(&text)).ok()?;
-            Some(Arc::new(Grammar::from_json(&v)))
+            let g = Arc::new(Grammar::from_json(&v));
+            warm(g.clone());
+            Some(g)
         })
         .clone()
+}
+
+/// Compiles every pattern of `g` on a few background threads, then marks it ready. A big
+/// grammar (C++) takes most of a second; the editor shows plain text until then.
+fn warm(g: Arc<Grammar>) {
+    std::thread::spawn(move || {
+        let n = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
+        std::thread::scope(|s| {
+            for k in 0..n {
+                let g = &g;
+                s.spawn(move || {
+                    for r in g.rules.iter().skip(k).step_by(n) {
+                        match r {
+                            Rule::Match { re, .. } => drop(re.get()),
+                            Rule::Block { begin, .. } => drop(begin.get()),
+                            Rule::Group(_) => {}
+                        }
+                    }
+                });
+            }
+        });
+        g.ready.store(true, std::sync::atomic::Ordering::Release);
+    });
 }
 
 #[cfg(test)]
@@ -487,7 +664,15 @@ mod tests {
 fn real_grammar_smoke() {
     // KI_TM=<grammar.json> KI_TM_SRC=<file> cargo test real_grammar_smoke -- --ignored --nocapture
     let g = std::fs::read_to_string(std::env::var("KI_TM").unwrap()).unwrap();
+    let t = std::time::Instant::now();
     let g = Grammar::from_json(&serde_json::from_str(&crate::theme::strip_jsonc(&g)).unwrap());
+    println!("loaded in {:?}", t.elapsed());
+    let g = Arc::new(g);
+    warm(g.clone());
+    while !g.ready.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    println!("compiled in {:?}", t.elapsed());
     let src = std::fs::read_to_string(std::env::var("KI_TM_SRC").unwrap()).unwrap();
     let t = std::time::Instant::now();
     let mut memo = Memo::default();
@@ -503,21 +688,32 @@ fn real_grammar_smoke() {
 }
 
 #[test]
+fn oniguruma_calls_and_escapes_are_written_out() {
+    assert_eq!(hexes(r"[\x{85 2028}a]\\x{1}"), r"[\x{85}\x{2028}a]\\x{1}");
+    let re = compile(r"(?<n>[a-z]+|\((\g<n>)\))=(\d)").unwrap();
+    let c = re.captures("((ab))=7").unwrap().unwrap();
+    assert_eq!((&c[0], &c[3]), ("((ab))=7", "7"));
+    assert!(compile(r"a\Nb").unwrap().is_match("axb").unwrap());
+    assert_eq!(names(r"(?<type-name>x)\k<type-name>a{2,0}b{1,3}"), r"(?<type_name>x)\k<type_name>a{0,2}b{1,3}");
+}
+
+#[test]
 #[ignore]
 fn real_grammar_failures() {
-    let g = std::fs::read_to_string(std::env::var("KI_TM").unwrap()).unwrap();
-    let v: Value = serde_json::from_str(&crate::theme::strip_jsonc(&g)).unwrap();
+    let mut out = vec![];
+    for f in std::env::var("KI_TM").unwrap().split(';') {
+    let g = std::fs::read_to_string(f).unwrap();
+    let Ok(v) = serde_json::from_str::<Value>(&crate::theme::strip_jsonc(&g)) else { continue };
     fn walk(v: &Value, out: &mut Vec<String>) {
         match v {
             Value::Object(o) => {
                 for k in ["match", "begin", "end"] {
                     if let Some(s) = o.get(k).and_then(Value::as_str)
-                        && (k != "end" || !s.contains("\\1"))
+                        && (k == "match" || k == "begin" || !(1..10).any(|n| s.contains(&format!("\\{n}"))))
                         && regex(s).is_none()
                     {
-                        let t = s.replace("\\G", "^").replace("\\h", "[0-9a-fA-F]");
-                        let e = Regex::new(&format!("(?m){t}")).err().map(|e| e.to_string()).unwrap_or_default();
-                        out.push(e);
+                        let e = compile(&s.replace("\\G", "^")).err().map(|e| e.to_string()).unwrap_or_default().replace('\n', " ");
+                        out.push(format!("{e} || {}", s.chars().take(80).collect::<String>().replace('\n', " ")));
                     }
                 }
                 o.values().for_each(|x| walk(x, out));
@@ -526,12 +722,12 @@ fn real_grammar_failures() {
             _ => {}
         }
     }
-    let mut out = vec![];
     walk(&v, &mut out);
+    }
     println!("{} failed", out.len());
-    let mut kinds: HashMap<String, usize> = HashMap::new();
+    let kinds: HashMap<String, usize> = HashMap::new();
     for e in &out {
-        *kinds.entry(e.chars().take(70).collect()).or_default() += 1;
+        println!("{e}");
     }
     for (k, n) in kinds {
         println!("{n} {k}");

@@ -2189,7 +2189,7 @@ impl Ki {
                     .timer(Duration::from_millis(250))
                     .await;
                 let Ok(()) = this.update(cx, |this, cx| {
-                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.vsx_tick() | this.recommend_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() | this.web_tick() | this.exthost_tick() | this.hover_tick() | this.copilot_tick(cx) | this.tests_tick(cx) {
+                    if this.auto_save_tick() | this.shift_breakpoints() | this.ext_tick() | this.vsx_tick() | this.recommend_tick() | this.agent_tick() | this.debug_tick(cx) | this.update_tick() | this.web_tick() | this.exthost_tick() | this.hover_tick() | this.copilot_tick(cx) | this.tests_tick(cx) | this.tm_tick() {
                         cx.notify();
                     }
                     let Some((_, rx)) = &this.watcher else { return };

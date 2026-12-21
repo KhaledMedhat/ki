@@ -402,6 +402,17 @@ impl Ki {
     }
 
     /// The open buffer of `path`.
+    /// Colours files whose extension grammar finished compiling.
+    pub(crate) fn tm_tick(&mut self) -> bool {
+        let mut any = false;
+        for t in &mut self.tabs {
+            if let Doc::File { buf, .. } = &mut t.doc {
+                any |= buf.tm_tick();
+            }
+        }
+        any
+    }
+
     fn buf_of(&mut self, path: &Path) -> Option<&mut Buffer> {
         self.tabs.iter_mut().find_map(|t| match &mut t.doc {
             Doc::File { path: p, buf } if p == path => Some(buf),
