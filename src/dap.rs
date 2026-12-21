@@ -719,8 +719,20 @@ pub fn python() -> Option<PathBuf> {
 
 /// The program `cargo build` makes in `root` (its first binary), building it first.
 pub fn cargo_build(root: &Path) -> Result<PathBuf, String> {
+    cargo_build_for(root, &["build".to_string()])
+}
+
+/// The program a cargo command line would run ("run …" or "test …"), built but not run.
+pub fn cargo_build_for(root: &Path, cargo: &[String]) -> Result<PathBuf, String> {
+    let mut args: Vec<String> = cargo.to_vec();
+    match args.first().map(String::as_str) {
+        Some("run") => args[0] = "build".into(),
+        Some("test") => args.insert(1, "--no-run".into()),
+        _ => {}
+    }
     let mut c = Command::new("cargo");
-    c.args(["build", "--message-format=json-render-diagnostics"])
+    c.args(&args)
+        .arg("--message-format=json-render-diagnostics")
         .current_dir(root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

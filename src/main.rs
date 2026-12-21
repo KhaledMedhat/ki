@@ -14404,6 +14404,39 @@ impl Ki {
         self.debug_start = Some(rx);
     }
 
+    /// Debugs what a cargo command line runs (a code lens's test or program), with `args`.
+    pub(crate) fn debug_cargo(&mut self, cargo: Vec<String>, args: Vec<String>) {
+        if self.debug_start.is_some() || self.debug.as_ref().is_some_and(|s| !matches!(s.state, dap::State::Ended(_))) {
+            self.status = Some("A debug session is already running".into());
+            return;
+        }
+        self.show_panel(Panel::Debug);
+        self.debug_note = Some(if servers::codelldb_ready() {
+            "Building…".into()
+        } else {
+            "Getting the debugger (CodeLLDB, about 50 MB, once), then building…".into()
+        });
+        let root = self.root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let plan = (|| {
+                let adapter = servers::codelldb()?;
+                let exe = dap::cargo_build_for(&root, &cargo)?;
+                Ok(DebugPlan {
+                    adapter,
+                    args: vec![],
+                    id: "lldb",
+                    launch: json!({"type": "lldb", "request": "launch", "program": exe, "args": args, "cwd": root, "terminal": "integrated"}),
+                    port: None,
+                })
+            })();
+            let _ = tx.send(plan);
+        });
+        self.debug = None;
+        self.debug_at = None;
+        self.debug_start = Some(rx);
+    }
+
     /// Moves the debugger along. True if anything changed.
     fn debug_tick(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;

@@ -66,10 +66,9 @@ pub(crate) struct Lens {
 
 impl Lens {
     pub fn title(&self) -> Option<&str> {
-        // Debugging from a lens isn't wired up; the glyphs servers put in front are dropped.
-        (self.raw["command"]["command"] != "rust-analyzer.debugSingle")
-            .then(|| self.raw["command"]["title"].as_str())
-            .flatten()
+        // The glyphs servers put in front are dropped.
+        self.raw["command"]["title"]
+            .as_str()
             .map(|t| t.trim_start_matches(|c: char| !c.is_alphanumeric()))
             .filter(|t| !t.is_empty())
     }
@@ -495,7 +494,12 @@ impl Ki {
         let id = cmd["command"].as_str().unwrap_or("");
         let args = cmd["arguments"].as_array().cloned().unwrap_or_default();
         match id {
-            "rust-analyzer.runSingle" | "rust-analyzer.debugSingle" => {
+            "rust-analyzer.debugSingle" => {
+                let a = &args.first().cloned().unwrap_or_default()["args"];
+                let list = |k: &str| a[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+                self.debug_cargo(list("cargoArgs"), list("executableArgs"));
+            }
+            "rust-analyzer.runSingle" => {
                 let a = &args.first().cloned().unwrap_or_default()["args"];
                 let words = |k: &str| a[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(shell_word).collect::<Vec<_>>().join(" ");
                 let (cargo, exe) = (words("cargoArgs"), words("executableArgs"));

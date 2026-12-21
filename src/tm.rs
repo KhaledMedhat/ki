@@ -41,16 +41,21 @@ pub struct Grammar {
 #[derive(Clone)]
 struct Re {
     re: Regex,
-    g: bool,
+    /// With `\G`: the pattern where `\G` cannot match (anywhere but where the last match ended).
+    nog: Option<Regex>,
 }
 
 /// Group spans of a match, in line bytes.
 type Spans = Vec<Option<(usize, usize)>>;
 
 impl Re {
-    fn at(&self, line: &str, pos: usize) -> Option<Spans> {
-        let (hay, from, off) = if self.g { (&line[pos..], 0, pos) } else { (line, pos, 0) };
-        let c = self.re.captures_from_pos(hay, from).ok()??;
+    fn at(&self, line: &str, pos: usize, anchor: Option<usize>) -> Option<Spans> {
+        let (re, hay, from, off) = match &self.nog {
+            Some(_) if anchor == Some(pos) => (&self.re, &line[pos..], 0, pos),
+            Some(nog) => (nog, line, pos, 0),
+            None => (&self.re, line, pos, 0),
+        };
+        let c = re.captures_from_pos(hay, from).ok()??;
         Some((0..c.len()).map(|i| c.get(i).map(|m| (m.start() + off, m.end() + off))).collect())
     }
 }
@@ -58,9 +63,10 @@ impl Re {
 /// Oniguruma bits fancy-regex reads differently. Lines are matched with their line break,
 /// so `$` (multi-line) is the end of the line.
 fn regex(src: &str) -> Option<Re> {
-    let g = src.contains("\\G");
+    let fix = |s: &str| s.replace("\\h", "[0-9a-fA-F]").replace("\\H", "[^0-9a-fA-F]").replace("\\z", "$").replace("\\Z", "$").replace("\\A", "^");
+    let nog = if src.contains("\\G") { Some(Regex::new(&format!("(?m){}", fix(&src.replace("\\G", "(?!)")))).ok()?) } else { None };
     let s = src.replace("\\G", "^").replace("\\h", "[0-9a-fA-F]").replace("\\H", "[^0-9a-fA-F]").replace("\\z", "$").replace("\\Z", "$").replace("\\A", "^");
-    Some(Re { re: Regex::new(&format!("(?m){s}")).ok()?, g })
+    Some(Re { re: Regex::new(&format!("(?m){s}")).ok()?, nog })
 }
 
 fn caps(v: &Value) -> Vec<(usize, String)> {
@@ -235,6 +241,8 @@ impl Grammar {
             };
             let mut paint: Vec<Option<Kind>> = vec![None; line.len()];
             let mut pushed: Option<(usize, usize)> = None;
+            // where the last match ended: the only place `\G` matches
+            let mut anchor: Option<usize> = None;
             let fill = |paint: &mut Vec<Option<Kind>>, r: Range<usize>, k: Option<Kind>| {
                 if let Some(k) = k {
                     for p in &mut paint[r] {
@@ -263,7 +271,7 @@ impl Grammar {
                 // the earliest match wins; on a tie the end pattern first (unless told last), then list order
                 let mut best: Best = None;
                 if let Some(e) = end.as_ref().filter(|_| !end_last) {
-                    consider(e, line, pos, None, &mut best);
+                    consider(e, line, pos, anchor, None, &mut best);
                 }
                 for &p in pats.iter() {
                     let re = match &self.rules[p] {
@@ -272,11 +280,11 @@ impl Grammar {
                         Rule::Group(_) => None,
                     };
                     if let Some(re) = re {
-                        consider(re, line, pos, Some(p), &mut best);
+                        consider(re, line, pos, anchor, Some(p), &mut best);
                     }
                 }
                 if let Some(e) = end.as_ref().filter(|_| end_last) {
-                    consider(e, line, pos, None, &mut best);
+                    consider(e, line, pos, anchor, None, &mut best);
                 }
                 let Some((s, who, c)) = best else {
                     fill(&mut paint, pos..line.len(), inside);
@@ -284,6 +292,7 @@ impl Grammar {
                 };
                 let m = c[0].unwrap();
                 let m = m.0..m.1;
+                anchor = Some(m.end);
                 fill(&mut paint, pos..s, inside);
                 let groups = |paint: &mut Vec<Option<Kind>>, list: &[(usize, String)]| {
                     for (i, name) in list {
@@ -383,8 +392,8 @@ pub struct Memo(HashMap<(String, Vec<Frame>), (Vec<(Range<usize>, Kind)>, Vec<Fr
 type Best = Option<(usize, Option<usize>, Spans)>;
 
 /// Keeps `re`'s match from `pos` if it starts before the best so far.
-fn consider(re: &Re, line: &str, pos: usize, who: Option<usize>, best: &mut Best) {
-    if let Some(c) = re.at(line, pos) {
+fn consider(re: &Re, line: &str, pos: usize, anchor: Option<usize>, who: Option<usize>, best: &mut Best) {
+    if let Some(c) = re.at(line, pos, anchor) {
         let s = c[0].map_or(usize::MAX, |m| m.0);
         if best.as_ref().is_none_or(|b| s < b.0) {
             *best = Some((s, who, c));
@@ -527,4 +536,14 @@ fn real_grammar_failures() {
     for (k, n) in kinds {
         println!("{n} {k}");
     }
+}
+
+#[test]
+#[ignore]
+fn real_grammar_rule() {
+    let g = std::fs::read_to_string(std::env::var("KI_TM").unwrap()).unwrap();
+    let v: Value = serde_json::from_str(&crate::theme::strip_jsonc(&g)).unwrap();
+    let src = v["patterns"][20]["begin"].as_str().unwrap();
+    println!("compiled: {}", regex(src).is_some());
+    if let Err(e) = Regex::new(&format!("(?m){src}")) { println!("{e}"); }
 }

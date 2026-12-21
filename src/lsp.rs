@@ -137,7 +137,7 @@ impl Client {
                             "tokenModifiers": [] }
                     },
                     "experimental": { "commands": { "commands": [
-                        "rust-analyzer.runSingle", "rust-analyzer.showReferences", "rust-analyzer.gotoLocation"] } },
+                        "rust-analyzer.runSingle", "rust-analyzer.debugSingle", "rust-analyzer.showReferences", "rust-analyzer.gotoLocation"] } },
                     "workspace": { "workspaceEdit": { "documentChanges": true }, "applyEdit": true,
                                    "diagnostics": { "refreshSupport": true },
                                    "inlayHint": { "refreshSupport": true },
